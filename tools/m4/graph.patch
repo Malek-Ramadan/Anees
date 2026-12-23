@@ -1,0 +1,53 @@
+--- qwen4exp.cpp
++++ qwen4-graph.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <algorithm>
+ #include <cinttypes>
++#include <cstdlib>
+ 
+ // bad metadata must be catchable: GGML_ASSERT aborts the whole process
+ static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
+@@ -486,10 +487,12 @@
+     cb(inpL, "model.input_embed", -1);
+     ggml_build_forward_expand(gf, inpL);
+ 
++    // When the entire context fits the selection budget, every visible block would be selected.
++    // Use the ordinary causal mask throughout that context, including the draft head.
+     // the QSA layers share one set of k-pool inputs
+     // the CUDA lightning indexer takes 32 or 64 heads, QSA has a few, so it scores with plain ops
+     llm_graph_input_kpool * inp_kpool = nullptr;
+-    if (mctx_idx && hparams.indexer_kpool > 0) {
++    if (mctx_idx && hparams.indexer_kpool > 0 && cparams.n_ctx > hparams.indexer_top_k) {
+         inp_kpool = build_inp_kpool(mctx_hyb);
+     }
+ 
+@@ -630,7 +633,7 @@
+     ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
+ 
+     llm_graph_input_kpool * inp_kpool = nullptr;
+-    if (mctx_hyb->get_idx() && hparams.indexer_kpool > 0) {
++    if (mctx_hyb->get_idx() && hparams.indexer_kpool > 0 && cparams.n_ctx > hparams.indexer_top_k) {
+         GGML_ASSERT(mctx_hyb->get_idx()->get_n_kv() == mctx_hyb->get_attn()->get_n_kv() &&
+                 "the indexer cache must track the attention cache cell for cell");
+         inp_kpool = build_inp_kpool(mctx_hyb);
+@@ -673,7 +676,18 @@
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    cur = build_lora_mm(model.output, cur);
++    // Only the MTP proposer can use a shortlist. The target always scores the complete vocabulary.
++    const char * shortlist = std::getenv("QWEN4_DRAFT_SHORTLIST");
++    const int64_t limit = shortlist ? std::strtol(shortlist, nullptr, 10) : 0;
++    const ggml_tensor * head = model.output;
++    if (limit >= 4096 && limit < head->ne[1] && limit % 256 == 0 && cur->ne[1] == 1) {
++        ggml_tensor * rows = ggml_view_2d(ctx0, model.output, head->ne[0], limit, head->nb[1], 0);
++        ggml_tensor * proposed = ggml_mul_mat(ctx0, rows, cur);
++        ggml_tensor * rest = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, head->ne[1] - limit, 1);
++        cur = ggml_concat(ctx0, proposed, ggml_fill(ctx0, rest, -INFINITY), 0);
++    } else {
++        cur = build_lora_mm(model.output, cur);
++    }
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }

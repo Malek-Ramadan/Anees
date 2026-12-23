@@ -1,0 +1,12 @@
+--- cli-context.cpp
++++ qwen4-cli.cpp
+@@ -118,6 +118,9 @@
+ 
+         spinner.emplace("\n\nLoading model...");
+ 
++        // The in-process CLI client needs loopback access only.
++        params.hostnames = {"127.0.0.1"};
++        params.cors_origins = "localhost";
+         server.emplace();
+         if (!server->start(params)) {
+             ui::show_error("server start failed");

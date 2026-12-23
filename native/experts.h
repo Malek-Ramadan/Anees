@@ -1,0 +1,622 @@
+#pragma once
+#include "runtime.h"
+#include <atomic>
+#include <cerrno>
+#include <memory>
+#include <sys/uio.h>
+#include "reclaim.h"
+
+namespace q4 {
+
+// Each routed matrix has 4096 blocks. Keep their strides, GGML type IDs
+// and paged kernels together so all three agree for a given checkpoint.
+struct ExpertLayout {
+    size_t gateBytes,downBytes;
+    unsigned gateType,downType;
+    const char *gateKernel,*downKernel;
+    static constexpr ExpertLayout forQuant(Quant q){
+        switch(q){
+            case Quant::IQ2: return {4096*74,4096*98,17,18,"moe_gate_up_iq2_paged","moe_down_iq2_paged"};
+            case Quant::IQ3: return {4096*98,4096*110,18,21,"moe_gate_up_paged","moe_down_paged"};
+            case Quant::Q4: return {4096*144,4096*144,12,12,"moe_gate_up_q4_paged","moe_down_q4_paged"};
+        }
+        throw runtime_error("Unknown expert format");
+    }
+};
+struct ExpertFormat : ExpertLayout {
+    Quant quant;
+    size_t perExpert;
+    static constexpr unsigned q4Width=8;
+    unsigned width;
+    constexpr explicit ExpertFormat(Quant q):ExpertLayout(forQuant(q)),quant(q),
+        perExpert(2*gateBytes+downBytes),width(q==Quant::Q4?q4Width:SpareBudget::iqSlots){}
+};
+
+// The compact buffer has the same row layout as the source. Only the router's
+// integer IDs are remapped. It is never necessary to round or re-quantize a byte.
+struct ExpertCache : ExpertFormat {
+    static constexpr unsigned layers=40, routes=8, uniqueMax=routes*MaxBatch;
+    static constexpr size_t q8Bytes=2048*512/32*34;
+    // The first 40 slots may hold loans across drafts. IQ2_XS gate/up
+    // blocks leave too little room for eight Q8 matrices in slots 40..63.
+    static constexpr size_t scratchBytes(size_t stride){
+        return std::max(uniqueMax*stride,layers*stride+routes*q8Bytes);
+    }
+    static constexpr unsigned maxHot=HotBudget::full;
+    struct Slot { int id=-1; unsigned last=0; };
+    struct Read { unsigned char *out; size_t len,offset; int source=-1; };
+    // Optional, page-aligned copy made by pack-q4.py. One vectored read
+    // scatters an expert straight into the existing Metal buffers.
+    struct Packed {
+        static constexpr size_t header=16384, entryBytes=ExpertFormat(Quant::Q4).perExpert;
+        int file=-1;
+        explicit Packed(Quant q){
+            if(q!=Quant::Q4 || getenv("QWEN_Q4_UNPACKED")) return;
+            int f=open("build-native/q4/experts.q4k",O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+            if(f<0) return;
+            static constexpr char tag[]="Qwen4-35B-A3B-Q4_K_M/40x256/guD/v1\n"
+                "c89ad6bea5473ac7b2d52af431c02303f5b2b96cff285e14f920876277f346fd";
+            char buf[sizeof(tag)-1];
+            struct stat st;
+            if(fstat(f,&st) || !S_ISREG(st.st_mode) || size_t(st.st_size)!=header+layers*256*entryBytes ||
+               pread(f,buf,sizeof(buf),0)!=sizeof(buf) || memcmp(buf,tag,sizeof(buf)) ||
+               fcntl(f,F_NOCACHE,1)<0 || fcntl(f,F_RDAHEAD,0)<0) {
+                close(f);
+                return;
+            }
+            file=f;
+        }
+        ~Packed(){if(file>=0) close(file);}
+        struct Job {off_t offset; iovec pieces[3];};
+        struct Batch {
+            int file;
+            Job jobs[uniqueMax];
+            unsigned count;
+            std::atomic<unsigned> next{0};
+            std::atomic<int> error{0};
+            static void fetch(void *opaque,size_t){
+                auto &batch=*static_cast<Batch *>(opaque);
+                while(!batch.error.load(std::memory_order_relaxed)){
+                    unsigned j=batch.next.fetch_add(1,std::memory_order_relaxed);
+                    if(j>=batch.count) return;
+                    auto &job=batch.jobs[j];
+                    ssize_t n;
+                    do {n=preadv(batch.file,job.pieces,3,job.offset);} while(n<0 && errno==EINTR);
+                    // Never publish a short or partially filled expert to Metal.
+                    if(n!=ssize_t(entryBytes)) batch.error.store(n<0?errno:EIO);
+                }
+            }
+            void read(){
+                if(!count) return;
+                dispatch_apply_f(std::min(8u,count),dispatch_get_global_queue(QOS_CLASS_UTILITY,0),this,fetch);
+                if(error) throw runtime_error(string("Packed expert read failed: ")+strerror(error));
+            }
+        };
+    } packed;
+    // All gate and up reads are scheduled first. Once these are complete
+    // the GPU can use them while the last reads land in a separate buffer.
+    struct Work {
+        const int fd;
+        const unsigned count;
+        Read reads[3*uniqueMax];
+        std::atomic<unsigned> next{0}, gatesLeft{0};
+        dispatch_semaphore_t ready;
+        std::atomic<int> error{0};
+        Work(int file,unsigned experts):fd(file),count(3*experts),gatesLeft(2*experts){}
+        void add(unsigned i, Read gate, Read up, Read down){
+            reads[2*i]=gate;
+            reads[2*i+1]=up;
+            reads[2*count/3+i]=down;
+        }
+        static void fetch(void *opaque, size_t) {
+            auto &w=*static_cast<Work *>(opaque);
+            while(!w.error.load(std::memory_order_relaxed)){
+                unsigned i=w.next.fetch_add(1,std::memory_order_relaxed);
+                if(i>=w.count) return;
+                auto r=w.reads[i];
+                while(r.len) {
+                    ssize_t n=pread(r.source<0?w.fd:r.source,r.out,r.len,r.offset);
+                    if(n<0 && errno==EINTR) continue;
+                    if(n<=0) {
+                        w.error.store(n<0?errno:EIO);
+                        dispatch_semaphore_signal(w.ready);
+                        return;
+                    }
+                    r.out+=n; r.offset+=n; r.len-=n;
+                }
+                if(i<w.count/3*2 && w.gatesLeft.fetch_sub(1)==1)
+                    dispatch_semaphore_signal(w.ready);
+            }
+        }
+        template<class EncodeGate>
+        void run(Device &gpu,EncodeGate gate) {
+            if(!count){
+                gpu.start();
+                gate();
+                return;
+            }
+            ready=dispatch_semaphore_create(0);
+            auto q=dispatch_get_global_queue(QOS_CLASS_UTILITY,0);
+            auto group=dispatch_group_create();
+            Work *w=this;
+            dispatch_group_async(group,q,^{
+                dispatch_apply_f(std::min(8u,w->count),q,w,Work::fetch);
+            });
+            dispatch_semaphore_wait(ready,DISPATCH_TIME_FOREVER);
+            try {
+                if(!error){
+                    gpu.start();
+                    gate();
+                    gpu.finish();
+                }
+            } catch(...) {
+                // Workers borrow this stack frame and the Metal buffers.
+                dispatch_group_wait(group,DISPATCH_TIME_FOREVER);
+                throw;
+            }
+            dispatch_group_wait(group,DISPATCH_TIME_FOREVER);
+            if(error) throw runtime_error(string("Expert read failed: ")+strerror(error));
+            gpu.start();
+        }
+    };
+
+    // Evicted and bypassed experts can get a second chance in discardable
+    // CPU memory. Pin all requested entries for the duration of one gather.
+    struct Spare {
+        ExpertFormat format{defaultQuant};
+        static constexpr unsigned banks=(SpareBudget::maxSlots+q4Width-1)/q4Width;
+        Reclaimable storage[banks];
+        Slot saved[SpareBudget::maxSlots];
+        unsigned capacity=0;
+        unsigned revisited=0,lost=0;
+        // Retain full banks when changing size. Clear a partial bank if
+        // the new limit would otherwise leave it over budget.
+        void trim(unsigned slots){
+            for(unsigned i=0;i<banks;++i){
+                size_t allowed=slots>i*format.width?(slots-i*format.width)*format.perExpert:0;
+                if(storage[i].bytes>allowed) storage[i].clear();
+            }
+            capacity=std::min(capacity,slots);
+        }
+        void release(){
+            for(unsigned j=0;j<capacity;j+=format.width) storage[j/format.width].release();
+        }
+        bool begin(unsigned slots,const int *remap,unsigned step){
+            if(!slots) return false;
+            const auto width=format.width;
+            capacity=0;
+            for(unsigned j=0;j<slots;j+=width){
+                const unsigned n=std::min(width,slots-j);
+                auto &bank=storage[j/width];
+                bool existing=bank.bytes==n*format.perExpert;
+                auto state=bank.acquire(n*format.perExpert);
+                if(existing){
+                    ++revisited;
+                    if(state!=Reclaimable::Retained) ++lost;
+                }
+                if(state==Reclaimable::Unavailable) break;
+                if(state==Reclaimable::Empty) std::fill_n(saved+j,n,Slot{});
+                capacity+=n;
+            }
+            for(unsigned j=0;j<capacity;++j)
+                if(saved[j].id>=0 && remap[saved[j].id]==-2) saved[j].last=step;
+            return capacity!=0;
+        }
+        unsigned char *entry(unsigned i){
+            return reinterpret_cast<unsigned char *>(storage[i/format.width].address)+(i%format.width)*format.perExpert;
+        }
+        void save(int id,unsigned step,const unsigned char *g,const unsigned char *u,const unsigned char *d){
+            unsigned v=capacity;
+            for(unsigned j=0;j<capacity;++j){
+                if(saved[j].id==id) return;
+                if(saved[j].last==step) continue;
+                if(v==capacity || saved[j].last<saved[v].last) v=j;
+            }
+            if(v==capacity) return;
+            saved[v]={id,step};
+            auto *p=entry(v);
+            memcpy(p,g,format.gateBytes);
+            memcpy(p+format.gateBytes,u,format.gateBytes);
+            memcpy(p+2*format.gateBytes,d,format.downBytes);
+        }
+        bool load(int id,bool promote,unsigned char *g,unsigned char *u,unsigned char *d){
+            for(unsigned i=0;i<capacity;++i) if(saved[i].id==id){
+                auto *p=entry(i);
+                memcpy(g,p,format.gateBytes);
+                memcpy(u,p+format.gateBytes,format.gateBytes);
+                memcpy(d,p+2*format.gateBytes,format.downBytes);
+                if(promote) saved[i]=Slot{};
+                return true;
+            }
+            return false;
+        }
+    } spare[layers];
+    SpareBudget budget;
+    unsigned peakSpareMiB=0;
+    const size_t slotBytes=perExpert*layers;
+    size_t peakBudgetBytes=0,spareHits=0;
+    unsigned expansions=0,contractions=0,discarded=0;
+    void rebalance(const HotBudget &vm,size_t fixed){
+        if(quant!=Quant::Q4) return;
+        unsigned revisited=0,lost=0;
+        for(auto &s:spare){
+            revisited+=s.revisited;
+            lost+=s.lost;
+            s.revisited=s.lost=0;
+        }
+        discarded+=lost;
+        budget.observe(revisited,lost);
+        const unsigned previous=budget.slots;
+        const unsigned next=budget.choose(vm,fixed,slotBytes);
+        if(next<previous){
+            ++contractions;
+            for(auto &s:spare) s.trim(next);
+        }
+        if(next>previous) ++expansions;
+        peakSpareMiB=std::max(peakSpareMiB,unsigned((next*slotBytes+1048575)/1048576));
+    }
+    void rebalance(bool first){
+        if(quant==Quant::Q4 || quota<maxHot) return;
+        const unsigned previous=budget.slots;
+        budget.update(first,perExpert*layers);
+        if(budget.slots<previous) for(auto &s:spare) s.trim(0);
+        peakSpareMiB=std::max(peakSpareMiB,unsigned((budget.slots*layers*perExpert+1048575)/1048576));
+    }
+    int fd=-1,tail=-1;
+    int source[layers][3]={};
+    size_t disk[layers][3]={};
+    Slot hot[layers][maxHot+1];
+    std::array<std::array<uint16_t,256>,layers> recent{};
+    unsigned quota=0,step=0;
+    size_t misses=0,carried=0;
+    unsigned resizes=0;
+    // Between proposals a short target batch may only touch the beginning
+    // of scratch. Its high-water mark covers all layers and intervening passes.
+    // Shared scratch stays at fixed addresses across changes to the retained quota.
+    static constexpr unsigned invalid=256;
+    std::array<unsigned,routes> draftIDs;
+    unsigned scratchUsed=0;
+    id<MTLBuffer> gates,ups,downs;
+    // Independently releasable banks follow the budget steps. A resize
+    // never replaces a bank that still fits. The first 64 IDs always select
+    // shared scratch, including the borrowed slots and overlapping Q8 tail.
+    static constexpr unsigned banks=5,limits[banks+1]={0,4,8,11,12,16};
+    static_assert(limits[banks]==maxHot && uniqueMax==64);
+    id<MTLBuffer> page[banks]={};
+    size_t layerBytes(unsigned b) const {return (limits[b+1]-limits[b])*perExpert;}
+    Buffer retained(unsigned layer,unsigned b) const {
+        // Bind scratch as a placeholder for an inactive bank.
+        return page[b]?Buffer{page[b],layer*layerBytes(b)}:Buffer{gates};
+    }
+    unsigned char *slice(unsigned layer,unsigned part,unsigned slot) const {
+        if(slot<uniqueMax){
+            auto buf=part==0?gates:part==1?ups:downs;
+            return (unsigned char *)buf.contents+slot*(part==2?downBytes:gateBytes);
+        }
+        unsigned id=slot-uniqueMax;
+        unsigned b=id<4?0:id<8?1:id<11?2:id<12?3:4;
+        return retained(layer,b).data<unsigned char>()+(id-limits[b])*perExpert+part*gateBytes;
+    }
+    void resize(Device &gpu,unsigned keep){
+        if(keep==quota) return;
+        if(std::find(limits,limits+banks+1,keep)==limits+banks+1)
+            throw runtime_error("Unsupported expert cache size");
+        if(step) ++resizes;
+        if(quant==Quant::Q4){
+            if(budget.slots) ++contractions;
+            budget.slots=0;
+            budget.stable=0;
+        } else budget={};
+        for(auto &sp:spare) sp.trim(0);
+        // Install additional banks only at a completed batch boundary. If
+        // allocation fails, keep every bank we could actually obtain.
+        for(unsigned b=0;b<banks && limits[b]<keep;++b) if(!page[b]){
+            page[b]=[gpu.dev newBufferWithLength:layers*layerBytes(b) options:MTLResourceStorageModeShared];
+            if(!page[b]){keep=limits[b];break;}
+        }
+        for(unsigned l=0;l<layers;++l){
+            auto &row=hot[l];
+            Slot borrowed=row[quota];
+            row[quota]=Slot{};
+            // Move a high-scoring expert out of a retiring bank only when it
+            // outranks the lowest surviving slot. Sources and destinations
+            // never overlap, so this needs no extra staging allocation.
+            auto better=[&](const Slot &x,const Slot &y){
+                if(x.id<0 || y.id<0) return x.id>y.id;
+                auto a=recent[l][x.id],b=recent[l][y.id];
+                return a!=b?a>b:x.last>y.last;
+            };
+            if(keep && keep<quota) for(unsigned j=keep;j<quota;++j){
+                auto victim=std::max_element(row,row+keep,better);
+                if(better(row[j],*victim)){
+                    memcpy(slice(l,0,uniqueMax+unsigned(victim-row)),slice(l,0,uniqueMax+j),perExpert);
+                    *victim=row[j];
+                }
+            }
+            for(unsigned j=0;j<std::min(quota,keep);++j) carried+=row[j].id>=0;
+            std::fill(row+std::min(quota,keep),row+maxHot+1,Slot{});
+            row[keep]=borrowed;
+        }
+        for(unsigned b=0;b<banks;++b) if(limits[b]>=keep && page[b]){
+            [page[b] setPurgeableState:MTLPurgeableStateEmpty];
+            page[b]=nil;
+        }
+        quota=keep;
+    }
+    static int openExperts(const FileInfo &info){
+        int file=open(info.path,O_RDONLY|O_CLOEXEC);
+        if(file<0) throw runtime_error(string("Could not open ")+info.path);
+        if(fcntl(file,F_NOCACHE,1)<0 || fcntl(file,F_RDAHEAD,0)<0) {
+            close(file);
+            throw runtime_error("Cannot configure uncached expert reads");
+        }
+        return file;
+    }
+    template<size_t N>
+    void indexExperts(const TensorInfo (&tensors)[N],int file,size_t fileBytes){
+        for(const auto &t:tensors) {
+            if(!strstr(t.key,"_exps.weight")) continue;
+            int layer=std::stoi(t.key+4);
+            int part=strstr(t.key,"gate_")?0:strstr(t.key,"up_")?1:2;
+            unsigned expected=part==2?downType:gateType;
+            if(layer<0 || layer>=40 || t.type!=expected || disk[layer][part] ||
+               t.width!=(part==2?512u:2048u) || t.rows!=(part==2?2048u:512u) ||
+               t.offset>fileBytes-256*(part==2?downBytes:gateBytes))
+                throw runtime_error("Incompatible expert layout");
+            disk[layer][part]=t.offset;
+            source[layer][part]=file;
+        }
+    }
+    explicit ExpertCache(Device &gpu,unsigned keep,Quant q=defaultQuant):ExpertFormat(q),packed(q) {
+        for(auto &s:spare) s.format=*this;
+        draftIDs.fill(invalid);
+        if(keep>maxHot) throw runtime_error("Expert cache too large");
+        gates=[gpu.dev newBufferWithLength:scratchBytes(gateBytes) options:MTLResourceStorageModeShared];
+        ups=[gpu.dev newBufferWithLength:scratchBytes(gateBytes) options:MTLResourceStorageModeShared];
+        downs=[gpu.dev newBufferWithLength:scratchBytes(downBytes) options:MTLResourceStorageModeShared];
+        if(!gates || !ups || !downs) throw ResourcePause("Insufficient memory for expert staging. Try this message again later.");
+        resize(gpu,keep);
+        try {
+            if(quant==Quant::Q4){
+                // Layer 36 has gate and up in shard 3, but down in shard 2.
+                fd=openExperts(part2Info);
+                tail=openExperts(part3Info);
+                indexExperts(part2Tensors,fd,part2Info.size);
+                indexExperts(part3Tensors,tail,part3Info.size);
+            }else if(quant==Quant::IQ2){
+                fd=openExperts(iq2Info);
+                indexExperts(iq2Tensors,fd,iq2Info.size);
+            }else{
+                fd=openExperts(iq3Info);
+                indexExperts(iq3Tensors,fd,iq3Info.size);
+            }
+            for(auto &row:disk) for(auto offset:row) if(!offset) throw runtime_error("Missing expert tensor");
+        } catch(...) {
+            closeExperts();
+            throw;
+        }
+    }
+    void closeExperts(){if(fd>=0) close(fd); if(tail>=0) close(tail);}
+    ~ExpertCache(){closeExperts();}
+    ExpertCache(const ExpertCache &)=delete;
+
+    template<class Func>
+    void gather(Device &gpu,unsigned layer, Buffer ids, unsigned n,Func gate){
+        auto *indices=ids.data<unsigned>();
+        int remap[256];
+        std::fill_n(remap,256,-1);
+        Slot *row=hot[layer];
+        ++step;
+        // At most 24 scratch slots are needed for short batches. Lend the
+        // other 40 to the layers until a larger batch reclaims them. Clear
+        // every loan before that batch can overwrite any of those slots.
+        // Even the zero-retention pool already owns these 64 staging slots.
+        const bool borrow=routes*n+layers<=uniqueMax;
+        if(!borrow && !layer) for(auto &r:hot) r[quota]=Slot{};
+        const unsigned kept=quota+unsigned(borrow);
+        auto address=[&](unsigned s){return s==quota?layer:uniqueMax+s;};
+        unsigned overflow=borrow?layers:0;
+
+        // Discount old routes and give greater weight to high-ranked picks.
+        // Scores only affect placement. We still load every selected expert.
+        auto &score=recent[layer];
+        for(auto &v:score) v=(5*v)>>3;
+        unsigned missing[uniqueMax],count=0;
+        for(unsigned j=0;j<routes*n;++j) {
+            unsigned id=indices[j];
+            if(id>=256) throw runtime_error("Invalid router result");
+            score[id]+=16*(routes-j%routes);
+            if(remap[id]!=-1) continue;
+            score[id]+=64;
+            // Pin hits before choosing any victims, even for late rows.
+            for(unsigned s=0;s<kept;++s) if(row[s].id==int(id)){
+                row[s].last=step;
+                remap[id]=address(s);
+                break;
+            }
+            if(remap[id]<0){
+                remap[id]=-2;
+                missing[count++]=id;
+            }
+        }
+        if(count>1 && kept) std::sort(missing,missing+count,[&](unsigned a,unsigned b){
+            return score[a]!=score[b]?score[a]>score[b]:a<b;
+        });
+        auto &soft=spare[layer];
+        const bool active=count && borrow && soft.begin(budget.slots,remap,step);
+        unsigned loads=0;
+        unsigned need[uniqueMax];
+        auto g=[&](unsigned slot){return slice(layer,0,slot);};
+        auto u=[&](unsigned slot){return slice(layer,1,slot);};
+        auto d=[&](unsigned slot){return slice(layer,2,slot);};
+        for(unsigned m=0;m<count;++m){
+            unsigned id=missing[m];
+            unsigned victim=kept;
+            int lowest=score[id];
+            for(unsigned s=0;s<kept;++s){
+                if(row[s].last==step) continue;
+                if(row[s].id<0){victim=s;break;}
+                int value=score[row[s].id];
+                if(value<lowest || (value==lowest && (victim==kept || row[s].last<row[victim].last))){
+                    victim=s;
+                    lowest=value;
+                }
+            }
+            unsigned slot;
+            if(victim<kept) {
+                slot=address(victim);
+                if(active && row[victim].id>=0)
+                    soft.save(row[victim].id,step,g(slot),u(slot),d(slot));
+                row[victim]={int(id),step};
+            } else slot=overflow++;
+            remap[id]=slot;
+            if(active && soft.load(id,victim<kept,g(slot),u(slot),d(slot))){
+                ++spareHits;
+                continue;
+            }
+            need[loads++]=id;
+        }
+        scratchUsed=std::max(scratchUsed,overflow);
+        misses+=loads;
+        for(unsigned j=0;j<routes*n;++j) indices[j]=unsigned(remap[indices[j]]);
+        if(packed.file>=0){
+            Packed::Batch batch;
+            batch.file=packed.file;
+            batch.count=loads;
+            for(unsigned m=0;m<loads;++m){
+                unsigned id=need[m],slot=remap[id];
+                auto offset=Packed::header+(layer*256+id)*perExpert;
+                batch.jobs[m]={off_t(offset),{{g(slot),gateBytes},{u(slot),gateBytes},{d(slot),downBytes}}};
+            }
+            batch.read();
+            gpu.start();
+            gate();
+        } else {
+            Work io(fd,loads);
+            for(unsigned m=0;m<loads;++m){
+                unsigned id=need[m],slot=remap[id];
+                io.add(m,{g(slot),gateBytes,disk[layer][0]+id*gateBytes,source[layer][0]},
+                         {u(slot),gateBytes,disk[layer][1]+id*gateBytes,source[layer][1]},
+                         {d(slot),downBytes,disk[layer][2]+id*downBytes,source[layer][2]});
+            }
+            io.run(gpu,gate);
+        }
+        if(active) {
+            for(unsigned m=0;m<loads;++m){
+                unsigned id=need[m],slot=remap[id];
+                if(slot>=layers && slot<uniqueMax)
+                    soft.save(id,step,g(slot),u(slot),d(slot));
+            }
+            soft.release();
+        }
+    }
+};
+
+// Place Q8 slots against the end of each buffer. The most highly ranked
+// new proposals go furthest from the target's growing scratch prefix.
+struct DraftExperts {
+    static constexpr size_t q8Bytes=ExpertCache::q8Bytes;
+    int fd=-1;
+    static constexpr unsigned count=ExpertCache::routes;
+    size_t proposals=0,misses=0;
+    size_t disk[3]={};
+    DraftExperts(){
+        for(const auto &t:mtpTensors){
+            if(!strstr(t.key,"_exps.weight")) continue;
+            unsigned part=strstr(t.key,"gate_")?0:strstr(t.key,"up_")?1:2;
+            if(t.type!=8 || t.width!=(part==2?512u:2048u) || t.rows!=(part==2?2048u:512u)
+               || t.offset>mtpInfo.size-256*q8Bytes || disk[part])
+                throw runtime_error("Unexpected MTP expert layout");
+            disk[part]=t.offset;
+        }
+        for(size_t off:disk) if(!off) throw runtime_error("Missing MTP experts");
+        fd=open(mtpInfo.path,O_RDONLY|O_CLOEXEC);
+        if(fd<0) throw runtime_error("Cannot open MTP experts");
+        if(fcntl(fd,F_NOCACHE,1)<0 || fcntl(fd,F_RDAHEAD,0)<0){
+            close(fd);fd=-1;
+            throw runtime_error("Cannot configure uncached MTP reads");
+        }
+    }
+    DraftExperts(const DraftExperts&)=delete;
+    ~DraftExperts(){if(fd>=0) close(fd);}
+    template<class Func>
+    Buffer gather(Device &gpu,ExpertCache &c,Buffer ids,Func gate) {
+        std::array<Buffer,3> dst={{
+            {c.gates,c.gates.length-count*q8Bytes},
+            {c.ups,c.ups.length-count*q8Bytes},
+            {c.downs,c.downs.length-count*q8Bytes}
+        }};
+        // A draft slot survives only if all three slices are beyond the
+        // target high-water mark, including any padding after slot 63.
+        size_t safe=std::min(c.gates.length-c.scratchUsed*c.gateBytes,
+                             c.downs.length-c.scratchUsed*c.downBytes);
+        auto mapping=c.draftIDs;
+        for(unsigned slot=0;slot<count;++slot)
+            if((count-slot)*q8Bytes>safe) mapping[slot]=ExpertCache::invalid;
+        auto *indices=ids.data<unsigned>();
+        unsigned slots[count],loads=0;
+        bool pinned[count]={};
+        for(unsigned rank=0;rank<count;++rank){
+            unsigned id=indices[rank];
+            if(id>=256) throw runtime_error("Invalid MTP router result");
+            unsigned slot=std::find(mapping.begin(),mapping.end(),id)-mapping.begin();
+            slots[rank]=slot;
+            if(slot<count) pinned[slot]=true;
+            else ++loads;
+        }
+        ExpertCache::Work io(fd,loads);
+        unsigned next=count,read=0;
+        for(unsigned rank=0;rank<count;++rank){
+            if(slots[rank]<count) continue;
+            // At least one slot is free for each remaining miss.
+            do { --next; } while(pinned[next]);
+            unsigned id=indices[rank];
+            slots[rank]=next;
+            mapping[next]=id;
+            auto slice=[&](unsigned part)->ExpertCache::Read{
+                return {dst[part].data<unsigned char>()+next*q8Bytes,q8Bytes,disk[part]+id*q8Bytes};
+            };
+            io.add(read++,slice(0),slice(1),slice(2));
+        }
+        // A failed or interrupted read must never leave a stale hit.
+        c.draftIDs.fill(ExpertCache::invalid);
+        std::copy_n(slots,count,indices);
+        io.run(gpu,[&]{gate(dst[0],dst[1]);});
+        c.draftIDs=mapping;
+        c.scratchUsed=0;
+        misses+=loads;
+        ++proposals;
+        return dst[2];
+    }
+};
+
+// Destroy Metal views before their mappings. Only Hybrid needs staging,
+// the packed file and per-layer caches. Preloaded experts run directly.
+struct ActiveWeights {
+    Mapping coreFile,mtpFile,tailFile;
+    Engram ple;
+    Weights model;
+    std::unique_ptr<ExpertCache> cache;
+    std::unique_ptr<DraftExperts> proposer;
+    explicit ActiveWeights(Device &gpu,bool draft,unsigned quota,ModelConfig config={},
+                           const LoadProgress &progress={}):
+        ple(config.quant,config.mode==LoadMode::Full?progress:LoadProgress{}){
+        config.requireLayout();
+        if(config.streamed()==bool(progress)) throw runtime_error("Invalid preload configuration");
+        if(config.quant==Quant::Q4){
+            Mapping().openVerified(q4Info);
+            model.load(coreFile,gpu,part2Info,part2Tensors,progress);
+            model.load(tailFile,gpu,part3Info,part3Tensors,progress);
+        }else if(config.quant==Quant::IQ2){
+            model.load(coreFile,gpu,iq2Info,iq2Tensors,progress);
+        }else{
+            model.load(coreFile,gpu,iq3Info,iq3Tensors,progress);
+        }
+        if(draft) model.load(mtpFile,gpu,mtpInfo,mtpTensors,progress);
+        if(config.streamed()){
+            if(draft) proposer=std::make_unique<DraftExperts>();
+            cache=std::make_unique<ExpertCache>(gpu,quota,config.quant);
+        }
+    }
+};
+}

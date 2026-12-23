@@ -1,0 +1,65 @@
+--- llama-model-loader.cpp
++++ qwen4-loader.cpp
+@@ -682,6 +682,10 @@
+                 throw std::runtime_error(format("%s: failed to load GGUF split from %s", __func__, fname_split));
+             }
+ 
++            const int64_t tag = gguf_find_key(ctx_gguf.get(), "qwen4.overlay");
++            const bool dense = idx >= n_backbone && arch_name == "qwen4exp" && tag >= 0 &&
++                gguf_get_kv_type(ctx_gguf.get(), tag) == GGUF_TYPE_STRING &&
++                strcmp(gguf_get_val_str(ctx_gguf.get(), tag), "dense-v1") == 0;
+             bool allow_override_tensor = false;
+             if (idx < n_backbone) {
+                 const int kid = gguf_find_key(ctx_gguf.get(), kv_split_no.c_str());
+@@ -703,7 +707,7 @@
+                 n_backbone_tensors += gguf_get_n_tensors(ctx_gguf.get());
+             } else {
+                 // an external PLE table replaces the one in the model, if any
+-                allow_override_tensor = is_ple_only(ctx_gguf.get());
++                allow_override_tensor = dense || is_ple_only(ctx_gguf.get());
+                 const bool numbered = gguf_find_key(ctx_gguf.get(), kv_split_no.c_str()) >= 0 ||
+                     gguf_find_key(ctx_gguf.get(), llm_kv(LLM_KV_SPLIT_COUNT).c_str()) >= 0 ||
+                     gguf_find_key(ctx_gguf.get(), llm_kv(LLM_KV_SPLIT_TENSORS_COUNT).c_str()) >= 0;
+@@ -722,6 +726,11 @@
+             for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
+                 const std::string tensor_name = cur->name;
+                 auto it = weights_map.find(tensor_name);
++                if (dense && (it == weights_map.end() || !ggml_are_same_shape(cur, it->second.tensor) ||
++                              cur->type != GGML_TYPE_Q4_0 || !ggml_is_matrix(cur) ||
++                              (it->second.tensor->type != GGML_TYPE_Q8_0 && it->second.tensor->type != GGML_TYPE_BF16))) {
++                    throw std::runtime_error(format("invalid Qwen4 dense replacement: %s", cur->name));
++                }
+                 if (it != weights_map.end()) {
+                     // only override tensors of the model, not of another extra shard
+                     if (!allow_override_tensor || it->second.idx >= n_backbone_files) {
+@@ -1607,10 +1616,26 @@
+                 }
+             }
+ 
+-            const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
+-
+-            std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
+-                    lazy.for_file(idx));
++            // Skip the PLE clone's unused tail and regions superseded by a dense shard.
++            llama_mmap::ranges skip = lazy.for_file(idx);
++            size_t prefetch_size = 0;
++            if (prefetch && use_mmap) {
++                llama_mmap::ranges active;
++                for (const auto & item : weights_map) {
++                    const auto & w = item.second;
++                    if (w.idx == idx && !lazy.has(w.tensor)) {
++                        active.emplace_back(w.offs, w.offs + ggml_nbytes(w.tensor));
++                    }
++                }
++                std::sort(active.begin(), active.end());
++                for (const auto & r : active) {
++                    if (r.first > prefetch_size) {
++                        skip.emplace_back(prefetch_size, r.first);
++                    }
++                    prefetch_size = std::max(prefetch_size, r.second);
++                }
++            }
++            std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa, skip);
+             mmaps_used.emplace_back(mapping->size(), 0);
+             if (mlock_mmaps) {
+                 std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());

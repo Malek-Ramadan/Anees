@@ -1,0 +1,261 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+        B10000000000000000000008 = {isa = PBXBuildFile; fileRef = B20000000000000000000008; };
+        B10000000000000000000007 = {isa = PBXBuildFile; fileRef = B20000000000000000000007; };
+        F10000000000000000000010 = {isa = PBXBuildFile; fileRef = F20000000000000000000010; };
+        F10000000000000000000009 = {isa = PBXBuildFile; fileRef = F20000000000000000000009; };
+        F10000000000000000000008 = {isa = PBXBuildFile; fileRef = F20000000000000000000008; };
+        F10000000000000000000007 = {isa = PBXBuildFile; fileRef = F20000000000000000000007; };
+        F10000000000000000000006 = {isa = PBXBuildFile; fileRef = F20000000000000000000006; };
+        F10000000000000000000005 = {isa = PBXBuildFile; fileRef = F20000000000000000000005; };
+        F10000000000000000000004 = {isa = PBXBuildFile; fileRef = F20000000000000000000004; };
+        F10000000000000000000003 = {isa = PBXBuildFile; fileRef = F20000000000000000000003; };
+        F10000000000000000000002 = {isa = PBXBuildFile; fileRef = F20000000000000000000002; };
+        C10000000000000000000003 = {isa = PBXBuildFile; fileRef = C20000000000000000000003; };
+        F10000000000000000000001 = {isa = PBXBuildFile; fileRef = F20000000000000000000001; };
+        E10000000000000000000001 = {isa = PBXBuildFile; fileRef = E20000000000000000000001; };
+        D10000000000000000000001 = {isa = PBXBuildFile; fileRef = D20000000000000000000001; };
+        C10000000000000000000001 = {isa = PBXBuildFile; fileRef = C20000000000000000000001; };
+        B10000000000000000000001 = {isa = PBXBuildFile; fileRef = B20000000000000000000001; };
+        B10000000000000000000002 = {isa = PBXBuildFile; fileRef = B20000000000000000000002; };
+        B10000000000000000000003 = {isa = PBXBuildFile; fileRef = B20000000000000000000002; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		A10000000000000000000001 /* VoiceSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000001 /* VoiceSession.swift */; };
+		A10000000000000000000002 /* VoiceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000002 /* VoiceView.swift */; };
+		A10000000000000000000003 /* VoiceAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000003 /* VoiceAudio.swift */; };
+		A10000000000000000000004 /* AneesVoicePadApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000004 /* AneesVoicePadApp.swift */; };
+		A10000000000000000000005 /* VoiceSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000005 /* VoiceSessionTests.swift */; };
+		A10000000000000000000006 /* VoicePadUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000006 /* VoicePadUITests.swift */; };
+		A10000000000000000000007 /* SwiftUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A20000000000000000000007 /* SwiftUI.framework */; };
+		A10000000000000000000008 /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A20000000000000000000008 /* AVFoundation.framework */; };
+		A10000000000000000000009 /* AneesVoiceKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A20000000000000000000011 /* AneesVoiceKit.framework */; };
+		A1000000000000000000000A /* AneesVoiceKit.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = A20000000000000000000011 /* AneesVoiceKit.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		A1000000000000000000000B /* AneesVoiceKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A20000000000000000000011 /* AneesVoiceKit.framework */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		A30000000000000000000001 = {isa = PBXContainerItemProxy; containerPortal = A00000000000000000000001; proxyType = 1; remoteGlobalIDString = A50000000000000000000001; remoteInfo = AneesVoiceKit; };
+		A30000000000000000000002 = {isa = PBXContainerItemProxy; containerPortal = A00000000000000000000001; proxyType = 1; remoteGlobalIDString = A50000000000000000000001; remoteInfo = AneesVoiceKit; };
+		A30000000000000000000003 = {isa = PBXContainerItemProxy; containerPortal = A00000000000000000000001; proxyType = 1; remoteGlobalIDString = A50000000000000000000002; remoteInfo = AneesVoicePad; };
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		A60000000000000000000024 /* Embed Frameworks */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 10;
+			files = (B10000000000000000000003, A1000000000000000000000A /* AneesVoiceKit.framework in Embed Frameworks */, );
+			name = "Embed Frameworks";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+        B20000000000000000000008 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActionIntents.swift; sourceTree = "<group>"; };
+        B20000000000000000000007 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActionCanvas.swift; sourceTree = "<group>"; };
+        F20000000000000000000010 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopAgent.swift; sourceTree = "<group>"; };
+        F20000000000000000000009 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacWorkflow.swift; sourceTree = "<group>"; };
+        F20000000000000000000008 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopOverlay.swift; sourceTree = "<group>"; };
+        F20000000000000000000007 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopReview.swift; sourceTree = "<group>"; };
+        F20000000000000000000006 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveDesktop.swift; sourceTree = "<group>"; };
+        F20000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopInput.swift; sourceTree = "<group>"; };
+        F20000000000000000000004 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopStream.swift; sourceTree = "<group>"; };
+        F20000000000000000000003 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = native/voice/outlook.swift; sourceTree = SOURCE_ROOT; };
+        F20000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpokenCommand.swift; sourceTree = "<group>"; };
+        C20000000000000000000003 = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = QwenPromptBridge.mm; sourceTree = "<group>"; };
+        F20000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceCloud.swift; sourceTree = "<group>"; };
+        E20000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceAction.swift; sourceTree = "<group>"; };
+        D20000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceScreen.swift; sourceTree = "<group>"; };
+        C20000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = WhisperProbeBridge.cpp; sourceTree = "<group>"; };
+        B20000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalModelProbe.swift; sourceTree = "<group>"; };
+        B20000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = llama.xcframework; path = "llama.cpp/build-apple/llama.xcframework"; sourceTree = SOURCE_ROOT; };
+		A20000000000000000000001 /* VoiceSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceSession.swift; sourceTree = "<group>"; };
+		A20000000000000000000002 /* VoiceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceView.swift; sourceTree = "<group>"; };
+		A20000000000000000000003 /* VoiceAudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceAudio.swift; sourceTree = "<group>"; };
+		A20000000000000000000004 /* AneesVoicePadApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AneesVoicePadApp.swift; sourceTree = "<group>"; };
+		A20000000000000000000005 /* VoiceSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceSessionTests.swift; sourceTree = "<group>"; };
+		A20000000000000000000006 /* VoicePadUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoicePadUITests.swift; sourceTree = "<group>"; };
+		A20000000000000000000007 /* SwiftUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SwiftUI.framework; path = System/Library/Frameworks/SwiftUI.framework; sourceTree = SDKROOT; };
+		A20000000000000000000008 /* AVFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVFoundation.framework; path = System/Library/Frameworks/AVFoundation.framework; sourceTree = SDKROOT; };
+		A20000000000000000000011 /* AneesVoiceKit.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = AneesVoiceKit.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		A20000000000000000000012 /* AneesVoicePad.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AneesVoicePad.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A20000000000000000000013 /* AneesVoiceKitTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = AneesVoiceKitTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		A20000000000000000000014 /* AneesVoicePadUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = AneesVoicePadUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A60000000000000000000012 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000007 /* SwiftUI.framework */, A10000000000000000000008 /* AVFoundation.framework */, ); runOnlyForDeploymentPostprocessing = 0; };
+		A60000000000000000000022 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (B10000000000000000000002, A10000000000000000000009 /* AneesVoiceKit.framework */, ); runOnlyForDeploymentPostprocessing = 0; };
+		A60000000000000000000032 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (A1000000000000000000000B /* AneesVoiceKit.framework */, ); runOnlyForDeploymentPostprocessing = 0; };
+		A60000000000000000000042 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		A40000000000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				A40000000000000000000002 /* Shared */,
+				A40000000000000000000003 /* iPad */,
+				A40000000000000000000004 /* Tests */,
+				A40000000000000000000005 /* Frameworks */,
+				A40000000000000000000006 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A40000000000000000000002 /* Shared */ = {
+			isa = PBXGroup;
+			children = (F20000000000000000000001, F20000000000000000000010, F20000000000000000000009, F20000000000000000000008, F20000000000000000000007, F20000000000000000000006, F20000000000000000000005, F20000000000000000000004, F20000000000000000000003, F20000000000000000000002, E20000000000000000000001, D20000000000000000000001, A20000000000000000000001 /* VoiceSession.swift */, A20000000000000000000002 /* VoiceView.swift */, A20000000000000000000003 /* VoiceAudio.swift */, );
+			name = Shared;
+			path = voice/Shared;
+			sourceTree = "<group>";
+		};
+		A40000000000000000000003 /* iPad */ = {isa = PBXGroup; children = (C20000000000000000000003, C20000000000000000000001, B20000000000000000000001, B20000000000000000000007, B20000000000000000000008, A20000000000000000000004 /* AneesVoicePadApp.swift */, ); name = iPad; path = voice/iPad; sourceTree = "<group>"; };
+		A40000000000000000000004 /* Tests */ = {isa = PBXGroup; children = (A20000000000000000000005 /* VoiceSessionTests.swift */, A20000000000000000000006 /* VoicePadUITests.swift */, ); name = Tests; path = voice/Tests; sourceTree = "<group>"; };
+		A40000000000000000000005 /* Frameworks */ = {isa = PBXGroup; children = (B20000000000000000000002, A20000000000000000000007 /* SwiftUI.framework */, A20000000000000000000008 /* AVFoundation.framework */, ); name = Frameworks; sourceTree = "<group>"; };
+		A40000000000000000000006 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A20000000000000000000011 /* AneesVoiceKit.framework */,
+				A20000000000000000000012 /* AneesVoicePad.app */,
+				A20000000000000000000013 /* AneesVoiceKitTests.xctest */,
+				A20000000000000000000014 /* AneesVoicePadUITests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A50000000000000000000001 /* AneesVoiceKit */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A80000000000000000000001;
+			buildPhases = (A60000000000000000000011 /* Sources */, A60000000000000000000012 /* Frameworks */, );
+			buildRules = ();
+			dependencies = ();
+			name = AneesVoiceKit;
+			productName = AneesVoiceKit;
+			productReference = A20000000000000000000011 /* AneesVoiceKit.framework */;
+			productType = "com.apple.product-type.framework";
+		};
+		A50000000000000000000002 /* AneesVoicePad */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A80000000000000000000002;
+			buildPhases = (A60000000000000000000021 /* Sources */, A60000000000000000000022 /* Frameworks */, A60000000000000000000023 /* Resources */, A60000000000000000000024 /* Embed Frameworks */, A60000000000000000000025 /* Offline wiki */, );
+			buildRules = ();
+			dependencies = (A70000000000000000000001 /* AneesVoiceKit */, );
+			name = AneesVoicePad;
+			productName = AneesVoicePad;
+			productReference = A20000000000000000000012 /* AneesVoicePad.app */;
+			productType = "com.apple.product-type.application";
+		};
+		A50000000000000000000003 /* AneesVoiceKitTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A80000000000000000000003;
+			buildPhases = (A60000000000000000000031 /* Sources */, A60000000000000000000032 /* Frameworks */, );
+			buildRules = ();
+			dependencies = (A70000000000000000000002 /* AneesVoiceKit */, );
+			name = AneesVoiceKitTests;
+			productName = AneesVoiceKitTests;
+			productReference = A20000000000000000000013 /* AneesVoiceKitTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		A50000000000000000000004 /* AneesVoicePadUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A80000000000000000000004;
+			buildPhases = (A60000000000000000000041 /* Sources */, A60000000000000000000042 /* Frameworks */, );
+			buildRules = ();
+			dependencies = (A70000000000000000000003 /* AneesVoicePad */, );
+			name = AneesVoicePadUITests;
+			productName = AneesVoicePadUITests;
+			productReference = A20000000000000000000014 /* AneesVoicePadUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A00000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastUpgradeCheck = 2720;
+				TargetAttributes = {
+					A50000000000000000000004 = { TestTargetID = A50000000000000000000002; };
+				};
+			};
+			buildConfigurationList = A80000000000000000000000;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en, Base, );
+			mainGroup = A40000000000000000000001;
+			productRefGroup = A40000000000000000000006 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A50000000000000000000001 /* AneesVoiceKit */,
+				A50000000000000000000002 /* AneesVoicePad */,
+				A50000000000000000000003 /* AneesVoiceKitTests */,
+				A50000000000000000000004 /* AneesVoicePadUITests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXShellScriptBuildPhase section */
+        A60000000000000000000025 /* Offline wiki */ = {
+            isa = PBXShellScriptBuildPhase;
+            alwaysOutOfDate = 1;
+            buildActionMask = 2147483647;
+            files = ();
+            inputPaths = ();
+            outputPaths = ("$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/AneesWiki.json", "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/LICENSE-llama.cpp", "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/LICENSE-whisper.cpp");
+            runOnlyForDeploymentPostprocessing = 0;
+            shellPath = /bin/bash;
+            shellScript = "set -euo pipefail\ncd \"$SRCROOT\"\npython3 tools/anees_wiki.py --bundle \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/AneesWiki.json\"\ncp llama.cpp/LICENSE \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/LICENSE-llama.cpp\"\ncp build-native/whisper.cpp-1.9.6/LICENSE \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/LICENSE-whisper.cpp\"\n";
+        };
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A60000000000000000000023 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A60000000000000000000011 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (F10000000000000000000001, F10000000000000000000010, F10000000000000000000009, F10000000000000000000008, F10000000000000000000007, F10000000000000000000006, F10000000000000000000005, F10000000000000000000004, F10000000000000000000003, F10000000000000000000002, E10000000000000000000001, D10000000000000000000001, A10000000000000000000001 /* VoiceSession.swift */, A10000000000000000000002 /* VoiceView.swift */, A10000000000000000000003 /* VoiceAudio.swift */, ); runOnlyForDeploymentPostprocessing = 0; };
+		A60000000000000000000021 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (C10000000000000000000003, C10000000000000000000001, B10000000000000000000001, B10000000000000000000007, B10000000000000000000008, A10000000000000000000004 /* AneesVoicePadApp.swift */, ); runOnlyForDeploymentPostprocessing = 0; };
+		A60000000000000000000031 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000005 /* VoiceSessionTests.swift */, ); runOnlyForDeploymentPostprocessing = 0; };
+		A60000000000000000000041 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000006 /* VoicePadUITests.swift */, ); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		A70000000000000000000001 /* AneesVoiceKit */ = {isa = PBXTargetDependency; target = A50000000000000000000001; targetProxy = A30000000000000000000001; };
+		A70000000000000000000002 /* AneesVoiceKit */ = {isa = PBXTargetDependency; target = A50000000000000000000001; targetProxy = A30000000000000000000002; };
+		A70000000000000000000003 /* AneesVoicePad */ = {isa = PBXTargetDependency; target = A50000000000000000000002; targetProxy = A30000000000000000000003; };
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		A90000000000000000000000 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {SWIFT_VERSION = 5.0; ALWAYS_SEARCH_USER_PATHS = NO; MACOSX_DEPLOYMENT_TARGET = 15.0; IPHONEOS_DEPLOYMENT_TARGET = 18.0; CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; SUPPORTED_PLATFORMS = "macosx iphoneos iphonesimulator";}; };
+		A90000000000000000000001 = {isa = XCBuildConfiguration; name = Release; buildSettings = {SWIFT_VERSION = 5.0; ALWAYS_SEARCH_USER_PATHS = NO; MACOSX_DEPLOYMENT_TARGET = 15.0; IPHONEOS_DEPLOYMENT_TARGET = 18.0; CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; SUPPORTED_PLATFORMS = "macosx iphoneos iphonesimulator";}; };
+		A90000000000000000000010 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {SWIFT_VERSION = 5.0; ALWAYS_SEARCH_USER_PATHS = NO; MACOSX_DEPLOYMENT_TARGET = 15.0; IPHONEOS_DEPLOYMENT_TARGET = 18.0; CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; PRODUCT_NAME = "$(TARGET_NAME)"; PRODUCT_BUNDLE_IDENTIFIER = local.anees.voice.kit; DEFINES_MODULE = YES; SUPPORTED_PLATFORMS = "macosx iphoneos iphonesimulator"; SDKROOT = auto; SKIP_INSTALL = YES; DYLIB_INSTALL_NAME_BASE = "@rpath"; SWIFT_INSTALL_OBJC_HEADER = YES; ENABLE_TESTABILITY = YES;}; };
+		A90000000000000000000011 = {isa = XCBuildConfiguration; name = Release; buildSettings = {SWIFT_VERSION = 5.0; ALWAYS_SEARCH_USER_PATHS = NO; MACOSX_DEPLOYMENT_TARGET = 15.0; IPHONEOS_DEPLOYMENT_TARGET = 18.0; CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; PRODUCT_NAME = "$(TARGET_NAME)"; PRODUCT_BUNDLE_IDENTIFIER = local.anees.voice.kit; DEFINES_MODULE = YES; SUPPORTED_PLATFORMS = "macosx iphoneos iphonesimulator"; SDKROOT = auto; SKIP_INSTALL = YES; DYLIB_INSTALL_NAME_BASE = "@rpath"; SWIFT_INSTALL_OBJC_HEADER = YES; ENABLE_TESTABILITY = YES;}; };
+		A90000000000000000000020 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {SWIFT_VERSION = 5.0; ALWAYS_SEARCH_USER_PATHS = NO; MACOSX_DEPLOYMENT_TARGET = 15.0; IPHONEOS_DEPLOYMENT_TARGET = 18.0; CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; PRODUCT_NAME = "$(TARGET_NAME)"; PRODUCT_BUNDLE_IDENTIFIER = local.anees.voice.pad; CLANG_ENABLE_OBJC_ARC = YES; ENABLE_USER_SCRIPT_SANDBOXING = NO; CLANG_CXX_LANGUAGE_STANDARD = "c++17"; SWIFT_OBJC_BRIDGING_HEADER = voice/iPad/WhisperProbeBridge.h; HEADER_SEARCH_PATHS = ("$(SRCROOT)/build-native/whisper.cpp-1.9.6/include", "$(SRCROOT)/build-native/whisper.cpp-1.9.6/src", "$(SRCROOT)/llama.cpp/ggml/include"); GCC_PREPROCESSOR_DEFINITIONS = ("$(inherited)", GGML_USE_CPU, GGML_USE_METAL, GGML_USE_BLAS); SDKROOT = iphoneos; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; TARGETED_DEVICE_FAMILY = "1,2"; INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES; INFOPLIST_KEY_NSMicrophoneUsageDescription = "Transcribe spoken questions and action requests on this device."; INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "Turn spoken action requests into editable text on this device."; INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"; INFOPLIST_KEY_UILaunchScreen_Generation = YES; LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";}; };
+		A90000000000000000000021 = {isa = XCBuildConfiguration; name = Release; buildSettings = {SWIFT_VERSION = 5.0; ALWAYS_SEARCH_USER_PATHS = NO; MACOSX_DEPLOYMENT_TARGET = 15.0; IPHONEOS_DEPLOYMENT_TARGET = 18.0; CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; PRODUCT_NAME = "$(TARGET_NAME)"; PRODUCT_BUNDLE_IDENTIFIER = local.anees.voice.pad; CLANG_ENABLE_OBJC_ARC = YES; ENABLE_USER_SCRIPT_SANDBOXING = NO; CLANG_CXX_LANGUAGE_STANDARD = "c++17"; SWIFT_OBJC_BRIDGING_HEADER = voice/iPad/WhisperProbeBridge.h; HEADER_SEARCH_PATHS = ("$(SRCROOT)/build-native/whisper.cpp-1.9.6/include", "$(SRCROOT)/build-native/whisper.cpp-1.9.6/src", "$(SRCROOT)/llama.cpp/ggml/include"); GCC_PREPROCESSOR_DEFINITIONS = ("$(inherited)", GGML_USE_CPU, GGML_USE_METAL, GGML_USE_BLAS); SDKROOT = iphoneos; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; TARGETED_DEVICE_FAMILY = "1,2"; INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES; INFOPLIST_KEY_NSMicrophoneUsageDescription = "Transcribe spoken questions and action requests on this device."; INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "Turn spoken action requests into editable text on this device."; INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"; INFOPLIST_KEY_UILaunchScreen_Generation = YES; LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";}; };
+		A90000000000000000000030 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {SWIFT_VERSION = 5.0; ALWAYS_SEARCH_USER_PATHS = NO; MACOSX_DEPLOYMENT_TARGET = 15.0; IPHONEOS_DEPLOYMENT_TARGET = 18.0; CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; PRODUCT_NAME = "$(TARGET_NAME)"; PRODUCT_BUNDLE_IDENTIFIER = local.anees.voice.kit.tests; SUPPORTED_PLATFORMS = "macosx iphonesimulator iphoneos"; LD_RUNPATH_SEARCH_PATHS = "$(inherited) @loader_path/../Frameworks @loader_path/../../..";}; };
+		A90000000000000000000031 = {isa = XCBuildConfiguration; name = Release; buildSettings = {SWIFT_VERSION = 5.0; ALWAYS_SEARCH_USER_PATHS = NO; MACOSX_DEPLOYMENT_TARGET = 15.0; IPHONEOS_DEPLOYMENT_TARGET = 18.0; CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; PRODUCT_NAME = "$(TARGET_NAME)"; PRODUCT_BUNDLE_IDENTIFIER = local.anees.voice.kit.tests; SUPPORTED_PLATFORMS = "macosx iphonesimulator iphoneos"; LD_RUNPATH_SEARCH_PATHS = "$(inherited) @loader_path/../Frameworks @loader_path/../../..";}; };
+		A90000000000000000000040 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {SWIFT_VERSION = 5.0; ALWAYS_SEARCH_USER_PATHS = NO; MACOSX_DEPLOYMENT_TARGET = 15.0; IPHONEOS_DEPLOYMENT_TARGET = 18.0; CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; PRODUCT_NAME = "$(TARGET_NAME)"; PRODUCT_BUNDLE_IDENTIFIER = local.anees.voice.pad.uitests; SDKROOT = iphoneos; TARGETED_DEVICE_FAMILY = "1,2"; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; TEST_TARGET_NAME = AneesVoicePad;}; };
+		A90000000000000000000041 = {isa = XCBuildConfiguration; name = Release; buildSettings = {SWIFT_VERSION = 5.0; ALWAYS_SEARCH_USER_PATHS = NO; MACOSX_DEPLOYMENT_TARGET = 15.0; IPHONEOS_DEPLOYMENT_TARGET = 18.0; CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; PRODUCT_NAME = "$(TARGET_NAME)"; PRODUCT_BUNDLE_IDENTIFIER = local.anees.voice.pad.uitests; SDKROOT = iphoneos; TARGETED_DEVICE_FAMILY = "1,2"; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; TEST_TARGET_NAME = AneesVoicePad;}; };
+/* End XCBuildConfiguration section */
+/* Begin XCConfigurationList section */
+		A80000000000000000000000 = {isa = XCConfigurationList; buildConfigurations = (A90000000000000000000000, A90000000000000000000001); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		A80000000000000000000001 = {isa = XCConfigurationList; buildConfigurations = (A90000000000000000000010, A90000000000000000000011); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		A80000000000000000000002 = {isa = XCConfigurationList; buildConfigurations = (A90000000000000000000020, A90000000000000000000021); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		A80000000000000000000003 = {isa = XCConfigurationList; buildConfigurations = (A90000000000000000000030, A90000000000000000000031); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		A80000000000000000000004 = {isa = XCConfigurationList; buildConfigurations = (A90000000000000000000040, A90000000000000000000041); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+/* End XCConfigurationList section */
+	};
+	rootObject = A00000000000000000000001;
+}

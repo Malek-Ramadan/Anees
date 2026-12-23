@@ -1,0 +1,118 @@
+--- mul_mv.metal
++++ qwen4-mul_mv.metal
+@@ -2155,6 +2155,12 @@
+     kernel_mul_mv_iq2_xs_f32_disp<constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+ }
+ 
++// Convert four IQ3 magnitudes and byte masks to signed values at once.
++// Each magnitude is in [1, 62], so g - 1 never borrows from the next byte.
++inline float4 iq3_signed_grid(uint grid, uint mask) {
++    return float4(as_type<char4>((grid - (mask & 0x01010101u)) ^ mask));
++}
++
+ // FC_mul_mv_split: for nb32 < 32 (nb32 divides 32), 32/nb32 threads share each chunk and each takes a slice of the rows
+ template<int nr0, typename args_t>
+ void kernel_mul_mv_iq3_xxs_f32_impl(
+@@ -2196,26 +2202,15 @@
+     device const block_iq3_xxs * x = (device const block_iq3_xxs *) (src0 + offset0);
+     device const float         * y = (device const float         *) (src1 + offset1);
+ 
+-    float yl[32];
++    float4 yl[8];
+     float sumf[nr0]={0.f};
+ 
+-    threadgroup uint32_t * svalues = (threadgroup uint32_t *)(shmem);
+-    threadgroup uint8_t  * ssigns  = (threadgroup uint8_t  *)(svalues + 256);
+-    {
+-        int nval = 4;
+-        int pos  = (32*sgitg + tiisg)*nval;
+-        for (int i = 0; i < nval; ++i) svalues[pos + i] = iq3xxs_grid[pos + i];
+-        nval = 2;
+-        pos  = (32*sgitg + tiisg)*nval;
+-        for (int i = 0; i < nval; ++i) ssigns[pos+i] = ksigns_iq2xs[pos+i];
+-        threadgroup_barrier(mem_flags::mem_threadgroup);
+-    }
+-
++    (void) shmem;
+     device const float * y4 = y + 32 * ix;
+ 
+     for (int ib32 = ix; ib32 < nb32; ib32 += ntx) {
+-        for (short i = 0; i < 32; ++i) {
+-            yl[i] = y4[i];
++        FOR_UNROLL (short i = 0; i < 8; ++i) {
++            yl[i] = ((device const float4 *) y4)[i];
+         }
+ 
+         const int ibl = ib32 / (QK_K / 32);
+@@ -2232,14 +2227,12 @@
+             const float d = db * (0.5f + (aux32 >> 28));
+ 
+             float2 sum = {0};
+-            for (short l = 0; l < 4; ++l) {
+-                const threadgroup uint8_t * grid1 = (const threadgroup uint8_t *)(svalues + q3[2*l+0]);
+-                const threadgroup uint8_t * grid2 = (const threadgroup uint8_t *)(svalues + q3[2*l+1]);
+-                const uint8_t signs = ssigns[(aux32 >> 7*l) & 127];
+-                for (short j = 0; j < 4; ++j) {
+-                    sum[0] += yl[8*l + j + 0] * grid1[j] * (signs & kmask_iq2xs[j+0] ? -1.f : 1.f);
+-                    sum[1] += yl[8*l + j + 4] * grid2[j] * (signs & kmask_iq2xs[j+4] ? -1.f : 1.f);
+-                }
++            FOR_UNROLL (short l = 0; l < 4; ++l) {
++                const uint2 mask = as_type<uint2>(ksigns64[(aux32 >> (7*l)) & 127u]);
++                const uint g0 = iq3xxs_grid[q3[2*l]];
++                const uint g1 = iq3xxs_grid[q3[2*l+1]];
++                sum.x += dot(yl[2*l],   iq3_signed_grid(g0, mask.x));
++                sum.y += dot(yl[2*l+1], iq3_signed_grid(g1, mask.y));
+             }
+             sumf[row] += d * (sum[0] + sum[1]);
+ 
+@@ -2332,22 +2325,15 @@
+     device const block_iq3_s * x = (device const block_iq3_s *) (src0 + offset0);
+     device const float       * y = (device const float       *) (src1 + offset1);
+ 
+-    float yl[32];
++    float4 yl[8];
+     float sumf[nr0]={0.f};
+ 
+-    threadgroup uint32_t * svalues = (threadgroup uint32_t *) shmem;
+-    {
+-        int nval = 8;
+-        int pos  = (32*sgitg + tiisg)*nval;
+-        for (int i = 0; i < nval; ++i) svalues[pos + i] = iq3s_grid[pos + i];
+-        threadgroup_barrier(mem_flags::mem_threadgroup);
+-    }
+-
++    (void) shmem;
+     device const float * y4 = y + 32 * ix;
+ 
+     for (int ib32 = ix; ib32 < nb32; ib32 += ntx) {
+-        for (short i = 0; i < 32; ++i) {
+-            yl[i] = y4[i];
++        FOR_UNROLL (short i = 0; i < 8; ++i) {
++            yl[i] = ((device const float4 *) y4)[i];
+         }
+ 
+         const int ibl = ib32 / (QK_K / 32);
+@@ -2365,15 +2351,14 @@
+             const float d = db * (1 + 2*((sc[0] >> 4*(ib%2)) & 0xf));
+ 
+             float2 sum = {0};
+-            for (short l = 0; l < 4; ++l) {
+-                const threadgroup uint32_t * table1 = qh[0] & kmask_iq2xs[2*l+0] ? svalues + 256 : svalues;
+-                const threadgroup uint32_t * table2 = qh[0] & kmask_iq2xs[2*l+1] ? svalues + 256 : svalues;
+-                const threadgroup uint8_t * grid1 = (const threadgroup uint8_t *)(table1 + qs[2*l+0]);
+-                const threadgroup uint8_t * grid2 = (const threadgroup uint8_t *)(table2 + qs[2*l+1]);
+-                for (short j = 0; j < 4; ++j) {
+-                    sum[0] += yl[8*l + j + 0] * grid1[j] * select(1, -1, signs[l] & kmask_iq2xs[j+0]);
+-                    sum[1] += yl[8*l + j + 4] * grid2[j] * select(1, -1, signs[l] & kmask_iq2xs[j+4]);
+-                }
++            FOR_UNROLL (short l = 0; l < 4; ++l) {
++                const uint bits = signs[l];
++                const uint2 lanes = uint2(bits & 15u, bits >> 4);
++                const uint2 mask = ((lanes * 0x00204081u) & 0x01010101u) * 255u;
++                const uint g0 = iq3s_grid[qs[2*l]   | ((uint(qh[0]) << (8-2*l)) & 256u)];
++                const uint g1 = iq3s_grid[qs[2*l+1] | ((uint(qh[0]) << (7-2*l)) & 256u)];
++                sum.x += dot(yl[2*l],   iq3_signed_grid(g0, mask.x));
++                sum.y += dot(yl[2*l+1], iq3_signed_grid(g1, mask.y));
+             }
+             sumf[row] += d * (sum[0] + sum[1]);
+ 

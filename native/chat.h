@@ -1,0 +1,318 @@
+#pragma once
+#include "eval.h"
+#include "reply.h"
+#include <random>
+#include <functional>
+namespace q4 {
+struct Options {
+    unsigned ctx=32768, limit=0, thinkBudget=ReplyBudget::defaultReasoning, draft=2, batch=8, seed=1, shortlist=65536;
+    bool thinking=false, greedy=false, lookup=true, timings=true, spare=true, adaptive=true;
+};
+
+// Extra proposals cost an expert lookup and a verification row. Stop making
+// second guesses for a while if too few actually reach the output.
+struct DraftWindow {
+    unsigned trials=0,hits=0,pause=0;
+    bool allow(){
+        if(!pause) return true;
+        --pause;
+        return false;
+    }
+    void record(bool accepted){
+        hits+=accepted;
+        if(++trials==12){
+            if(hits<8) pause=32;
+            hits=trials=0;
+        }
+    }
+};
+
+// Always draw answer text from the target. When its sample differs from
+// a proposal, discard that proposal and its entire suffix, and emit the sample.
+// Only target draws advance the RNG, even in stochastic mode.
+struct Sampler {
+    Options options;
+    std::mt19937 rng;
+    Sampler(const Options &o):options(o),rng(o.seed){}
+    int sample(float *v, const vector<int> &history, unsigned end) {
+        if(options.greedy) return best(v);
+        if(!options.thinking) {
+            int previous[64],n=0;
+            for(unsigned i=end>64?end-64:0;i<end;i++) {
+                int t=history[i];
+                if(std::find(previous,previous+n,t)==previous+n) {
+                    previous[n++]=t;
+                    v[t]-=1.5f;
+                }
+            }
+        }
+        // Same top-k, top-p, temperature order as the local chat settings.
+        constexpr int K=20;
+        int ids[K];
+        for(int j=0;j<K;j++) ids[j]=j;
+        auto better=[&](int a,int b){return v[a]>v[b] || (v[a]==v[b] && a<b);};
+        std::sort(ids,ids+K,better);
+        for(int j=K;j<int(Vocab);j++) if(v[j]>v[ids[K-1]]) {
+            int k=K-1;
+            while(k && better(j,ids[k-1])) {ids[k]=ids[k-1]; k--;}
+            ids[k]=j;
+        }
+        double p[K],sum=0;
+        for(int j=0;j<K;j++) sum+=p[j]=exp(double(v[ids[j]]-v[ids[0]]));
+        double cdf=0;
+        int k=0;
+        do { cdf+=p[k++]; } while(k<K && cdf<(options.thinking?.95:.8)*sum);
+        if(!options.thinking) for(int j=0;j<k;j++) p[j]=pow(p[j],1/.7);
+        return ids[std::discrete_distribution<int>(p,p+k)(rng)];
+    }
+};
+
+struct Cancelled {};
+// One set of callbacks, accepted IDs and statistics for both Mac chat engines.
+struct ChatSession {
+    std::function<void(int,const string&)> emit=[](int,const string &s){std::cout<<s<<std::flush;};
+    std::function<bool()> cancelled=[] { return false; };
+    std::function<bool()> answerNow=[] {return false;};
+    std::function<void(unsigned prompt,unsigned capacity,unsigned reasoning)> onBegin;
+    std::function<void(unsigned done,unsigned total)> onPrefill;
+    std::function<void(size_t done,size_t total)> onLoad;
+    struct Stats {
+        size_t count=0,context=0;
+        double rate=0;
+        bool truncated=false,stopped=false;
+        unsigned reasoningTokens=0;
+        ReplyBudget::Switch transition=ReplyBudget::Switch::Natural;
+        size_t peakBudgetBytes=0,spareHits=0;
+    } stats;
+    Tokenizer &tok;
+    Options o;
+    vector<int> tokens;
+    unsigned pos=0;
+    ChatSession(Tokenizer &tokenizer,Options options):tok(tokenizer),o(options){tokens.reserve(o.ctx);}
+    virtual ~ChatSession()=default;
+    virtual void turn(const string &user,const vector<int> &prefix={},const vector<Visual> &added={})=0;
+    virtual bool loaded() const=0;
+    virtual void releaseWeights()=0;
+    virtual bool endsReasoning(int token) const=0;
+};
+struct Session : ChatSession {
+    Engine &e;
+    Sampler sampler;
+    std::array<float,8192> last{};
+    Session(Engine &engine,Tokenizer &tokenizer,Options options):
+        ChatSession(tokenizer,options),e(engine),sampler(options){}
+    bool loaded() const override {return e.active!=nullptr;}
+    void releaseWeights() override {e.rest();}
+    bool endsReasoning(int token) const override {return Tokenizer::endsThinking(token);}
+    void clear() {e.clearKV(); e.visuals.clear(); pos=0; tokens.clear(); last.fill(0); sampler.rng.seed(o.seed);}
+
+    void commit(unsigned n, bool firstDraftCached) {
+        if(e.withDraft) {
+            // Align the MTP inputs with (token[t], target_hidden[t-1]).
+            const unsigned start=firstDraftCached?1:0;
+            if(n>start) {
+                if(!start) memcpy(e.shifted.data(),last.data(),8192*4);
+                if(n>1) memcpy(e.shifted.data()+8192,e.hidden.data(),(n-1)*8192*4);
+                e.draft(tokens.data()+pos+start,e.shifted.add(start*8192*4),pos+start,n-start,0);
+            }
+            memcpy(last.data(),e.hidden.data()+(n-1)*8192,8192*4);
+        }
+        pos+=n;
+    }
+
+    unsigned lookup(unsigned maxCount) {
+        if(!o.lookup || !maxCount || tokens.size()<9) return 0;
+        const unsigned end=tokens.size();
+        // Most recent exact 8-token match. A likely continuation can be copied
+        // from any earlier turn, any language or a long user-supplied document.
+        for(int j=int(end)-1;j>=8;--j) {
+            if(tokens[j-1]!=tokens.back() || memcmp(tokens.data()+j-8,tokens.data()+end-8,8*4)) continue;
+            unsigned n=std::min(maxCount,end-unsigned(j));
+            for(unsigned i=0;i<n;i++) {
+                // Repeated answers often match right up to an earlier turn's
+                // delimiter. Stop before it, even if the target agrees.
+                if(tok.stop(tokens[j+i]) || (tokens[j+i]>=248053 && tokens[j+i]<=248057)) return i;
+                tokens.push_back(tokens[j+i]);
+            }
+            return n;
+        }
+        return 0;
+    }
+
+    void turn(const string &user,const vector<int> &prefix={},const vector<Visual> &added={}) override {
+        const auto before=tokens.size();
+        const auto previousImages=e.visuals.size();
+        unsigned offset=0;
+        auto t=tok.turn(user,tokens.empty(),o.thinking,prefix,&offset);
+        const unsigned cap=ReplyBudget::capacity(o.ctx,before+t.size(),o.limit);
+        const auto randomState=sampler.rng;
+        // A discarded prefill or partial batch must be replayed next turn.
+        // Return its KV allocation now, including any partially grown buffers.
+        auto rollback=[&]{
+            tokens.resize(before);
+            e.visuals.resize(previousImages);
+            e.clearKV();
+            pos=0;
+            last.fill(0);
+            sampler.rng=randomState;
+        };
+        try {
+            for(auto image:added){
+                image.start+=before+offset;
+                e.visuals.push_back(image);
+            }
+            generate(t,cap);
+        } catch(...) {
+            rollback();
+            throw;
+        }
+    }
+
+    void generate(const vector<int> &t,unsigned cap) {
+        const unsigned prompt=unsigned(tokens.size()+t.size());
+        ReplyBudget budget(o.thinking,cap,o.thinkBudget);
+        if(onBegin) onBegin(prompt,cap,budget.allowance);
+        struct Release {
+            Engine &e;
+            bool retain=false;
+            ~Release(){ e.rest(retain); }
+        } release{e};
+        e.hotBudget.adaptive=o.spare;
+        if(e.resume(prompt,[&](size_t done){
+            if(cancelled()) throw Cancelled();
+            if(onLoad) onLoad(done,e.config.preloadBytes(e.withDraft));
+        })) {
+            pos=0; last.fill(0);
+        }
+        tokens.insert(tokens.end(),t.begin(),t.end());
+        const unsigned newPrompt=prompt-pos;
+        double start=now();
+        while(pos<prompt) {
+            if(cancelled()) throw Cancelled();
+            unsigned n=std::min(o.batch,prompt-pos);
+            e.forward(tokens,pos,n,pos+n==prompt?Engine::Last:Engine::None);
+            commit(n,false);
+            if(onPrefill && newPrompt>64 && pos<prompt) onPrefill(pos-(prompt-newPrompt),newPrompt);
+        }
+        if(cancelled()) throw Cancelled();
+        auto choose=[&](float *v,unsigned end){
+            return budget.choose(v,budget.reasoning && answerNow(),[&]{return sampler.sample(v,tokens,end);});
+        };
+        auto publish=[&](int id){
+            auto piece=tok.piece(id);
+            budget.accept(id,piece);
+            emit(id,piece);
+        };
+        int next=choose(e.logits.data(),pos);
+        double begin=now();
+        if(e.active->cache) e.active->cache->misses=0;
+        // Enable only after the dense weights and prompt have been used.
+        e.adaptiveCache=o.spare && e.config.streamed() && e.config.quant==Quant::Q4;
+        unsigned drafted=0,accepted=0,matched=0,passes=0,extended=0,extraHits=0;
+        unsigned attempted=0,hits=0,cooldown=0;
+        DraftWindow second;
+        while(!tok.stop(next)) {
+            publish(next);
+            tokens.push_back(next);
+            if(tokens.size()-prompt>=cap || cancelled()) break;
+            if(o.spare && e.active->cache && e.config.quant!=Quant::Q4) e.active->cache->rebalance(passes==0);
+            unsigned room=std::min(MaxBatch-1,prompt+cap-unsigned(tokens.size())-1);
+            // Never evaluate a draft suffix past a scheduled phase change.
+            if(budget.reasoning) room=std::min(room,budget.allowance-budget.used);
+            unsigned guesses=lookup(room);
+            bool mtp=false;
+            if(guesses) matched+=guesses;
+            else if(cooldown) --cooldown;
+            else if(e.withDraft && o.draft && room) {
+                memcpy(e.shifted.data(),last.data(),8192*4);
+                const unsigned depth=std::min(room,o.draft);
+                for(unsigned i=0;i<depth;i++){
+                    if(i && cancelled()) break;
+                    // Never cross a reasoning boundary or extend an uncertain
+                    // proposal. The target still samples every output token.
+                    const bool probe=o.adaptive && !i && depth>1 && second.allow();
+                    bool confident=false;
+                    int proposal=e.draft(&tokens.back(),i?e.draftHidden:e.shifted,pos+i,1,o.shortlist,
+                                         o.adaptive && i?3.f:1.f,probe?&confident:nullptr);
+                    mtp=true; // even a declined first guess has populated KV
+                    if(proposal<0 || tok.stop(proposal)) break;
+                    tokens.push_back(proposal);
+                    ++guesses;
+                    if(o.adaptive && (!confident || Tokenizer::endsThinking(proposal))) break;
+                }
+            }
+            drafted+=guesses;
+            e.forward(tokens,pos,1+guesses,Engine::All);
+            ++passes;
+            unsigned j=0;
+            for(;j<=guesses;j++) {
+                if(cancelled()) break;
+                next=choose(e.logits.data()+j*Vocab,pos+j+1);
+                if(tok.stop(next) || j==guesses || tokens[pos+j+1]!=next) break;
+                ++accepted;
+                publish(next);
+            }
+            // Back off on low acceptance and probe again after 32 passes.
+            if(mtp && guesses) {
+                if(o.adaptive && guesses>1){
+                    ++extended;
+                    extraHits+=j>=2;
+                    second.record(j>=2);
+                }
+                attempted+=guesses;
+                hits+=j;
+                if(attempted>=24) {
+                    if(hits*4<attempted) cooldown=32;
+                    attempted=hits=0;
+                }
+            }
+            tokens.resize(pos+1+j);
+            commit(1+j,mtp);
+            if(cancelled()) break;
+        }
+        double elapsed=now()-begin;
+        auto count=tokens.size()-prompt;
+        stats={count,tokens.size(),count>1?(count-1)/elapsed:0,count==cap,cancelled(),budget.used,budget.reason};
+        release.retain=!stats.stopped;
+        if(e.active->cache){
+            stats.peakBudgetBytes=e.active->cache->peakBudgetBytes;
+            stats.spareHits=e.active->cache->spareHits;
+        }
+        if(o.timings) {
+            std::cout<<"\n"<<std::flush;
+            std::cerr<<"input "<<newPrompt<<" in "<<begin-start<<" s, generated "<<count
+                 <<" in "<<elapsed<<" s, "<<(count>1?(count-1)/elapsed:0)
+                 <<" t/s, "<<passes<<" target passes, accepted "<<accepted<<"/"<<drafted
+                 <<" ("<<matched<<" proposed by lookup), context "<<tokens.size()<<"/"<<o.ctx;
+            std::cerr<<", reply capacity "<<cap;
+            if(count==cap) std::cerr<<(tokens.size()==o.ctx?" [context full]":" [limit]");
+            if(o.thinking){
+                std::cerr<<", reasoning "<<budget.used<<"/"<<budget.allowance;
+                if(budget.reason!=ReplyBudget::Switch::Natural) std::cerr<<" [inserted end-of-thinking token]";
+            }
+            if(!e.active->cache){
+                std::cerr<<", preloaded "<<e.config.preloadBytes(e.withDraft)/double(ModelConfig::GiB)<<" GiB\n";
+                return;
+            }
+            const auto &cache=*e.active->cache;
+            const auto &head=e.active->proposer;
+            std::cerr<<", peak model buffers "<<e.maxBoundMiB<<" MiB"
+                     <<", final retained slots/layer "<<cache.quota
+                     <<", reclaimable cache budget "<<cache.peakSpareMiB<<" MiB"
+                     <<", generation loads "<<cache.misses<<" target experts and "
+                     <<(head?head->misses:0)<<" draft experts"
+                     <<", reused "<<(head?head->proposals*DraftExperts::count-head->misses:0)<<" draft experts"
+                     <<", accepted second guesses "<<extraHits<<"/"<<extended
+                     <<", retained "<<cache.carried<<" experts across "<<cache.resizes<<" resizes";
+            if(e.config.quant==Quant::Q4){
+                std::cerr<<", peak combined budget "<<stats.peakBudgetBytes/1e9<<" GB"
+                         <<", reclaimable hits "<<stats.spareHits
+                         <<", cache growth/shrink "<<cache.expansions<<"/"<<cache.contractions
+                         <<", purged banks "<<cache.discarded;
+                std::cerr<<(cache.packed.file>=0?", packed Q4_K":", original Q4_K shards");
+            }
+            std::cerr<<"\n";
+        }
+    }
+};
+}

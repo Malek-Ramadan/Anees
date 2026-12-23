@@ -1,0 +1,444 @@
+// Qwen4-35B-A3B. Input and output are contiguous float rows. Tensor weights
+// start at their original GGUF offsets. One expert slot per rank, shared last.
+// Requires the Metal declarations and tables of iq-tables.metal, sigmoid and silu.
+//
+// kernel               threadgroups    threads     output
+// moe_router           (65, B, 1)         128      logits[B,257]
+// moe_top8             (B, 1, 1)           32      ids[B,8] (uint), weights[B,9]
+// moe_gate_up          (128, 9, B)         64      mid[B,9,512]
+// moe_down             (256, 9, B)         64      projected[B,9,2048]
+// moe_sum              (4, B, 1)          128      out[B,2048]
+//
+// All groups are 1D
+// internally and the SIMD width is 32. No threadgroup storage is needed.
+
+kernel void moe_router(
+        device const float4 * x           [[buffer(0)]],
+        device const float4 * router      [[buffer(1)]],
+        device const float4 * shared_gate [[buffer(2)]],
+        device float * logits             [[buffer(3)]],
+        uint3 gid [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    const uint row = 4 * gid.x + sg;
+    if (row > 256) return;
+    device const float4 * w = row == 256 ? shared_gate : router + row * 512;
+    x += gid.y * 512;
+    float4 acc = 0;
+    #pragma unroll
+    for (uint i = 0; i < 16; ++i) {
+        const uint col = 32 * i + lane;
+        acc += x[col] * w[col];
+    }
+    const float value = simd_sum((acc.x + acc.y) + (acc.z + acc.w));
+    if (lane == 0) logits[gid.y * 257 + row] = value;
+}
+
+inline void moe_top8_impl(device const float *logits, device uint *ids,
+        device float *weights, device atomic_uint *error, uint3 gid, ushort lane) {
+    logits += gid.x * 257;
+    ids += gid.x * 8;
+    weights += gid.x * 9;
+    // Top-k is monotone under softmax. The all-expert denominator cancels
+    // when the selected weights are renormalized. Ties favor the lower id.
+    float c[8];
+    #pragma unroll
+    for (uint i = 0; i < 8; ++i) c[i] = logits[lane + 32 * i];
+    float selected = 0;
+    for (uint rank = 0; rank < 8; ++rank) {
+        float peak = c[0];
+        uint index = lane;
+        #pragma unroll
+        for (uint i = 1; i < 8; ++i) {
+            if (c[i] > peak) {
+                peak = c[i];
+                index = lane + 32 * i;
+            }
+        }
+        const float best = simd_max(peak);
+        const uint winner = simd_min(peak == best ? index : 256u);
+        if (lane == rank) {
+            selected = best;
+            // Streaming validates IDs on the CPU. A preloaded batch skips
+            // that handoff, so guard every index here and reject the batch
+            // at completion. Check float bits even under Metal fast math.
+            if (error && (winner >= 256u || (as_type<uint>(best) & 0x7f800000u) == 0x7f800000u)) {
+                atomic_store_explicit(error, 1u, memory_order_relaxed);
+                ids[rank] = 0;
+            } else ids[rank] = winner;
+        }
+        #pragma unroll
+        for (uint i = 0; i < 8; ++i) {
+            if (lane + 32 * i == winner) c[i] = -INFINITY;
+        }
+    }
+    const float top = simd_broadcast_first(selected);
+    const float p = lane < 8 ? exp(selected - top) : 0.0f;
+    const float denom = simd_sum(p);
+    if (lane < 8) weights[lane] = p / denom;
+    if (lane == 8) weights[8] = sigmoid(logits[256]);
+}
+
+kernel void moe_top8(
+        device const float *logits [[buffer(0)]], device uint *ids [[buffer(1)]],
+        device float *weights [[buffer(2)]], uint3 gid [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    moe_top8_impl(logits,ids,weights,nullptr,gid,lane);
+}
+
+kernel void moe_top8_direct(
+        device const float *logits [[buffer(0)]], device uint *ids [[buffer(1)]],
+        device float *weights [[buffer(2)]], device atomic_uint *error [[buffer(3)]],
+        uint3 gid [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    moe_top8_impl(logits,ids,weights,error,gid,lane);
+}
+
+// Grid values are positive bytes, so subtraction cannot borrow across lanes.
+// A negative entry maps g to ~(g - 1), then the signed bytes widen to F32.
+inline float4 moe_signed_grid(uint grid, uint mask) {
+    return float4(as_type<char4>((grid - (mask & 0x01010101u)) ^ mask));
+}
+
+inline float moe_xxs_32(device const block_iq3_xxs & block, uint chunk,
+                        thread const float4 * a) {
+    device const uchar * q = block.qs + 8 * chunk;
+    // Each XXS block is 98 bytes. Read the scale/sign word at 2-byte alignment.
+    device const ushort * sc = (device const ushort *)(block.qs + 64 + 4 * chunk);
+    const uint meta = uint(sc[0]) | (uint(sc[1]) << 16);
+    const float d = float(block.d) * (0.5f + float(meta >> 28));
+    float2 acc = 0;
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        const uint2 mask = as_type<uint2>(ksigns64[(meta >> (7 * i)) & 127]);
+        acc.x += dot(a[i * 2],     moe_signed_grid(iq3xxs_grid[q[i * 2]],     mask.x));
+        acc.y += dot(a[i * 2 + 1], moe_signed_grid(iq3xxs_grid[q[i * 2 + 1]], mask.y));
+    }
+    return d * (acc.x + acc.y);
+}
+
+// Each lane reads two adjacent groups of 8. The SIMD group covers the
+// 512 columns of a down projection without partitioning the row reduction.
+inline float moe_iq3s_16(device const block_iq3_s & block, uint part,
+                         thread const float4 * a) {
+    const uint chunk = part >> 1;
+    const uint scale = (block.scales[chunk >> 1] >> ((chunk & 1) * 4)) & 15;
+    const float d = float(block.d) * float(2 * scale + 1);
+    const uint high = uint(block.qh[chunk]) >> (4 * (part & 1));
+    device const uchar * q = block.qs + 4 * part;
+    float2 acc = 0;
+    #pragma unroll
+    for (uint i = 0; i < 2; ++i) {
+        const uint signs = block.signs[part * 2 + i];
+        const uint2 bits = uint2(signs & 15, signs >> 4);
+        const uint2 mask = ((bits * 0x00204081u) & 0x01010101u) * 255u;
+        const uint g0 = iq3s_grid[q[2 * i]     | ((high << (8 - 2 * i)) & 256)];
+        const uint g1 = iq3s_grid[q[2 * i + 1] | ((high << (7 - 2 * i)) & 256)];
+        acc.x += dot(a[2 * i],     moe_signed_grid(g0, mask.x));
+        acc.y += dot(a[2 * i + 1], moe_signed_grid(g1, mask.y));
+    }
+    return d * (acc.x + acc.y);
+}
+
+inline float moe_q8_dot8(device const block_q8_0 & block, uint offset, float4 a, float4 b) {
+    device const int8_t * q = block.qs + offset;
+    const float4 u(q[0], q[1], q[2], q[3]);
+    const float4 v(q[4], q[5], q[6], q[7]);
+    return float(block.d) * (dot(a, u) + dot(b, v));
+}
+
+// Two complete gate/up pairs per SIMD group. One activation load feeds all four dots.
+inline float4 moe_q8_gate_pair(device const float4 * x, device const block_q8_0 * gate,
+                              device const block_q8_0 * up, uint lane) {
+    float4 acc = 0;
+    const uint offset = (lane & 3) * 8;
+    #pragma clang loop unroll(disable)
+    for (uint i = 0; i < 8; ++i) {
+        const uint ib = i * 8 + (lane >> 2);
+        const uint base = i * 64 + lane * 2;
+        const float4 a = x[base], b = x[base + 1];
+        acc.x += moe_q8_dot8(gate[ib],      offset, a, b);
+        acc.y += moe_q8_dot8(up[ib],        offset, a, b);
+        acc.z += moe_q8_dot8(gate[ib + 64], offset, a, b);
+        acc.w += moe_q8_dot8(up[ib + 64],   offset, a, b);
+    }
+    return acc;
+}
+
+inline void moe_store_gate(float4 sums, device float2 * mid, uint lane) {
+    const float4 gu = simd_sum(sums);
+    if (lane == 0) *mid = float2(silu(gu.x) * gu.y, silu(gu.z) * gu.w);
+}
+
+// Bank sizes mirror ExpertCache::limits. A retained expert packs the two
+// 4096-block gate/up matrices and the down matrix in their original order.
+inline device const uchar * expert_weights(uint j, device const uchar *p0,
+        device const uchar *p1, device const uchar *p2, device const uchar *p3,
+        device const uchar *p4){
+    constexpr uint bytes=4096*(2*98+110);
+    if(j<4) return p0+j*bytes;
+    if(j<8) return p1+(j-4)*bytes;
+    if(j<11) return p2+(j-8)*bytes;
+    if(j<12) return p3;
+    return p4+(j-12)*bytes;
+}
+
+// The paged variant uses IDs 0..63 for shared scratch and 64+ for the layer.
+template<bool paged>
+inline void moe_gate_up_impl(
+        device const float4 * x,
+        device const uint * ids,
+        device const block_iq3_xxs * gate,
+        device const block_iq3_xxs * up,
+        device const block_q8_0 * shared_gate,
+        device const block_q8_0 * shared_up,
+        device float2 * mid,
+        device const uchar *p0,
+        device const uchar *p1,
+        device const uchar *p2,
+        device const uchar *p3,
+        device const uchar *p4,
+        uint3 gid,
+        ushort sg,
+        ushort lane) {
+    const uint pair = gid.x * 2 + sg;
+    x += gid.z * 512;
+    mid += (gid.z * 9 + gid.y) * 256 + pair;
+    if (gid.y == 8) {
+        const uint off = pair * 128;
+        moe_store_gate(moe_q8_gate_pair(x, shared_gate + off, shared_up + off, lane), mid, lane);
+        return;
+    }
+    uint expert = ids[gid.z * 8 + gid.y];
+    if(paged && expert>=64){
+        gate=(device const block_iq3_xxs *)expert_weights(expert-64,p0,p1,p2,p3,p4);
+        up=gate+4096;
+        expert=0;
+    }
+    const uint base = (expert * 512 + pair * 2) * 8;
+    float4 acc = 0;
+    #pragma clang loop unroll(disable)
+    for (uint i = 0; i < 2; ++i) {
+        const uint ib = base + (lane >> 3) + i * 4;
+        float4 a[8];
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) a[j] = x[i * 256 + 8 * lane + j];
+        acc.x += moe_xxs_32(gate[ib],     lane & 7, a);
+        acc.y += moe_xxs_32(up[ib],       lane & 7, a);
+        acc.z += moe_xxs_32(gate[ib + 8], lane & 7, a);
+        acc.w += moe_xxs_32(up[ib + 8],   lane & 7, a);
+    }
+    moe_store_gate(acc * 0.5f, mid, lane);
+}
+
+kernel void moe_gate_up(
+        device const float4 * x                [[buffer(0)]],
+        device const uint * ids                [[buffer(1)]],
+        device const block_iq3_xxs * gate      [[buffer(2)]],
+        device const block_iq3_xxs * up        [[buffer(3)]],
+        device const block_q8_0 * shared_gate  [[buffer(4)]],
+        device const block_q8_0 * shared_up    [[buffer(5)]],
+        device float2 * mid                    [[buffer(6)]],
+        uint3 gid [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    moe_gate_up_impl<false>(x,ids,gate,up,shared_gate,shared_up,mid,nullptr,nullptr,nullptr,nullptr,nullptr,gid,sg,lane);
+}
+
+kernel void moe_gate_up_paged(
+        device const float4 * x                [[buffer(0)]],
+        device const uint * ids                [[buffer(1)]],
+        device const block_iq3_xxs * gate      [[buffer(2)]],
+        device const block_iq3_xxs * up        [[buffer(3)]],
+        device const block_q8_0 * shared_gate  [[buffer(4)]],
+        device const block_q8_0 * shared_up    [[buffer(5)]],
+        device float2 * mid                    [[buffer(6)]],
+        device const uchar *p0 [[buffer(7)]],
+        device const uchar *p1 [[buffer(8)]],
+        device const uchar *p2 [[buffer(9)]],
+        device const uchar *p3 [[buffer(10)]],
+        device const uchar *p4 [[buffer(11)]],
+        uint3 gid [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    moe_gate_up_impl<true>(x,ids,gate,up,shared_gate,shared_up,mid,p0,p1,p2,p3,p4,gid,sg,lane);
+}
+
+inline float4 moe_q8_down_rows(device const float4 * mid, device const block_q8_0 * down,
+                              uint lane) {
+    const uint offset = (lane & 3) * 8;
+    float4 acc = 0;
+    #pragma unroll
+    for (uint i = 0; i < 2; ++i) {
+        const uint ib = i * 8 + (lane >> 2);
+        const uint base = i * 64 + lane * 2;
+        const float4 a = mid[base], b = mid[base + 1];
+        #pragma unroll
+        for (uint r = 0; r < 4; ++r) acc[r] += moe_q8_dot8(down[ib + r * 16], offset, a, b);
+    }
+    return acc;
+}
+
+// The paged variant uses IDs 0..63 for shared scratch and 64+ for the layer.
+template<bool paged>
+inline void moe_down_impl(
+        device const float4 * mid,
+        device const uint * ids,
+        device const block_iq3_s * down,
+        device const block_q8_0 * shared_down,
+        device float4 * projected,
+        device const uchar *p0,
+        device const uchar *p1,
+        device const uchar *p2,
+        device const uchar *p3,
+        device const uchar *p4,
+        uint3 gid,
+        ushort sg,
+        ushort lane) {
+    const uint row4 = 2 * gid.x + sg;
+    const uint slot = 9 * gid.z + gid.y;
+    mid += slot * 128;
+    float4 acc;
+    if (gid.y == 8) {
+        acc = moe_q8_down_rows(mid, shared_down + row4 * 64, lane);
+    } else {
+        uint expert = ids[gid.z * 8 + gid.y];
+        if(paged && expert>=64){
+            auto ptr=expert_weights(expert-64,p0,p1,p2,p3,p4);
+            down=(device const block_iq3_s *)(ptr+2*4096*98);
+            expert=0;
+        }
+        const uint base = (expert * 512 + row4) * 8 + (lane >> 4);
+        float4 a[4];
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) a[j] = mid[lane * 4 + j];
+        #pragma unroll
+        for (uint r = 0; r < 4; ++r) acc[r] = moe_iq3s_16(down[base + 2 * r], lane & 15, a);
+    }
+    const float4 value = simd_sum(acc);
+    if (lane == 0) projected[slot * 512 + row4] = value;
+}
+
+kernel void moe_down(
+        device const float4 * mid              [[buffer(0)]],
+        device const uint * ids                [[buffer(1)]],
+        device const block_iq3_s * down        [[buffer(2)]],
+        device const block_q8_0 * shared_down  [[buffer(3)]],
+        device float4 * projected              [[buffer(4)]],
+        uint3 gid [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    moe_down_impl<false>(mid,ids,down,shared_down,projected,nullptr,nullptr,nullptr,nullptr,nullptr,gid,sg,lane);
+}
+
+kernel void moe_down_paged(
+        device const float4 * mid              [[buffer(0)]],
+        device const uint * ids                [[buffer(1)]],
+        device const block_iq3_s * down        [[buffer(2)]],
+        device const block_q8_0 * shared_down  [[buffer(3)]],
+        device float4 * projected              [[buffer(4)]],
+        device const uchar *p0 [[buffer(5)]],
+        device const uchar *p1 [[buffer(6)]],
+        device const uchar *p2 [[buffer(7)]],
+        device const uchar *p3 [[buffer(8)]],
+        device const uchar *p4 [[buffer(9)]],
+        uint3 gid [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    moe_down_impl<true>(mid,ids,down,shared_down,projected,p0,p1,p2,p3,p4,gid,sg,lane);
+}
+
+kernel void moe_sum(
+        device const float4 * projected [[buffer(0)]],
+        device const float * weights    [[buffer(1)]],
+        device float4 * out             [[buffer(2)]],
+        uint3 gid [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]]) {
+    const uint col = gid.x * 128 + tid;
+    projected += gid.y * 9 * 512 + col;
+    weights += gid.y * 9;
+    float4 acc = 0;
+    #pragma unroll
+    for (uint i = 0; i < 9; ++i) acc += projected[i * 512] * weights[i];
+    out[gid.y * 512 + col] = acc;
+}
+
+// Each Q8 matrix occupies 32768 blocks. The output rank stays fixed,
+// even if the weights live at a different position in the scratch buffer.
+inline void mtp_gate_up_impl(device const float4 *x, device const block_q8_0 *gate,
+                          device const block_q8_0 *up, device const block_q8_0 *shared_gate,
+                          device const block_q8_0 *shared_up, device float2 *mid,
+                          uint3 gid, ushort sg, ushort lane, uint slot) {
+    const uint pair=gid.x*2+sg;
+    const uint off=pair*128;
+    if(gid.y==8){
+        gate=shared_gate;
+        up=shared_up;
+    } else {
+        gate+=slot*32768;
+        up+=slot*32768;
+    }
+    moe_store_gate(moe_q8_gate_pair(x,gate+off,up+off,lane),mid+gid.y*256+pair,lane);
+}
+
+inline void mtp_down_impl(device const float4 *mid, device const block_q8_0 *down,
+                          device const block_q8_0 *shared_down, device float4 *projected,
+                          uint3 gid, ushort sg, ushort lane, uint slot) {
+    const uint row4=gid.x*2+sg;
+    if(gid.y==8) down=shared_down;
+    else down+=slot*32768;
+    const float4 value=simd_sum(moe_q8_down_rows(mid+gid.y*128,down+row4*64,lane));
+    if(lane==0) projected[gid.y*512+row4]=value;
+}
+
+kernel void mtp_gate_up_cached(
+        device const float4 * x               [[buffer(0)]],
+        device const block_q8_0 * gate        [[buffer(1)]],
+        device const block_q8_0 * up          [[buffer(2)]],
+        device const block_q8_0 * shared_gate [[buffer(3)]],
+        device const block_q8_0 * shared_up   [[buffer(4)]],
+        device float2 * mid                   [[buffer(5)]],
+        device const uint * slots             [[buffer(6)]],
+        uint3 gid [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    mtp_gate_up_impl(x,gate,up,shared_gate,shared_up,mid,gid,sg,lane,gid.y==8?0:slots[gid.y]);
+}
+
+kernel void mtp_down_cached(
+        device const float4 * mid             [[buffer(0)]],
+        device const block_q8_0 * down        [[buffer(1)]],
+        device const block_q8_0 * shared_down [[buffer(2)]],
+        device float4 * projected             [[buffer(3)]],
+        device const uint * slots             [[buffer(4)]],
+        uint3 gid [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    mtp_down_impl(mid,down,shared_down,projected,gid,sg,lane,gid.y==8?0:slots[gid.y]);
+}
+
+// An older app window can create a new engine after an in-place update.
+// It still provides rank-ordered weights and no slot buffer. Keep its ABI.
+
+kernel void mtp_gate_up(
+        device const float4 * x               [[buffer(0)]],
+        device const block_q8_0 * gate        [[buffer(1)]],
+        device const block_q8_0 * up          [[buffer(2)]],
+        device const block_q8_0 * shared_gate [[buffer(3)]],
+        device const block_q8_0 * shared_up   [[buffer(4)]],
+        device float2 * mid                   [[buffer(5)]],
+        uint3 gid [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    mtp_gate_up_impl(x,gate,up,shared_gate,shared_up,mid,gid,sg,lane,gid.y);
+}
+
+kernel void mtp_down(
+        device const float4 * mid             [[buffer(0)]],
+        device const block_q8_0 * down        [[buffer(1)]],
+        device const block_q8_0 * shared_down [[buffer(2)]],
+        device float4 * projected             [[buffer(3)]],
+        uint3 gid [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    mtp_down_impl(mid,down,shared_down,projected,gid,sg,lane,gid.y);
+}

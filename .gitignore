@@ -1,0 +1,43 @@
+# macOS & editor state
+.DS_Store
+.vscode/
+*.swp
+*.swo
+*~
+
+# Local secrets & credentials
+server-api-key
+.env
+.env.*
+
+# Models & external upstream checkout
+models/
+llama.cpp/
+
+# Build outputs & packaged app bundles
+build-native/
+build-m4/
+build-voice/
+*.app/
+Early Versions/
+*.o
+*.a
+*.dylib
+*.metallib
+*.air
+
+# Logs
+*.log
+
+# Python environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Xcode user state & build intermediates
+xcuserdata/
+*.xcscmblueprint
+*.xccheckout
+DerivedData/
+.build/
