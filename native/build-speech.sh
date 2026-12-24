@@ -29,4 +29,4 @@ clang++ -std=c++17 -O3 -Wall -Wextra -fobjc-arc -I"$src/include" -I"$src/ggml/in
     "$ggml/libggml.a" "$ggml/libggml-cpu.a" "$ggml/ggml-metal/libggml-metal.a" \
     "$ggml/ggml-blas/libggml-blas.a" "$ggml/libggml-base.a" -o "$bundle/Helpers/QwenSpeech"
 cp "$src/LICENSE" "$bundle/Resources/LICENSE-whisper.cpp"
-codesign --force --sign - "$bundle/Helpers/QwenSpeech"
+codesign --force --sign "${ANEES_CODESIGN_IDENTITY:--}" "$bundle/Helpers/QwenSpeech"

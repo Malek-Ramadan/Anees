@@ -47,6 +47,20 @@ if [[ "${1:-}" == --q4 ]]; then
     plutil -replace CFBundleShortVersionString -string 2.9 "$bundle/Info.plist"
     plutil -replace CFBundleVersion -string 20 "$bundle/Info.plist"
 fi
+sign_id="${CODESIGN_IDENTITY:-}"
+if [[ -z "$sign_id" ]]; then
+    if security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"Anees Local Dev"'; then
+        sign_id="Anees Local Dev"
+    else
+        sign_id="-"
+    fi
+fi
+export ANEES_CODESIGN_IDENTITY="$sign_id"
+if [[ "$sign_id" == "-" ]]; then
+    echo "Signing ad-hoc (create a local 'Anees Local Dev' Code Signing certificate in Keychain Access to keep Accessibility permissions across rebuilds)."
+else
+    echo "Signing with identity: $sign_id"
+fi
 native/build-speech.sh "$bundle"
 # Build the small shared Swift UI for the existing AppKit host.
 voice_build="$PWD/build-voice/mac"
@@ -56,7 +70,7 @@ xcodebuild -project AneesVoice.xcodeproj -scheme AneesVoiceKit -configuration Re
 voice_framework="$voice_build/Build/Products/Release/AneesVoiceKit.framework"
 mkdir -p "$bundle/Frameworks"
 ditto "$voice_framework" "$bundle/Frameworks/AneesVoiceKit.framework"
-codesign --force --sign - "$bundle/Frameworks/AneesVoiceKit.framework"
+codesign --force --sign "$sign_id" "$bundle/Frameworks/AneesVoiceKit.framework"
 
 cp native/LICENSE-ggml "$out/qwen.metal" "$out/AneesWiki.json" download-muse.sh "$bundle/Resources/"
 cp llama.cpp/LICENSE "$bundle/Resources/LICENSE-llama.cpp"
@@ -69,5 +83,5 @@ clang++ -std=c++17 -O3 -Wall -Wextra -fobjc-arc -I"$out" -framework Metal \
     -lcurl -lxml2 native/mac.mm "$muse/src/libllama.a" "$ggml/libggml.a" \
     "$ggml/libggml-cpu.a" "$ggml/ggml-metal/libggml-metal.a" "$ggml/ggml-blas/libggml-blas.a" \
     "$ggml/libggml-base.a" -o "$bundle/MacOS/Anees"
-codesign --force --sign - "$app"
+codesign --force --sign "$sign_id" "$app"
 touch "$app"

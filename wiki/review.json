@@ -1,12 +1,11 @@
 {
   "development": {
-    "chapter": "482c9c26b647cb6c6f6f6f2e1535c381ed7f71f300b563dc27478deb858803ac",
-    "review": "Touch rebuilt .app bundle in build-native.sh so Finder and LaunchServices reflect the latest build timestamp",
+    "chapter": "960740f628fd4f980497cc86a74a664f594ebd35a5d87d4cf63598f2fee7d338",
     "sources": {
       "bench-cache.sh": "55b2819b0dfe682502243bb533d7d5343e32b5196121d84357d7974dc863a28d",
       "bench-server.sh": "5b1168c5fb9296f194e1595a3a6ed0fb2a7eb2dae1ff4d137682efb9f398959f",
       "build-m4.sh": "d11bb78213ebfbcaa39784ebfb4aee5fc27c062a2553f6f27d0033616e5de585",
-      "build-native.sh": "6533eacaf68d6a1e924206ada05763fed5f1fb01a010bb1f20bd7dfc5f455a31",
+      "build-native.sh": "b236c7917c4168fd7c22e5863f04403523f8852c2c3062e138b934dc2f0ce93d",
       "download-model.sh": "35977e2988cd8cd365d89ae3ed262561b21e84173fd50a023da92ce07ce7303e",
       "download-muse.sh": "ca7a9cffffb25beeb484ecbeb25947907c19ad32d64258e3257726e774695283",
       "mac-check.sh": "7a857aaef1ef6282c8c2de332bc97b4a007f7db4ba65fbe03fe7dc011ebc64a1",
@@ -82,6 +81,7 @@
   },
   "inputs": {
     "chapter": "5552dc636ae9ab6a19b98b6f64c3d8b26bb1c69b7f8c696a9da1f7de3a5552e7",
+    "review": "Inherited ANEES_CODESIGN_IDENTITY in native/build-speech.sh with no speech behavior change",
     "sources": {
       "download-speech.sh": "e4668b5ef0d1e48f3496f493f3b374ac51967c42e3bd20f70f4ee5fc3060a487",
       "download-vision.sh": "756db7876ac430ac516d2fc1f449585ffe8befdde2bd0b70add198ba96bb8474",
@@ -90,7 +90,7 @@
       "native/attachment-media.h": "278a686180d5d8e36f657a0f8b48011e72918f51bb33d9ef07332b985caa5c73",
       "native/attachment-ui.h": "4915e991d50143b72a509a9c5662c3667c6d823aab6648b17acc421a445bb704",
       "native/attachments.h": "01abaa152ce5f0effe103a43face7573deaa41be3d34b56fa2ef991b74603b5e",
-      "native/build-speech.sh": "02517bc710434be97a91aa7ca8fee20151644d3cb1ed2893cb6c8c41140b172a",
+      "native/build-speech.sh": "b39356d2832f34f4de698bc524b7fdb10e34a3e9c8bd5240a8081b0fe8829344",
       "native/speech-client.h": "c30ec472c1e83b8f542c67fd20a4fa57d84b68c1c9e85b18d7af75dd0f5a21dd",
       "native/speech.mm": "211ee0b69bd201fb0042e848cd552b8d31a2011adced67961a2382dcc6e33af9",
       "native/test-attachments.h": "cda8e88ef4de2767719fb0fb6c7c8451e56e6bff259788b732aadb7e42e7476b",
