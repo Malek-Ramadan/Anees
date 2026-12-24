@@ -359,17 +359,7 @@ private struct VoiceCloudSettings: View {
 #if os(macOS)
 private extension VoiceView {
     static func privacySettingsURL(for message: String) -> URL? {
-        let lower = message.lowercased()
-        if lower.contains("screen") && lower.contains("recording") {
-            return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
-        }
-        if lower.contains("accessibility") {
-            return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-        }
-        if lower.contains("microphone") {
-            return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
-        }
-        return nil
+        DesktopAccess.privacySettingsURL(for: message)
     }
 }
 

@@ -690,8 +690,8 @@ enum AgentExecutor {
 
     private static func validateForeground(display: CGDirectDisplayID) throws -> (pid: pid_t, area: DesktopArea) {
         try Task.checkCancellation()
-        guard AXIsProcessTrusted(), CGPreflightPostEventAccess() else {
-            throw AgentIssue("Allow Anees in System Settings → Privacy & Security → Accessibility.")
+        if let message = DesktopAccess.issueMessage() {
+            throw AgentIssue(message)
         }
         guard !IsSecureEventInputEnabled() else {
             throw AgentIssue("Paused: secure password field is active.")

@@ -728,5 +728,62 @@ extension VoiceSessionTests {
         XCTAssertEqual(session.lastActionOutcome, .verified("Opened draw.io and drew the API Gateway."))
         session.end()
     }
+
+    func testAccessibilityDiagnosticsAndBannerPersistence() async throws {
+        XCTAssertNil(DesktopAccess.issueMessage(axTrusted: true, postEventAccess: true))
+
+        let restartMsg = try XCTUnwrap(DesktopAccess.issueMessage(axTrusted: true, postEventAccess: false))
+        XCTAssertTrue(restartMsg.contains("Quit Anees"))
+        XCTAssertTrue(DesktopAccess.needsPrivacySettings(restartMsg))
+        XCTAssertEqual(DesktopAccess.privacySettingsURL(for: restartMsg)?.absoluteString,
+                       "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+
+        let staleMsg = try XCTUnwrap(DesktopAccess.issueMessage(axTrusted: false, postEventAccess: false))
+        XCTAssertTrue(staleMsg.contains("remove it"))
+        XCTAssertTrue(DesktopAccess.needsPrivacySettings(staleMsg))
+        XCTAssertEqual(DesktopAccess.issueMessage(axTrusted: false, postEventAccess: true), staleMsg)
+
+        XCTAssertFalse(DesktopAccess.needsPrivacySettings("Opened Excel."))
+        XCTAssertFalse(DesktopAccess.needsPrivacySettings(nil))
+
+        final class SingleClickProvider: NSObject, AneesVoiceProvider {
+            func unavailableReason(_ model: String, mode: String) -> String? { nil }
+            func generate(_ text: String, model: String, mode: String, prior: Data,
+                          update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                update(#"{"action":"click","x":300,"y":300,"thought":"Click cell"}"#)
+                done(Data([1]), nil)
+            }
+            func generateLiveAgent(_ text: String, model: String, mode: String, stamp: String, ocr: String,
+                                   update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                generate(text, model: model, mode: mode, prior: Data(), update: update, done: done)
+            }
+            func cancelGeneration() {}
+        }
+
+        let image = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
+            NSColor.white.setFill(); rect.fill(); return true
+        }
+        let cg = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let mic = FixtureRecorder()
+        let session = VoiceSession(provider: SingleClickProvider(), model: "qwen.q4", mode: "Hybrid", close: {})
+        session.installRecorder(mic)
+        session.muted = true
+        session.startLiveStream = { desk in
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: cg))
+        }
+        session.executeAgentAction = { _, _, _ in
+            throw ScreenFailure(message: staleMsg)
+        }
+        session.toggleHandsFree(shareDesktop: true, controls: true, agentMode: true, agentAutoRun: true)
+        try await Task.sleep(for: .milliseconds(60))
+        session.submitDesktopText("Open Excel and draw the payroll format")
+        for _ in 0..<40 where session.phase != .listening {
+            try await Task.sleep(for: .milliseconds(60))
+        }
+        XCTAssertEqual(session.lastActionOutcome, .failed(staleMsg))
+        // Status must remain set even after hands-free listening resumes so Reveal App / Open Settings stay visible.
+        XCTAssertEqual(session.status, staleMsg)
+        session.end()
+    }
 }
 #endif

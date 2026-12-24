@@ -337,7 +337,11 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
         approval = nil
         epoch &+= 1
         let turn = epoch
+        #if os(macOS)
+        if !handsFree || !DesktopAccess.needsPrivacySettings(status) { status = nil }
+        #else
         status = nil
+        #endif
         caption = ""
         #if os(macOS)
         if let microphone = audio as? VoiceAudio {
@@ -434,6 +438,9 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 }
                 self.phase = .idle
                 self.listenAgain()
+                if controls && self.audio is VoiceAudio, let message = DesktopAccess.issueMessage() {
+                    self.status = message
+                }
             } catch { desk.onError?(error.localizedDescription) }
         }
     }
@@ -999,6 +1006,9 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
     private func finishOutcome(_ outcome: DesktopActionOutcome, turn: UInt64) {
         guard epoch == turn, desktop != nil, handsFree, !messages.isEmpty else { return }
         lastActionOutcome = outcome
+        if case .failed(let detail) = outcome, DesktopAccess.needsPrivacySettings(detail) {
+            status = detail
+        }
         finishInput(outcome.summary, turn: turn)
     }
 
@@ -1240,6 +1250,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
             self.actionTask = nil
             self.phase = .idle
             self.messages.append(VoiceMessage(isUser: false, text: answer))
+            if DesktopAccess.needsPrivacySettings(answer) { self.status = answer }
             if !self.muted { self.speak(answer) }
             self.listenAgain()
         }

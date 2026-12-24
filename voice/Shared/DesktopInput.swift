@@ -170,11 +170,45 @@ enum DesktopInput: Equatable {
     }
 }
 
+/// Shared macOS Accessibility / Quartz event-posting diagnostics.
+/// Ad-hoc rebuilds change the binary CDHash and invalidate existing
+/// Accessibility toggles, while `CGPreflightPostEventAccess()` can remain
+/// false in-process until Anees is quit and reopened.
+enum DesktopAccess {
+    static func issueMessage(axTrusted: Bool = AXIsProcessTrusted(),
+                             postEventAccess: Bool = CGPreflightPostEventAccess()) -> String? {
+        if axTrusted && postEventAccess { return nil }
+        if axTrusted {
+            return "Accessibility is enabled, but macOS needs Anees to restart before sending clicks or typing. Quit Anees (⌘Q) and reopen it."
+        }
+        return "Allow this Anees app in System Settings → Privacy & Security → Accessibility. If Anees is already turned on after a rebuild, remove it (−), add this copy (+), then quit and reopen Anees."
+    }
+
+    static func privacySettingsURL(for message: String) -> URL? {
+        let lower = message.lowercased()
+        if lower.contains("screen") && lower.contains("recording") {
+            return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+        }
+        if lower.contains("accessibility") {
+            return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        }
+        if lower.contains("microphone") {
+            return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
+        }
+        return nil
+    }
+
+    static func needsPrivacySettings(_ message: String?) -> Bool {
+        guard let message else { return false }
+        return privacySettingsURL(for: message) != nil
+    }
+}
+
 private enum DesktopIssue: LocalizedError {
-    case access, blocked, focus, point, field, invalid, event, held
+    case access(String), blocked, focus, point, field, invalid, event, held
     var errorDescription: String? {
         switch self {
-        case .access: return "Allow Anees in System Settings → Privacy & Security → Accessibility, then ask again."
+        case .access(let message): return message
         case .blocked: return "Use a supported browser or Mac app with a normal window on the main display."
         case .focus: return "I couldn’t confirm the same app, window and focus. Keep the target in front and ask again."
         case .point: return "Choose a visible point inside the active window, away from the menu bar, Dock and screen edges."
@@ -261,7 +295,7 @@ struct DesktopTarget {
 
     static func capture(display: CGDirectDisplayID) throws -> DesktopTarget {
         try Task.checkCancellation()
-        guard AXIsProcessTrusted(), CGPreflightPostEventAccess() else { throw DesktopIssue.access }
+        if let message = DesktopAccess.issueMessage() { throw DesktopIssue.access(message) }
         guard !IsSecureEventInputEnabled() else { throw DesktopIssue.field }
         guard let app = NSWorkspace.shared.frontmostApplication, app.isActive, app.activationPolicy == .regular,
               app.processIdentifier > 0, app.processIdentifier != getpid(),
