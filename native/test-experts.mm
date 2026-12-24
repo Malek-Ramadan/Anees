@@ -153,7 +153,7 @@ static void checkGather(Device &gpu,unsigned quota,Quant quant=defaultQuant) {
             cache.downs.length==C::uniqueMax*cache.downBytes,"Unexpected scratch allocation");
     auto checkBanks=[&](unsigned keep){
         require(cache.quota==keep,"Incorrect retained quota");
-        for(unsigned b=0;b<C::banks;++b){
+        for(unsigned b=0;b<C::baseBanks;++b){
             if(keep<C::limits[b+1]){
                 require(cache.page[b]==nil,"Inactive bank still attached");
                 continue;
@@ -168,15 +168,21 @@ static void checkGather(Device &gpu,unsigned quota,Quant quant=defaultQuant) {
                             view.data<unsigned char>()+j*cache.perExpert+part*cache.gateBytes,"Incorrect expert slice");
             }
         }
+        for(unsigned eb=0;eb<C::extBanks;++eb){
+            if(keep<C::limits[C::baseBanks+eb+1]){
+                for(unsigned l=0;l<C::layers;++l)
+                    require(cache.vpage[l][eb]==nil,"Inactive volatile bank still attached");
+            }
+        }
     };
     auto resize=[&](unsigned keep){
         // Hold references to dropped objects to check their backing is
         // released immediately, including when Metal retains a reference.
-        id<MTLBuffer> previous[C::banks]={};
-        for(unsigned b=0;b<C::banks;++b) previous[b]=cache.page[b];
+        id<MTLBuffer> previous[C::baseBanks]={};
+        for(unsigned b=0;b<C::baseBanks;++b) previous[b]=cache.page[b];
         cache.resize(gpu,keep);
         checkBanks(keep);
-        for(unsigned b=0;b<C::banks;++b) if(previous[b]){
+        for(unsigned b=0;b<C::baseBanks;++b) if(previous[b]){
             if(keep>=C::limits[b+1])
                 require(previous[b]==cache.page[b],"Surviving bank was replaced");
             else

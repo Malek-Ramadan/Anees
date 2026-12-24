@@ -168,6 +168,20 @@ inline device const uchar *iq2_retained(uint id, device const uchar *p0,
     return p4 + (id - 12) * stride;
 }
 
+inline device const uchar *iq2_retained_ext(uint id,
+        device const uchar *p0, device const uchar *p1, device const uchar *p2,
+        device const uchar *p3, device const uchar *p4, device const uchar *p5,
+        device const uchar *p6, device const uchar *p7, device const uchar *p8,
+        device const uchar *p9) {
+    constexpr uint stride = 4096 * (2 * sizeof(block_iq2_xs) + sizeof(block_iq3_xxs));
+    if (id < 16) return iq2_retained(id, p0, p1, p2, p3, p4);
+    if (id < 24) return p5 + (id - 16) * stride;
+    if (id < 32) return p6 + (id - 24) * stride;
+    if (id < 48) return p7 + (id - 32) * stride;
+    if (id < 64) return p8 + (id - 48) * stride;
+    return p9 + (id - 64) * stride;
+}
+
 template<bool paged>
 inline void moe_gate_up_iq2_impl(
         device const float4 *x, device const uint *ids,
@@ -241,6 +255,60 @@ kernel void moe_gate_up_iq2_paged(
     moe_gate_up_iq2_impl<true>(x,ids,gate,up,shared_g,shared_u,mid,p0,p1,p2,p3,p4,gid,sg,lane);
 }
 
+kernel void moe_gate_up_iq2_v2(
+        device const float4 *x             [[buffer(0)]],
+        device const uint *ids             [[buffer(1)]],
+        device const block_iq2_xs *gate    [[buffer(2)]],
+        device const block_iq2_xs *up      [[buffer(3)]],
+        device const block_q8_0 *shared_g  [[buffer(4)]],
+        device const block_q8_0 *shared_u  [[buffer(5)]],
+        device float2 *mid                 [[buffer(6)]],
+        device const uchar *p0             [[buffer(7)]],
+        device const uchar *p1             [[buffer(8)]],
+        device const uchar *p2             [[buffer(9)]],
+        device const uchar *p3             [[buffer(10)]],
+        device const uchar *p4             [[buffer(11)]],
+        device const uchar *p5             [[buffer(12)]],
+        device const uchar *p6             [[buffer(13)]],
+        device const uchar *p7             [[buffer(14)]],
+        device const uchar *p8             [[buffer(15)]],
+        device const uchar *p9             [[buffer(16)]],
+        constant uint4 &mask               [[buffer(17)]],
+        uint3 gid [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    if (!moe_mask_active(mask, gid.y, gid.z)) return;
+    const uint pair = gid.x * 2 + sg;
+    x += gid.z * 512;
+    mid += (gid.z * 9 + gid.y) * 256 + pair;
+    if (gid.y == 8) {
+        const uint off = pair * 128;
+        moe_store_gate(moe_q8_gate_pair(x, shared_g + off, shared_u + off, lane), mid, lane);
+        return;
+    }
+    const uint expert = ids[gid.z * 8 + gid.y];
+    if (expert >= 64) {
+        gate = (device const block_iq2_xs *)iq2_retained_ext(expert - 64, p0,p1,p2,p3,p4,p5,p6,p7,p8,p9);
+        up = gate + 4096;
+    } else {
+        gate += expert * 4096;
+        up += expert * 4096;
+    }
+    float4 acc = 0;
+    #pragma clang loop unroll(disable)
+    for (uint i = 0; i < 4; ++i) {
+        const uint ib = pair * 16 + i * 2 + (lane >> 4);
+        float4 a[4];
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) a[j] = x[i * 128 + 4 * lane + j];
+        acc.x += iq2_xs_16(gate[ib],     lane & 15, a);
+        acc.y += iq2_xs_16(up[ib],       lane & 15, a);
+        acc.z += iq2_xs_16(gate[ib + 8], lane & 15, a);
+        acc.w += iq2_xs_16(up[ib + 8],   lane & 15, a);
+    }
+    moe_store_gate(acc * 0.25f, mid, lane);
+}
+
 template<bool paged>
 inline void moe_down_iq2_impl(
         device const float4 *mid, device const uint *ids,
@@ -302,4 +370,49 @@ kernel void moe_down_iq2_paged(
         ushort sg [[simdgroup_index_in_threadgroup]],
         ushort lane [[thread_index_in_simdgroup]]) {
     moe_down_iq2_impl<true>(mid,ids,down,shared_d,projected,p0,p1,p2,p3,p4,gid,sg,lane);
+}
+
+kernel void moe_down_iq2_v2(
+        device const float4 *mid            [[buffer(0)]],
+        device const uint *ids              [[buffer(1)]],
+        device const block_iq3_xxs *down    [[buffer(2)]],
+        device const block_q8_0 *shared_d   [[buffer(3)]],
+        device float4 *projected            [[buffer(4)]],
+        device const uchar *p0              [[buffer(5)]],
+        device const uchar *p1              [[buffer(6)]],
+        device const uchar *p2              [[buffer(7)]],
+        device const uchar *p3              [[buffer(8)]],
+        device const uchar *p4              [[buffer(9)]],
+        device const uchar *p5              [[buffer(10)]],
+        device const uchar *p6              [[buffer(11)]],
+        device const uchar *p7              [[buffer(12)]],
+        device const uchar *p8              [[buffer(13)]],
+        device const uchar *p9              [[buffer(14)]],
+        constant uint4 &mask                [[buffer(15)]],
+        uint3 gid [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    if (!moe_mask_active(mask, gid.y, gid.z)) return;
+    const uint row4 = 2 * gid.x + sg;
+    const uint slot = 9 * gid.z + gid.y;
+    mid += slot * 128;
+    float4 acc;
+    if (gid.y == 8) {
+        acc = moe_q8_down_rows(mid, shared_d + row4 * 64, lane);
+    } else {
+        const uint expert = ids[gid.z * 8 + gid.y];
+        if (expert >= 64) {
+            auto ptr = iq2_retained_ext(expert - 64, p0,p1,p2,p3,p4,p5,p6,p7,p8,p9);
+            down = (device const block_iq3_xxs *)(ptr + 8192 * sizeof(block_iq2_xs));
+        } else down += expert * 4096;
+        const uint ib = row4 * 8 + (lane >> 4) * 4 + ((lane >> 3) & 1);
+        float4 a[8];
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) a[j] = mid[(lane & 15) * 8 + j];
+        const float2 pair = 0.5f * float2(moe_xxs_32(down[ib], lane & 7, a),
+                                         moe_xxs_32(down[ib + 2], lane & 7, a));
+        acc = lane < 16 ? float4(pair, 0, 0) : float4(0, 0, pair);
+    }
+    const float4 value = simd_sum(acc);
+    if (lane == 0) projected[slot * 512 + row4] = value;
 }

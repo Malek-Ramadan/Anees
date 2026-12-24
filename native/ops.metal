@@ -38,6 +38,139 @@ inline void product(device const uchar *raw, device const float4 *x, device floa
 #define TWO(n) PROJ(q8_##n,n,false) PROJ(bf_##n,n,true)
 TWO(1) TWO(2) TWO(3) TWO(4) TWO(5) TWO(6) TWO(7) TWO(8)
 
+// Optimized coalesced multi-row projections (NQ=8, 4 lanes per Q8_0 block):
+// - B==1 Q8: 1 row/sg (4/tg) saturates M4 Pro at 250-324 GB/s without register spill.
+// - B==1 BF: 4 rows/sg (16/tg) gives 1.21-1.47x speedup via 4x x reuse.
+// - B==2..4: 2 rows/sg (8/tg) reuses weights across B tokens AND x across 2 rows.
+// - B>=5: 1 row/sg (4/tg) reuses weights across B tokens without register spills.
+template<int B, bool BF>
+inline void product_v2(device const uchar *raw, device const float4 *x, device float *out,
+                       uint2 shape, uint sg_global, uint lane) {
+    const uint width = shape.x, rows = shape.y;
+    const uint w4 = width >> 2;
+    const uint bpr = width >> 5;
+    if (B == 1 && !BF) {
+        if (sg_global >= rows) return;
+        product<1, false>(raw, x, out, shape, sg_global, lane);
+        return;
+    }
+    if (B == 1) {
+        const uint row0 = sg_global * 4;
+        if (row0 >= rows) return;
+        const uint r1 = min(row0 + 1, rows - 1);
+        const uint r2 = min(row0 + 2, rows - 1);
+        const uint r3 = min(row0 + 3, rows - 1);
+        float4 sums = 0.f;
+        if (!BF) {
+            device const block_q8_0 *w = (device const block_q8_0 *)raw;
+            const uint off = (lane & 3) * 8;
+            for (uint j = lane * 8; j < width; j += 256) {
+                const uint k = j >> 2;
+                const float4 x0 = x[k], x1 = x[k + 1];
+                const uint ib = j >> 5;
+                device const block_q8_0 &b0 = w[row0 * bpr + ib];
+                device const block_q8_0 &b1 = w[r1 * bpr + ib];
+                device const block_q8_0 &b2 = w[r2 * bpr + ib];
+                device const block_q8_0 &b3 = w[r3 * bpr + ib];
+                device const packed_char4 *q0 = (device const packed_char4 *)(b0.qs + off);
+                device const packed_char4 *q1 = (device const packed_char4 *)(b1.qs + off);
+                device const packed_char4 *q2 = (device const packed_char4 *)(b2.qs + off);
+                device const packed_char4 *q3 = (device const packed_char4 *)(b3.qs + off);
+                sums.x += float(b0.d) * (dot(float4(char4(q0[0])), x0) + dot(float4(char4(q0[1])), x1));
+                sums.y += float(b1.d) * (dot(float4(char4(q1[0])), x0) + dot(float4(char4(q1[1])), x1));
+                sums.z += float(b2.d) * (dot(float4(char4(q2[0])), x0) + dot(float4(char4(q2[1])), x1));
+                sums.w += float(b3.d) * (dot(float4(char4(q3[0])), x0) + dot(float4(char4(q3[1])), x1));
+            }
+        } else {
+            device const bfloat4 *w = (device const bfloat4 *)raw;
+            for (uint j = lane * 8; j < width; j += 256) {
+                const uint k = j >> 2;
+                const float4 x0 = x[k], x1 = x[k + 1];
+                device const bfloat4 *v0 = w + row0 * w4 + k;
+                device const bfloat4 *v1 = w + r1 * w4 + k;
+                device const bfloat4 *v2 = w + r2 * w4 + k;
+                device const bfloat4 *v3 = w + r3 * w4 + k;
+                sums.x += dot(float4(v0[0]), x0) + dot(float4(v0[1]), x1);
+                sums.y += dot(float4(v1[0]), x0) + dot(float4(v1[1]), x1);
+                sums.z += dot(float4(v2[0]), x0) + dot(float4(v2[1]), x1);
+                sums.w += dot(float4(v3[0]), x0) + dot(float4(v3[1]), x1);
+            }
+        }
+        const float4 v = simd_sum(sums);
+        if (!lane) {
+            out[row0] = v.x;
+            if (row0 + 1 < rows) out[row0 + 1] = v.y;
+            if (row0 + 2 < rows) out[row0 + 2] = v.z;
+            if (row0 + 3 < rows) out[row0 + 3] = v.w;
+        }
+        return;
+    }
+
+    if (B <= 4) {
+        const uint row0 = sg_global * 2;
+        if (row0 >= rows) return;
+        const uint row1 = min(row0 + 1, rows - 1);
+        float sums0[B] = {};
+        float sums1[B] = {};
+        if (!BF) {
+            device const block_q8_0 *w = (device const block_q8_0 *)raw;
+            const uint off = (lane & 3) * 8;
+            for (uint j = lane * 8; j < width; j += 256) {
+                const uint ib = j >> 5, k0 = j >> 2;
+                device const block_q8_0 &b0 = w[row0 * bpr + ib];
+                device const block_q8_0 &b1 = w[row1 * bpr + ib];
+                device const packed_char4 *q0 = (device const packed_char4 *)(b0.qs + off);
+                device const packed_char4 *q1 = (device const packed_char4 *)(b1.qs + off);
+                const float d0 = float(b0.d), d1 = float(b1.d);
+                const float4 a0 = float4(char4(q0[0])), a1 = float4(char4(q0[1]));
+                const float4 c0 = float4(char4(q1[0])), c1 = float4(char4(q1[1]));
+                #pragma unroll
+                for (int i = 0; i < B; ++i) {
+                    const uint k = i * w4 + k0;
+                    const float4 x0 = x[k], x1 = x[k + 1];
+                    sums0[i] += d0 * (dot(a0, x0) + dot(a1, x1));
+                    sums1[i] += d1 * (dot(c0, x0) + dot(c1, x1));
+                }
+            }
+        } else {
+            device const bfloat4 *w = (device const bfloat4 *)raw;
+            for (uint j = lane * 8; j < width; j += 256) {
+                const uint k0 = j >> 2;
+                device const bfloat4 *v0 = w + row0 * w4 + k0;
+                device const bfloat4 *v1 = w + row1 * w4 + k0;
+                const float4 a0 = float4(v0[0]), a1 = float4(v0[1]);
+                const float4 c0 = float4(v1[0]), c1 = float4(v1[1]);
+                #pragma unroll
+                for (int i = 0; i < B; ++i) {
+                    const uint k = i * w4 + k0;
+                    const float4 x0 = x[k], x1 = x[k + 1];
+                    sums0[i] += dot(a0, x0) + dot(a1, x1);
+                    sums1[i] += dot(c0, x0) + dot(c1, x1);
+                }
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < B; ++i) {
+            const float2 v = simd_sum(float2(sums0[i], sums1[i]));
+            if (!lane) {
+                out[i * rows + row0] = v.x;
+                if (row0 + 1 < rows) out[i * rows + row0 + 1] = v.y;
+            }
+        }
+        return;
+    }
+
+    // B >= 5: 1 row per simdgroup keeps register count low while reusing weights B times.
+    if (sg_global >= rows) return;
+    product<B, BF>(raw, x, out, shape, sg_global, lane);
+}
+#define PROJ_V2(name,B,BF) kernel void name(device const uchar *w [[buffer(0)]], \
+    device const float4 *x [[buffer(1)]], device float *dst [[buffer(2)]], \
+    constant uint2 &shape [[buffer(3)]], uint i [[thread_position_in_grid]]) { \
+    product_v2<B,BF>(w,x,dst,shape,i/32,i%32); }
+#define TWO_V2(n) PROJ_V2(q8v2_##n,n,false) PROJ_V2(bfv2_##n,n,true)
+TWO_V2(1) TWO_V2(2) TWO_V2(3) TWO_V2(4) TWO_V2(5) TWO_V2(6) TWO_V2(7) TWO_V2(8)
+
 // One simdgroup owns a complete residual stream. 32 lanes x 16 float4 = 2048.
 inline float rms2048(device const float4 *x, uint lane) {
     float sum=0;

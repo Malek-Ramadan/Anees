@@ -48,13 +48,13 @@ Across 40 layers, IQ2 uses IQ2_XS for the 80 expert gate and up tensors and IQ3_
 
 The CPU prepares each batch, reads token embeddings and samples output tokens. In Qwen4 Hybrid it also schedules expert reads. Muse uses llama.cpp with embedded Metal shaders. The Apple GPU runs the matrix operations, attention, recurrent updates and expert routing through Metal. Shared buffers let both processors access data.
 
-`build-native.sh` combines the Metal sources into `qwen.metal`. At runtime, `Device` in `native/runtime.h` compiles that resource and creates a compute pipeline for each kernel. The dense kernels in `native/ops.metal` reuse weights across up to eight positions. The Mac app calls this engine directly in its own process. It needs no local inference server. The command-line programs share the same engine through `native/chat.h`.
+`build-native.sh` combines the Metal sources into `qwen.metal`. At runtime, `Device` in `native/runtime.h` compiles that resource, creates a compute pipeline for each kernel, caches hot pipeline handles and resolves per-layer weight views once at load. The coalesced multi-row dense kernels in `native/ops.metal` reuse activations across output rows and reuse weights across up to eight positions, while batched shared-expert kernels in `native/moe.metal` read Q8 shared expert weights once across batches of two to four tokens. The Mac app calls this engine directly in its own process. It needs no local inference server. The command-line programs share the same engine through `native/chat.h`.
 
 ## SSD streaming and loading weights
 
 Qwen4 can run a checkpoint larger than available RAM because each step uses only part of the model. Muse uses every dense block on each step and can require substantial memory even with file mapping. `native/layout.py` validates local model sizes and header digests and generates tensor offsets. In Hybrid, Anees maps model files read-only and exposes dense ranges to Metal without another full copy. It fetches selected expert weights into smaller buffers.
 
-On the default path, `ExpertCache::Work` in `native/experts.h` loads gate and up matrices first. Metal can start those projections while the CPU finishes reading the down matrices. Reused experts can skip disk reads. A slow drive, many cache misses or other apps using storage can add noticeable latency.
+On the default path, `ExpertCache::Work` in `native/experts.h` runs the shared expert and cache-hit routed experts on Metal while worker threads fetch missing gate, up and down slices from storage. As soon as gate and up reads finish, Metal starts their projections asynchronously while down reads complete. Reused experts skip disk reads. A slow drive, many cache misses or other apps using storage can add noticeable latency.
 
 ## How much memory does preloading require?
 
@@ -77,7 +77,7 @@ For Qwen4, `Mapping::preload` reads selected ranges into memory in chunks of up 
 
 ## Engram and token patterns
 
-Qwen4’s Engram is a read-only table of learned patterns in the model. For each token, the CPU combines its ID with up to two previous IDs. It looks up eight rows for two-token patterns and eight for three-token patterns. Each row occupies 72 bytes in IQ4_NL format. Near the start of the network, Metal gates and combines those features with the current representation.
+Qwen4’s Engram is a read-only table of learned patterns in the model. For each token, the CPU combines its ID with up to two previous IDs. It looks up eight rows for two-token patterns and eight for three-token patterns. Each row occupies 72 bytes in IQ4_NL format. When file-backed, Anees overlaps those page faults with Layer 0 on Metal before gating and combining the features at Layer 1.
 
 The table stays fixed when you chat. User facts saved through Memory live separately in SQLite. Clearing saved facts leaves the model weights unchanged. See `Engram::rows` in `native/runtime.h` and `Engine::engram` in `native/engine.h`.
 
@@ -101,9 +101,9 @@ The KV cache begins with room for 512 positions in the Mac app and grows to 2,04
 
 ## Adaptive Memory Cache and RAM usage
 
-Qwen4 Hybrid keeps frequently selected experts in Metal buffers. An extra CPU cache holds copies macOS can discard between uses. For Q4_K_M, **Adaptive Memory Cache** initially targets 5 GB in combined model buffers after prefill. With sustained headroom, the budget can grow toward 8 GB. A longer context leaves less room for cached experts. Activity Monitor also counts other memory, including app resources outside this budget.
+Qwen4 Hybrid keeps up to 16 frequently selected experts per layer in non-volatile Metal banks. With adaptive caching enabled, up to 64 additional slots per layer (80 total) live in per-layer volatile Metal buffers pinned only while that layer executes on Metal, plus a dedicated volatile Q8 cache of up to 64 slots for the draft head. This lets Metal read cached experts directly without CPU copies while letting macOS reclaim inactive banks without swapping.
 
-For IQ2 and IQ3, **Use Reclaimable Cache** allows up to 24 extra slots per layer. At that limit the cache holds 922.5 MiB for IQ2 or 1,147.5 MiB for IQ3. The engine checks the space available for each projection so larger draft weights fit safely. In Hybrid, turning off the optional cache can increase SSD reads. These controls leave saved memories alone. See `native/reclaim.h` and `native/experts.h`.
+Combined model buffers target 5 GB and can grow toward 8 GB under normal memory pressure while keeping at least 2.5 GiB of non-purgeable headroom. Longer contexts, memory warnings, swap activity or OS purges step the cache down cleanly; if trimmed back to 16 Metal slots, Q4_K_M and IQ2/IQ3 can still fall back to their discardable CPU cache. Turning off the optional cache (`--no-spare`) caps Hybrid to the base Metal banks and can increase SSD reads. These controls leave saved memories alone. See `native/reclaim.h` and `native/experts.h`.
 
 ## Memory pressure and low disk space
 
@@ -113,7 +113,7 @@ The checks in `native/runtime.h` can stop generation if critical pressure persis
 
 ## Speculative decoding and the Q8 draft head
 
-With Qwen4, Anees can test several possible next tokens in one pass. If the last eight tokens match an earlier sequence, the engine can propose up to seven following tokens from that sequence. Otherwise, the separate Q8 multi-token prediction head can propose up to two tokens by default. It normally searches the first 65,536 vocabulary entries and backs off when its predictions perform poorly.
+With Qwen4, Anees can test several possible next tokens in one pass. If the last eight tokens match an earlier sequence (or six or four tokens when preloaded in RAM), the engine can propose following tokens from that sequence. Otherwise, the separate Q8 multi-token prediction head proposes up to two tokens by default in Hybrid and up to four adaptive tokens when preloaded in RAM, fusing deferred KV catch-up with the next proposal in a single batched pass. It normally searches the first 65,536 vocabulary entries and backs off when its predictions perform poorly.
 
 The main Qwen4 network scores the full vocabulary. Each proposal survives only if it matches the main model’s choice. At a mismatch, the engine discards the remaining proposals and uses the main model’s choice. See `Session::generate` in `native/chat.h` and `Engine::draft` in `native/engine.h`.
 

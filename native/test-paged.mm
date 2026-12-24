@@ -5,7 +5,7 @@ using namespace q4;
 namespace {
 using C=ExpertCache;
 constexpr unsigned guard=64, slots=64, ranks=9;
-static_assert(slots==C::uniqueMax && C::maxHot==16 && C::banks==5 && MaxBatch==8);
+static_assert(slots==C::uniqueMax && HotBudget::full==16 && C::baseBanks==5 && C::banks==10 && C::maxHot==80 && MaxBatch==8);
 
 // A different payload for each matrix and block, with positive finite FP16
 // scales. All remaining bits are legal IQ3 codebook indices/signs or Q8 bytes.
@@ -105,6 +105,54 @@ void test(Device &gpu){
             mid.check(pagedMid,batch,"gate/up"+suffix);
             out.check(pagedOut,batch,"down"+suffix);
         }
+    }
+    // Verify 10-bank masked _v2 kernels with split hit+shared and miss passes across extended slots (0..79).
+    auto extPage=gpu.alloc(80*fmt.perExpert/4);
+    for(unsigned p=0;p<3;++p){
+        auto src=p==0?gates:p==1?ups:downs;
+        size_t stride=p==2?fmt.downBytes:fmt.gateBytes;
+        for(unsigned j=0;j<80;++j)
+            memcpy(extPage.data<unsigned char>()+j*fmt.perExpert+p*fmt.gateBytes,
+                   src.data<unsigned char>()+(j%64)*stride,stride);
+    }
+    auto extBank=[&](unsigned b){
+        return extPage.add(C::limits[b]*fmt.perExpert);
+    };
+    for(unsigned batch:{1u,3u,8u}) @autoreleasepool {
+        uint64_t hitBits=0,missBits=0;
+        for(unsigned t=0;t<batch;++t){
+            unsigned slotsRow[8]={0, 64+0, 64+15, 64+16, 64+31, 64+47, 64+63, 64+79};
+            for(unsigned j=0;j<8;++j){
+                unsigned slot=slotsRow[(j+t)%8];
+                pagedIDs.data<unsigned>()[t*8+j]=slot;
+                flatIDs.data<unsigned>()[t*8+j]=slot<64?slot:(slot-64)%64;
+                if((t+j)&1) missBits|=1ULL<<(t*8+j);
+                else hitBits|=1ULL<<(t*8+j);
+            }
+        }
+        Quad hitMask={uint32_t(hitBits),uint32_t(hitBits>>32),1u,0u};
+        Quad missMask={uint32_t(missBits),uint32_t(missBits>>32),0u,0u};
+        mid.poison(); pagedMid.poison(); out.poison(); pagedOut.poison();
+        gpu.start();
+        gpu.run("moe_gate_up",64,128,{x,flatIDs,gates,ups,sg,su,mid.data()},{},9,batch,false);
+        gpu.run("moe_down",64,256,{mid.data(),flatIDs,downs,sd,out.data()},{},9,batch,false);
+        auto gPipe=gpu.pipeline.at("moe_gate_up_v2"), dPipe=gpu.pipeline.at("moe_down_v2");
+        gpu.runPipeMasked(gPipe,64,128,{x,pagedIDs,gates,ups,sg,su,pagedMid.data(),
+                extBank(0),extBank(1),extBank(2),extBank(3),extBank(4),
+                extBank(5),extBank(6),extBank(7),extBank(8),extBank(9)},hitMask,9,batch);
+        gpu.runPipeMasked(dPipe,64,256,{pagedMid.data(),pagedIDs,downs,sd,pagedOut.data(),
+                extBank(0),extBank(1),extBank(2),extBank(3),extBank(4),
+                extBank(5),extBank(6),extBank(7),extBank(8),extBank(9)},hitMask,9,batch);
+        gpu.runPipeMasked(gPipe,64,128,{x,pagedIDs,gates,ups,sg,su,pagedMid.data(),
+                extBank(0),extBank(1),extBank(2),extBank(3),extBank(4),
+                extBank(5),extBank(6),extBank(7),extBank(8),extBank(9)},missMask,9,batch);
+        gpu.runPipeMasked(dPipe,64,256,{pagedMid.data(),pagedIDs,downs,sd,pagedOut.data(),
+                extBank(0),extBank(1),extBank(2),extBank(3),extBank(4),
+                extBank(5),extBank(6),extBank(7),extBank(8),extBank(9)},missMask,9,batch);
+        gpu.finish();
+        string suffix=" v2-masked batch="+std::to_string(batch);
+        mid.check(pagedMid,batch,"gate/up"+suffix);
+        out.check(pagedOut,batch,"down"+suffix);
     }
 }
 }

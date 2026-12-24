@@ -11,7 +11,7 @@ namespace q4 {
 // Swap-outs are machine-wide and may arrive in several small notifications.
 // Track their volume across batches and recover only after sustained headroom.
 struct HotBudget {
-    static constexpr unsigned full=16;
+    static constexpr unsigned full=16, maxAdaptive=80;
     static constexpr uint64_t MiB=1ULL<<20;
     static constexpr uint64_t maxDebt=256*MiB;
     unsigned slots=0,quiet=0;
@@ -19,7 +19,7 @@ struct HotBudget {
     // Share the same kernel sample with the discardable tier. Unknown
     // telemetry must never allow either tier to expand.
     int level=0;
-    uint64_t headroom=0;
+    uint64_t headroom=0,purgeable=0;
     bool swapped=false;
     Quant quant=defaultQuant;
     bool adaptive=false;
@@ -60,7 +60,42 @@ struct HotBudget {
         lastSwapouts=swapouts;
         return slots=std::min(slots,allowed);
     }
-    unsigned update(bool first,unsigned end){
+    // Choose a GPU-resident bank size up to 80 slots when adaptive caching is
+    // enabled. Banks above 16 are per-layer volatile MTLBuffers (pinned one
+    // layer at a time) so macOS can reclaim them without swapping. Always leave
+    // at least 2.5 GiB of non-purgeable free+file-backed headroom for macOS.
+    unsigned purgeCap=maxAdaptive,purgeCooldown=0;
+    unsigned chooseMetal(bool first,unsigned end,uint64_t fixedBytes,uint64_t slotBytes,
+                         unsigned currentSlots,unsigned recentPurges=0) {
+        if(first){purgeCap=maxAdaptive; purgeCooldown=0;}
+        if(!adaptive || level<=0 || level>=4 || end>8192 || debt>=8*MiB)
+            return slots;
+        if(level==2 && (swapped || headroom<4096*MiB)) return slots;
+        static constexpr unsigned tiers[]={0,4,8,11,12,16,24,32,48,64,80};
+        // Step down one bank tier when macOS purges volatile banks instead of
+        // collapsing all the way back to 16 slots.
+        if(recentPurges>=8 && currentSlots>full){
+            unsigned lower=full;
+            for(unsigned tier:tiers) if(tier<currentSlots) lower=tier;
+            purgeCap=std::min(purgeCap,lower);
+            purgeCooldown=16;
+        } else if(purgeCooldown) {
+            --purgeCooldown;
+        }
+        constexpr uint64_t target=5000000000ULL, ceiling=8000000000ULL;
+        constexpr uint64_t osReserve=2560*MiB;
+        if(headroom<=osReserve) return slots;
+        const uint64_t limit=(!first && level==1 && !swapped && headroom>=4096*MiB && !purgeCooldown) ? ceiling : target;
+        if(fixedBytes>=limit) return slots;
+        const uint64_t byBudget=(limit-fixedBytes)/slotBytes;
+        const uint64_t byHeadroom=uint64_t(slots)+(headroom-osReserve)/slotBytes;
+        const uint64_t cap=std::min<uint64_t>(purgeCap, first ? 32u : (level==2 ? 32u : maxAdaptive));
+        const uint64_t desired=std::min<uint64_t>({cap,byBudget,byHeadroom});
+        unsigned picked=slots;
+        for(unsigned tier:tiers) if(tier<=desired && tier>=picked) picked=tier;
+        return picked;
+    }
+    unsigned update(bool first,unsigned end,uint64_t ownVolatileBytes=0){
         vm_statistics64_data_t vm{};
         mach_msg_type_number_t count=HOST_VM_INFO64_COUNT;
         auto host=mach_host_self();
@@ -70,10 +105,15 @@ struct HotBudget {
         size_t len=sizeof(pressure);
         if(result!=KERN_SUCCESS || count<HOST_VM_INFO64_COUNT ||
            sysctlbyname("kern.memorystatus_vm_pressure_level",&pressure,&len,nullptr,0)){
-            level=0;headroom=0;swapped=false;quiet=0;
+            level=0;headroom=0;purgeable=0;swapped=false;quiet=0;
             return slots=0;
         }
-        return choose(first,end,pressure,(uint64_t(vm.free_count)+vm.external_page_count)*vm_page_size,vm.swapouts);
+        purgeable=uint64_t(vm.purgeable_count)*vm_page_size;
+        const uint64_t avail=(uint64_t(vm.free_count)+vm.external_page_count)*vm_page_size;
+        // Credit back only our own currently allocated volatile Metal cache so
+        // volatile pages never make the engine think macOS ran out of memory.
+        const uint64_t effective=avail+std::min(ownVolatileBytes,purgeable);
+        return choose(first,end,pressure,effective,vm.swapouts);
     }
 };
 

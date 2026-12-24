@@ -99,7 +99,14 @@ struct Engine {
             if(config.streamed()){
                 const auto quota=hotBudget.update(true,std::max(end,allocated));
                 active=std::make_unique<ActiveWeights>(gpu,withDraft,quota,config);
-                hotBudget.slots=active->cache->quota;
+                hotBudget.slots=std::min(active->cache->quota,HotBudget::full);
+                if(hotBudget.adaptive){
+                    auto &c=*active->cache;
+                    const size_t fixed=boundBytes()-c.retainedBytes();
+                    const unsigned expanded=hotBudget.chooseMetal(true,std::max(end,allocated),fixed,c.slotBytes,c.quota,0);
+                    if(expanded!=c.quota) c.resize(gpu,expanded);
+                    if(active->proposer) active->proposer->resize(gpu,c.quota>=16?64:c.quota>=8?32:0);
+                }
             }else{
                 checkPreload(config,withDraft);
                 const size_t total=config.preloadBytes(withDraft);
@@ -131,26 +138,35 @@ struct Engine {
         parked=true;
     }
     void trim(unsigned end){
-        unsigned quota=hotBudget.update(false,std::max(end,allocated));
         auto &cache=active->cache;
+        const size_t ownVol=(cache?cache->volatileBytes():0)+(active->proposer?active->proposer->bytes():0);
+        unsigned quota=hotBudget.update(false,std::max(end,allocated),ownVol);
         if(!cache){
             if(hotBudget.level!=1 || hotBudget.headroom<512*HotBudget::MiB)
                 throw ResourcePause("Preloaded weights released under memory pressure. Try Hybrid.");
             return;
         }
-        if(quota!=cache->quota){
-            cache->resize(gpu,quota);
-            hotBudget.slots=cache->quota;
+        size_t growth=0;
+        if(end>allocated) {
+            const size_t rows=kvSize(end)-allocated;
+            growth=(withDraft?11u:10u)*sizeof(float)*
+                (rows*512+(ctx>2051 ? rows/4*64+(!allocated?(rawRows+MaxBatch-1)*128:0) : 0));
         }
-        if(adaptiveCache){
-            // Either a draft or a target batch can be the first to grow KV.
-            // Give up the corresponding spare capacity before growing it.
-            size_t growth=0;
-            if(end>allocated) {
-                const size_t rows=kvSize(end)-allocated;
-                growth=(withDraft?11u:10u)*sizeof(float)*
-                    (rows*512+(ctx>2051 ? rows/4*64+(!allocated?(rawRows+MaxBatch-1)*128:0) : 0));
-            }
+        const size_t fixed=boundBytes()-cache->retainedBytes();
+        const unsigned purges=cache->recentPurges;
+        cache->recentPurges=0;
+        const unsigned desired=hotBudget.adaptive
+            ? hotBudget.chooseMetal(false,std::max(end,allocated),fixed+growth,cache->slotBytes,cache->quota,purges)
+            : quota;
+        if(desired!=cache->quota){
+            cache->resize(gpu,desired);
+            hotBudget.slots=std::min(cache->quota,HotBudget::full);
+        }
+        if(active->proposer){
+            const unsigned wantDraft=cache->quota>=16?64:cache->quota>=8?32:0;
+            if(wantDraft!=active->proposer->capacity) active->proposer->resize(gpu,wantDraft);
+        }
+        if(adaptiveCache && cache->quota<=HotBudget::full){
             cache->rebalance(hotBudget,boundBytes()+growth);
         }
     }
@@ -160,7 +176,8 @@ struct Engine {
         if(!active->cache) return bytes;
         auto &c=*active->cache;
         bytes+=c.gates.length+c.ups.length+c.downs.length;
-        bytes+=c.quota*c.slotBytes;
+        bytes+=c.retainedBytes();
+        if(active->proposer) bytes+=active->proposer->bytes();
         return bytes;
     }
     void account(){
@@ -241,105 +258,162 @@ struct Engine {
         }
         allocated=size;
     }
-    void hc(const Table &w,const string &prefix,Buffer res,unsigned n,bool head=false){
-        auto down=w.at(prefix+(head?"down.weight":"down_inject.weight"));
-        gpu.run("group_norm",128,n,{res,w.at(prefix+"norm.weight"),x});
-        gpu.mv(down,x,lo,n);
-        gpu.run("hc_low",256,n,{lo,low},{down.rows,0});
-        gpu.mv(w.at(prefix+"up.weight"),low,gate,n);
-        gpu.run("hc_mix",128,16*n,{x,gate,mix});
+    void hc(const Weights::HCWeights &w,Buffer res,unsigned n){
+        gpu.runPipe(gpu.fast.group_norm,128,n,{res,w.norm,x});
+        gpu.mv(w.down,x,lo,n);
+        gpu.runPipe(gpu.fast.hc_low,256,n,{lo,low},{w.down.rows,0});
+        gpu.mv(w.up,low,gate,n);
+        gpu.runPipe(gpu.fast.hc_mix,128,16*n,{x,gate,mix});
     }
 
     void engram(unsigned n, unsigned pos){
-        auto &w=active->model.params[1];
-        gpu.mv(w.at("ple_key.weight"),input,pleKey,n);
-        gpu.mv(w.at("ple_value.weight"),input,pleVal,n);
-        gpu.run("ple_gate",128,n,{hidden,pleKey,pleVal,w.at("ple_norm_query.weight"),w.at("ple_norm_key.weight"),
-                w.at("ple_norm_conv.weight"),pleGated,pleHist},{pos,n});
-        gpu.run("ple_conv",128,64*n,{hidden,pleGated,pleHist,w.at("ple_conv1d.weight")},{pos,n});
+        auto &w=active->model.lw[1];
+        gpu.mv(w.pleKey,input,pleKey,n);
+        gpu.mv(w.pleValue,input,pleVal,n);
+        gpu.runPipe(gpu.fast.ple_gate,128,n,{hidden,pleKey,pleVal,w.pleNormQuery,w.pleNormKey,
+                w.pleNormConv,pleGated,pleHist},{pos,n});
+        gpu.runPipe(gpu.fast.ple_conv,128,64*n,{hidden,pleGated,pleHist,w.pleConv1d},{pos,n});
     }
 
     void block(unsigned layer,Buffer res,unsigned pos,unsigned n,bool kvOnly=false) {
-        auto &w=active->model.params[layer];
+        auto &w=active->model.lw[layer];
         Cache &c=cache[layer];
         Pair meta={pos,n};
-        hc(w,"hc_attn_",res,n);
+        hc(w.hcAttn,res,n);
+        Buffer loAttn=lo;
         if(layer<40 && layer%4!=3) {
-            gpu.mv(w.at("attn_qkv_gate.weight"),mix,z,n);
-            gpu.mv(w.at("ssm_beta_alpha.weight"),mix,ba,n);
-            gpu.run("gdn_prep",32,64*n,{z,ba,w.at("ssm_conv1d.weight"),w.at("ssm_a"),
-                        w.at("ssm_dt.bias"),c.conv,c.gdn[bank]},meta);
-            gpu.run("gdn_step_single",128,1024,{c.gdn[bank],c.state,attention,c.gdn[1-bank]},{replay,n},1,1,true,3);
-            gpu.run("gdn_gate",32,32*n,{attention,z,w.at("ssm_norm.weight")},meta);
-            gpu.mv(w.at("ssm_out.weight"),attention,y,n);
+            gpu.mv(w.attnQkvGate,mix,z,n);
+            gpu.mv(w.ssmBetaAlpha,mix,ba,n);
+            gpu.runPipe(gpu.fast.gdn_prep,32,64*n,{z,ba,w.ssmConv1d,w.ssmA,
+                        w.ssmDtBias,c.conv,c.gdn[bank]},meta);
+            gpu.runPipe(gpu.fast.gdn_step_single,128,1024,{c.gdn[bank],c.state,attention,c.gdn[1-bank]},{replay,n},1,1,true,3);
+            gpu.runPipe(gpu.fast.gdn_gate,32,32*n,{attention,z,w.ssmNorm},meta);
+            gpu.mv(w.ssmOut,attention,y,n);
         } else {
+            const bool fusedMtp=(layer==40 && !kvOnly && n>1);
             if(ctx>2051) {
-                gpu.mv(w.at("indexer.k_proj.weight"),mix,c.raw.add((pos%rawRows)*128*4),n);
+                gpu.mv(w.idxKProj,mix,c.raw.add((pos%rawRows)*128*4),n);
                 bool sparse=(pos+n>2051);
-                if(sparse) gpu.mv(w.at("indexer.q_proj.weight"),mix,iq,n);
+                if(sparse) gpu.mv(w.idxQProj,mix,iq,n);
                 if(!visuals.empty())
-                    gpu.run("qsa_prepare_ring_vision",160,n,{c.raw,iq,w.at("indexer.k_norm.weight"),w.at("indexer.q_norm.weight"),c.pool,coordinates},meta,1,1,true,5);
-                else gpu.run("qsa_prepare_ring",160,n,{c.raw,iq,w.at("indexer.k_norm.weight"),w.at("indexer.q_norm.weight"),c.pool},meta);
+                    gpu.runPipe(gpu.fast.qsa_prepare_ring_vision,160,n,{c.raw,iq,w.idxKNorm,w.idxQNorm,c.pool,coordinates},meta,1,1,true,5);
+                else gpu.runPipe(gpu.fast.qsa_prepare_ring,160,n,{c.raw,iq,w.idxKNorm,w.idxQNorm,c.pool},meta);
                 if(sparse && !kvOnly){
-                    gpu.run("qsa_score",256,(pos+n+31)/32,{c.pool,iq,scores},meta,n);
-                    gpu.run("qsa_select",256,n,{scores,selected},meta);
+                    if(fusedMtp){
+                        const Pair lastMeta={pos+n-1,1};
+                        gpu.runPipe(gpu.fast.qsa_score,256,(pos+n+31)/32,{c.pool,iq.add((n-1)*512*4),scores},lastMeta,1);
+                        gpu.runPipe(gpu.fast.qsa_select,256,1,{scores,selected},lastMeta);
+                    } else {
+                        gpu.runPipe(gpu.fast.qsa_score,256,(pos+n+31)/32,{c.pool,iq,scores},meta,n);
+                        gpu.runPipe(gpu.fast.qsa_select,256,n,{scores,selected},meta);
+                    }
                 }
             }
-            if(!kvOnly) gpu.mv(w.at("attn_q.weight"),mix,z,n);
-            gpu.mv(w.at("attn_k.weight"),mix,k,n); gpu.mv(w.at("attn_v.weight"),mix,v,n);
-            if(!visuals.empty())
-                gpu.run("attn_prep_vision",32,(kvOnly?2:18)*n,{z,k,v,w.at("attn_q_norm.weight"),w.at("attn_k_norm.weight"),c.k,c.v,coordinates},meta,1,1,true,7);
-            else gpu.run("attn_prep",32,(kvOnly?2:18)*n,{z,k,v,w.at("attn_q_norm.weight"),w.at("attn_k_norm.weight"),c.k,c.v},meta);
-            if(kvOnly) return;
-            gpu.run("attn_step",256,16*n,{z,c.k,c.v,attention,selected},meta);
-            gpu.mv(w.at("attn_output.weight"),attention,y,n);
+            gpu.mv(w.attnK,mix,k,n); gpu.mv(w.attnV,mix,v,n);
+            if(fusedMtp){
+                // Populate KV cache for the catch-up prefix, then run full attention + MoE for the last token only.
+                const unsigned prefix=n-1;
+                const Pair prefixMeta={pos,prefix};
+                if(!visuals.empty())
+                    gpu.runPipe(gpu.fast.attn_prep_vision,32,2*prefix,{z,k,v,w.attnQNorm,w.attnKNorm,c.k,c.v,coordinates},prefixMeta,1,1,true,7);
+                else gpu.runPipe(gpu.fast.attn_prep,32,2*prefix,{z,k,v,w.attnQNorm,w.attnKNorm,c.k,c.v},prefixMeta);
+                pos+=prefix; n=1; meta={pos,1};
+                res=res.add(prefix*8192*4);
+                loAttn=lo.add(prefix*260*4);
+                Buffer mixLast=mix.add(prefix*2048*4);
+                Buffer kLast=k.add(prefix*512*4), vLast=v.add(prefix*512*4);
+                gpu.mv(w.attnQ,mixLast,z,1);
+                if(!visuals.empty())
+                    gpu.runPipe(gpu.fast.attn_prep_vision,32,18,{z,kLast,vLast,w.attnQNorm,w.attnKNorm,c.k,c.v,coordinates},meta,1,1,true,7);
+                else gpu.runPipe(gpu.fast.attn_prep,32,18,{z,kLast,vLast,w.attnQNorm,w.attnKNorm,c.k,c.v},meta);
+            } else {
+                if(!kvOnly) gpu.mv(w.attnQ,mix,z,n);
+                if(!visuals.empty())
+                    gpu.runPipe(gpu.fast.attn_prep_vision,32,(kvOnly?2:18)*n,{z,k,v,w.attnQNorm,w.attnKNorm,c.k,c.v,coordinates},meta,1,1,true,7);
+                else gpu.runPipe(gpu.fast.attn_prep,32,(kvOnly?2:18)*n,{z,k,v,w.attnQNorm,w.attnKNorm,c.k,c.v},meta);
+                if(kvOnly) return;
+            }
+            gpu.runPipe(gpu.fast.attn_step,256,16*n,{z,c.k,c.v,attention,selected},meta);
+            gpu.mv(w.attnOutput,attention,y,n);
         }
-        gpu.run("inject",128,64*n,{res,y,lo});
-        hc(w,"hc_ffn_",res,n);
-        gpu.run("moe_router",128,65,{mix,w.at("ffn_gate_inp.weight"),w.at("ffn_gate_inp_shexp.weight"),router},{},n);
+        gpu.runPipe(gpu.fast.inject,128,64*n,{res,y,loAttn});
+        hc(w.hcFfn,res,n);
+        gpu.runPipe(gpu.fast.moe_router,128,65,{mix,w.ffnGateInp,w.ffnGateInpSh,router},{},n);
         // Hybrid needs the CPU router IDs to stage weights. With the core
         // preloaded Metal can index all 256 experts without a round trip.
         if(active->cache){
-            gpu.run("moe_top8",32,n,{router,experts,coeff});
+            gpu.runPipe(gpu.fast.moe_top8,32,n,{router,experts,coeff});
             gpu.finish();
-        }else gpu.run("moe_top8_direct",32,n,{router,experts,coeff,routeError});
+            active->cache->releaseVolatileLayer();
+        }else gpu.runPipe(gpu.fast.moe_top8_direct,32,n,{router,experts,coeff,routeError});
         if(layer==40) {
-            // Proposals have one input. Catch-up batches took the KV-only
-            // exit above and never touch the prediction head's experts.
             if(n!=1) throw runtime_error("Invalid MTP proposal size");
-            auto encode=[&](Buffer g,Buffer u){
-                gpu.run("mtp_gate_up_cached",64,128,{mix,g,u,w.at("ffn_gate_shexp.weight"),
-                            w.at("ffn_up_shexp.weight"),mid,experts},{},9,1,false);
-            };
-            Buffer down;
-            if(active->cache) down=active->proposer->gather(gpu,*active->cache,experts,encode);
-            else {
-                encode(w.at("ffn_gate_exps.weight"),w.at("ffn_up_exps.weight"));
-                down=w.at("ffn_down_exps.weight");
+            if(active->cache){
+                active->proposer->gatherOverlapped(gpu,*active->cache,experts,
+                    [&](Buffer g,Buffer u,Quad mask){
+                        gpu.runPipeMasked(gpu.fast.mtp_gate_up_masked,64,128,{mix,g,u,w.ffnGateSh,
+                                    w.ffnUpSh,mid,experts},mask,9,1);
+                    },
+                    [&](Buffer d,Quad mask){
+                        gpu.runPipeMasked(gpu.fast.mtp_down_masked,64,256,{mid,d,w.ffnDownSh,
+                                    proj,experts},mask,9,1);
+                    });
+            } else {
+                gpu.runPipe(gpu.fast.mtp_gate_up_cached,64,128,{mix,w.ffnGateExps,w.ffnUpExps,
+                            w.ffnGateSh,w.ffnUpSh,mid,experts},{},9,1,false);
+                gpu.runPipe(gpu.fast.mtp_down_cached,64,256,{mid,w.ffnDownExps,w.ffnDownSh,
+                            proj,experts},{},9,1,false);
             }
-            gpu.run("mtp_down_cached",64,256,{mid,down,w.at("ffn_down_shexp.weight"),proj,experts},{},9,1,false);
         } else if(!active->cache){
-            const bool q4=config.quant==Quant::Q4,iq2=config.quant==Quant::IQ2;
-            gpu.run(q4?"moe_gate_up_q4":iq2?"moe_gate_up_iq2":"moe_gate_up",64,128,
-                    {mix,experts,w.at("ffn_gate_exps.weight"),w.at("ffn_up_exps.weight"),
-                     w.at("ffn_gate_shexp.weight"),w.at("ffn_up_shexp.weight"),mid},{},9,n,false);
-            gpu.run(q4?"moe_down_q4":iq2?"moe_down_iq2":"moe_down",64,256,
-                    {mid,experts,w.at("ffn_down_exps.weight"),w.at("ffn_down_shexp.weight"),proj},{},9,n,false);
+            const int qi=int(config.quant);
+            if(n>1 && n<=4){
+                // Read shared expert Q8_0 weights once across all n tokens.
+                gpu.runPipe(gpu.fast.moe_shared_gate_up[n-1],64,128,{mix,w.ffnGateSh,w.ffnUpSh,mid},{},1,1,false);
+                gpu.runPipe(gpu.fast.moe_shared_down[n-1],64,256,{mid,w.ffnDownSh,proj},{},1,1,false);
+                gpu.runPipe(gpu.fast.moe_gate_up[qi],64,128,
+                        {mix,experts,w.ffnGateExps,w.ffnUpExps,w.ffnGateSh,w.ffnUpSh,mid},{},8,n,false);
+                gpu.runPipe(gpu.fast.moe_down[qi],64,256,
+                        {mid,experts,w.ffnDownExps,w.ffnDownSh,proj},{},8,n,false);
+            } else {
+                gpu.runPipe(gpu.fast.moe_gate_up[qi],64,128,
+                        {mix,experts,w.ffnGateExps,w.ffnUpExps,w.ffnGateSh,w.ffnUpSh,mid},{},9,n,false);
+                gpu.runPipe(gpu.fast.moe_down[qi],64,256,
+                        {mid,experts,w.ffnDownExps,w.ffnDownSh,proj},{},9,n,false);
+            }
         } else {
             auto &cache=*active->cache;
-            cache.gather(gpu,layer,experts,n,[&]{
-                gpu.run(cache.gateKernel,64,128,{mix,experts,Buffer{cache.gates},
-                            Buffer{cache.ups},w.at("ffn_gate_shexp.weight"),w.at("ffn_up_shexp.weight"),mid,
-                            cache.retained(layer,0),cache.retained(layer,1),cache.retained(layer,2),
-                            cache.retained(layer,3),cache.retained(layer,4)},{},9,n,false);
-            });
-            gpu.run(cache.downKernel,64,256,{mid,experts,Buffer{cache.downs},
-                    w.at("ffn_down_shexp.weight"),proj,
-                            cache.retained(layer,0),cache.retained(layer,1),cache.retained(layer,2),
-                            cache.retained(layer,3),cache.retained(layer,4)},{},9,n,false);
+            const int qi=int(config.quant);
+            auto gatePipe=gpu.fast.moe_gate_up_v2[qi];
+            auto downPipe=gpu.fast.moe_down_v2[qi];
+            const bool splitShared=(n>1 && n<=4);
+            cache.gatherOverlapped(gpu,layer,experts,n,
+                [&](Quad mask){
+                    if(splitShared && mask.z){
+                        gpu.runPipe(gpu.fast.moe_shared_gate_up[n-1],64,128,{mix,w.ffnGateSh,w.ffnUpSh,mid},{},1,1,false);
+                        mask.z=0;
+                    }
+                    gpu.runPipeMasked(gatePipe,64,128,{mix,experts,Buffer{cache.gates},
+                                Buffer{cache.ups},w.ffnGateSh,w.ffnUpSh,mid,
+                                cache.retained(layer,0),cache.retained(layer,1),cache.retained(layer,2),
+                                cache.retained(layer,3),cache.retained(layer,4),cache.retained(layer,5),
+                                cache.retained(layer,6),cache.retained(layer,7),cache.retained(layer,8),
+                                cache.retained(layer,9)},mask,splitShared?8u:9u,n);
+                },
+                [&](Quad mask){
+                    if(splitShared && mask.z){
+                        gpu.runPipe(gpu.fast.moe_shared_down[n-1],64,256,{mid,w.ffnDownSh,proj},{},1,1,false);
+                        mask.z=0;
+                    }
+                    gpu.runPipeMasked(downPipe,64,256,{mid,experts,Buffer{cache.downs},
+                                w.ffnDownSh,proj,
+                                cache.retained(layer,0),cache.retained(layer,1),cache.retained(layer,2),
+                                cache.retained(layer,3),cache.retained(layer,4),cache.retained(layer,5),
+                                cache.retained(layer,6),cache.retained(layer,7),cache.retained(layer,8),
+                                cache.retained(layer,9)},mask,splitShared?8u:9u,n);
+                });
         }
-        gpu.run("moe_sum",128,4,{proj,coeff,y},{},n);
-        gpu.run("inject",128,64*n,{res,y,lo});
+        gpu.runPipe(gpu.fast.moe_sum,128,4,{proj,coeff,y},{},n);
+        gpu.runPipe(gpu.fast.inject,128,64*n,{res,y,lo});
     }
 
     void startBatch(){
@@ -348,6 +422,8 @@ struct Engine {
     }
     void finishBatch(){
         gpu.finish();
+        if(active && active->cache) active->cache->releaseVolatileLayer();
+        if(active && active->proposer) active->proposer->releaseVolatile();
         if(routeError.buf && *routeError.data<unsigned>()) throw runtime_error("Invalid router result");
     }
 
@@ -367,16 +443,47 @@ struct Engine {
             prevPos=pos; prevN=n; bank=1-bank;
             auto &model=active->model;
             embed(tokens.data()+pos,pos,n,hidden);
-            active->ple.rows(tokens,pos,n,input.data());
+            // Overlap file-backed Engram page faults with Layer 0 on Metal.
+            dispatch_group_t pleGroup=nil;
+            struct PleJoin {
+                dispatch_group_t g;
+                ~PleJoin(){ if(g) dispatch_group_wait(g,DISPATCH_TIME_FOREVER); }
+            } pleJoin{nil};
+            if(active->ple.map.fd>=0){
+                pleGroup=dispatch_group_create();
+                pleJoin.g=pleGroup;
+                const auto *tokPtr=&tokens;
+                auto *plePtr=&active->ple;
+                float *dst=input.data();
+                dispatch_group_async(pleGroup,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+                    plePtr->rows(*tokPtr,pos,n,dst);
+                });
+            } else {
+                active->ple.rows(tokens,pos,n,input.data());
+            }
             startBatch();
             for(unsigned i=0;i<40;i++){
-                if(i==1) engram(n,pos);
+                if(i==1){
+                    if(pleGroup){
+                        // In preloaded Core mode, kick off Layer 0 on GPU while waiting for Engram faults.
+                        if(!active->cache){
+                            gpu.commit();
+                            dispatch_group_wait(pleGroup,DISPATCH_TIME_FOREVER);
+                            pleJoin.g=pleGroup=nil;
+                            gpu.start();
+                        } else {
+                            dispatch_group_wait(pleGroup,DISPATCH_TIME_FOREVER);
+                            pleJoin.g=pleGroup=nil;
+                        }
+                    }
+                    engram(n,pos);
+                }
                 block(i,hidden,pos,n);
             }
             if(outputs!=None) {
                 unsigned m=outputs==All?n:1;
-                hc(model.output,"output_hc_",hidden.add((n-m)*8192*4),m,true);
-                gpu.mv(model.output.at("output.weight"),mix,logits,m);
+                hc(model.outHc,hidden.add((n-m)*8192*4),m);
+                gpu.mv(model.outWeight,mix,logits,m);
             }
             finishBatch();
         }
@@ -386,11 +493,11 @@ struct Engine {
     // Earlier accepted target residuals refresh the proposer's KV cache, including
     // the first position after a correction. No draft logits are returned to users.
     int draft(const int *next,Buffer from,unsigned pos,unsigned n,unsigned shortlist,
-              float minGap=0,bool *confident=nullptr) {
+              float minGap=0,bool *confident=nullptr,float strongGap=5.f) {
         if(n<1 || n>MaxBatch || !withDraft || pos+n>ctx) throw runtime_error("Invalid draft batch");
         @autoreleasepool {
             auto &model=active->model;
-            auto &w=model.params[40];
+            auto &w=model.lw[40];
             // A proposal can be first to cross a KV allocation boundary.
             if(pos+n>allocated){
                 trim(pos+n);
@@ -400,15 +507,15 @@ struct Engine {
             }
             embed(next,pos,n,emb);
             startBatch();
-            gpu.run("join_mtp",128,n,{from,emb,w.at("nextn.hnorm.weight"),w.at("nextn.enorm.weight"),paired});
+            gpu.runPipe(gpu.fast.join_mtp,128,n,{from,emb,w.nextnHNorm,w.nextnENorm,paired});
             for(unsigned t=0;t<n;t+=2) {
-                gpu.mv(w.at("nextn.eh_proj.weight"),paired.add(t*16384*4),
+                gpu.mv(w.nextnEHProj,paired.add(t*16384*4),
                        draftHidden.add(t*8192*4),4*std::min(2u,n-t));
             }
             block(40,draftHidden,pos,n,shortlist==0);
             if(shortlist){
-                hc(w,"nextn.hc_head_",draftHidden.add((n-1)*8192*4),1,true);
-                gpu.mv(model.output.at("output.weight"),mix,draftOut,1,shortlist);
+                hc(w.hcHead,draftHidden.add((n-1)*8192*4),1);
+                gpu.mv(model.outWeight,mix,draftOut,1,shortlist);
             }
             finishBatch();
             if(!shortlist) return -1;
@@ -416,12 +523,12 @@ struct Engine {
             auto winner=std::max_element(d,d+shortlist);
             // A speculative row can cost hundreds of SSD reads. If another
             // draft logit is close, leave this step to the target alone.
-            if(minGap>0) {
+            if(minGap>0 || confident) {
                 const float threshold=*winner-minGap;
                 bool strong=true;
                 for(auto p=d;p<d+shortlist;++p) if(p!=winner){
-                    if(*p>threshold) return -1;
-                    if(confident && *p>*winner-5.f) strong=false;
+                    if(minGap>0 && *p>threshold) return -1;
+                    if(confident && *p>*winner-strongGap) strong=false;
                 }
                 if(confident) *confident=strong;
             }

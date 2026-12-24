@@ -99,21 +99,45 @@ struct Session : ChatSession {
     Engine &e;
     Sampler sampler;
     std::array<float,8192> last{};
+    vector<float> pendingMtpHidden;
+    unsigned pendingMtpPos=0, pendingMtpCount=0;
     Session(Engine &engine,Tokenizer &tokenizer,Options options):
         ChatSession(tokenizer,options),e(engine),sampler(options){}
     bool loaded() const override {return e.active!=nullptr;}
     void releaseWeights() override {e.rest();}
     bool endsReasoning(int token) const override {return Tokenizer::endsThinking(token);}
-    void clear() {e.clearKV(); e.visuals.clear(); pos=0; tokens.clear(); last.fill(0); sampler.rng.seed(o.seed);}
+    void clear() {e.clearKV(); e.visuals.clear(); pos=0; tokens.clear(); last.fill(0); pendingMtpCount=0; sampler.rng.seed(o.seed);}
 
-    void commit(unsigned n, bool firstDraftCached) {
+    void flushMtp() {
+        if(!pendingMtpCount) return;
+        const unsigned count=pendingMtpCount, startPos=pendingMtpPos;
+        pendingMtpCount=0;
+        memcpy(e.shifted.data(),pendingMtpHidden.data(),size_t(count)*8192*4);
+        e.draft(tokens.data()+startPos,e.shifted,startPos,count,0);
+    }
+
+    void commit(unsigned n, bool firstDraftCached, bool defer=false) {
         if(e.withDraft) {
             // Align the MTP inputs with (token[t], target_hidden[t-1]).
             const unsigned start=firstDraftCached?1:0;
             if(n>start) {
-                if(!start) memcpy(e.shifted.data(),last.data(),8192*4);
-                if(n>1) memcpy(e.shifted.data()+8192,e.hidden.data(),(n-1)*8192*4);
-                e.draft(tokens.data()+pos+start,e.shifted.add(start*8192*4),pos+start,n-start,0);
+                const unsigned count=n-start;
+                if(defer && count<MaxBatch && !pendingMtpCount){
+                    pendingMtpHidden.resize(size_t(count)*8192);
+                    if(!start){
+                        memcpy(pendingMtpHidden.data(),last.data(),8192*4);
+                        if(count>1) memcpy(pendingMtpHidden.data()+8192,e.hidden.data(),size_t(count-1)*8192*4);
+                    } else {
+                        memcpy(pendingMtpHidden.data(),e.hidden.data(),size_t(count)*8192*4);
+                    }
+                    pendingMtpPos=pos+start;
+                    pendingMtpCount=count;
+                } else {
+                    if(!cancelled()) flushMtp();
+                    if(!start) memcpy(e.shifted.data(),last.data(),8192*4);
+                    if(n>1) memcpy(e.shifted.data()+8192,e.hidden.data(),(n-1)*8192*4);
+                    e.draft(tokens.data()+pos+start,e.shifted.add(start*8192*4),pos+start,count,0);
+                }
             }
             memcpy(last.data(),e.hidden.data()+(n-1)*8192,8192*4);
         }
@@ -121,20 +145,30 @@ struct Session : ChatSession {
     }
 
     unsigned lookup(unsigned maxCount) {
-        if(!o.lookup || !maxCount || tokens.size()<9) return 0;
+        if(!o.lookup || !maxCount || tokens.size()<5) return 0;
         const unsigned end=tokens.size();
-        // Most recent exact 8-token match. A likely continuation can be copied
-        // from any earlier turn, any language or a long user-supplied document.
-        for(int j=int(end)-1;j>=8;--j) {
-            if(tokens[j-1]!=tokens.back() || memcmp(tokens.data()+j-8,tokens.data()+end-8,8*4)) continue;
-            unsigned n=std::min(maxCount,end-unsigned(j));
-            for(unsigned i=0;i<n;i++) {
-                // Repeated answers often match right up to an earlier turn's
-                // delimiter. Stop before it, even if the target agrees.
-                if(tok.stop(tokens[j+i]) || (tokens[j+i]>=248053 && tokens[j+i]<=248057)) return i;
-                tokens.push_back(tokens[j+i]);
+        const bool inRam=!e.config.streamed();
+        // Try exact 8-token match first; in RAM mode also fall back to 6- and
+        // 4-token suffixes where extra verification rows are cheap.
+        auto matchLen=[&](unsigned k,unsigned cap)->unsigned {
+            if(end<=k) return 0;
+            for(int j=int(end)-1;j>=int(k);--j) {
+                if(tokens[j-1]!=tokens.back() || memcmp(tokens.data()+j-k,tokens.data()+end-k,k*4)) continue;
+                unsigned n=std::min(cap,end-unsigned(j));
+                for(unsigned i=0;i<n;i++) {
+                    // Repeated answers often match right up to an earlier turn's
+                    // delimiter. Stop before it, even if the target agrees.
+                    if(tok.stop(tokens[j+i]) || (tokens[j+i]>=248053 && tokens[j+i]<=248057)) return i;
+                    tokens.push_back(tokens[j+i]);
+                }
+                return n;
             }
-            return n;
+            return 0;
+        };
+        if(unsigned n=matchLen(8,maxCount)) return n;
+        if(inRam){
+            if(unsigned n=matchLen(6,maxCount)) return n;
+            if(unsigned n=matchLen(4,std::min(maxCount,4u))) return n;
         }
         return 0;
     }
@@ -154,6 +188,7 @@ struct Session : ChatSession {
             e.clearKV();
             pos=0;
             last.fill(0);
+            pendingMtpCount=0;
             sampler.rng=randomState;
         };
         try {
@@ -182,7 +217,7 @@ struct Session : ChatSession {
             if(cancelled()) throw Cancelled();
             if(onLoad) onLoad(done,e.config.preloadBytes(e.withDraft));
         })) {
-            pos=0; last.fill(0);
+            pos=0; last.fill(0); pendingMtpCount=0;
         }
         tokens.insert(tokens.end(),t.begin(),t.end());
         const unsigned newPrompt=prompt-pos;
@@ -221,25 +256,51 @@ struct Session : ChatSession {
             if(budget.reasoning) room=std::min(room,budget.allowance-budget.used);
             unsigned guesses=lookup(room);
             bool mtp=false;
-            if(guesses) matched+=guesses;
-            else if(cooldown) --cooldown;
-            else if(e.withDraft && o.draft && room) {
-                memcpy(e.shifted.data(),last.data(),8192*4);
-                const unsigned depth=std::min(room,o.draft);
+            if(guesses) {
+                matched+=guesses;
+                if(!cancelled()) flushMtp();
+            } else if(cooldown) {
+                --cooldown;
+                if(!cancelled()) flushMtp();
+            } else if(e.withDraft && o.draft && room) {
+                const bool inRam=!e.config.streamed();
+                const unsigned maxDepth=(inRam && o.adaptive) ? 4u : o.draft;
+                const unsigned depth=std::min(room,maxDepth);
+                Buffer prevDraftHidden=e.draftHidden;
                 for(unsigned i=0;i<depth;i++){
                     if(i && cancelled()) break;
                     // Never cross a reasoning boundary or extend an uncertain
                     // proposal. The target still samples every output token.
-                    const bool probe=o.adaptive && !i && depth>1 && second.allow();
+                    const bool wantExtend=o.adaptive && i+1<depth && (!i ? second.allow() : true);
                     bool confident=false;
-                    int proposal=e.draft(&tokens.back(),i?e.draftHidden:e.shifted,pos+i,1,o.shortlist,
-                                         o.adaptive && i?3.f:1.f,probe?&confident:nullptr);
+                    const float minGap=!o.adaptive ? 0.f :
+                        (inRam ? (i==0 ? 0.f : (i==1 ? 1.5f : (i==2 ? 2.5f : 3.5f)))
+                               : (i ? 3.f : 1.f));
+                    const float strongGap=inRam ? (i==0 ? 1.5f : (i==1 ? 2.5f : 3.5f)) : 5.f;
+                    int proposal=-1;
+                    if(!i && pendingMtpCount && pendingMtpCount+1<=MaxBatch){
+                        // Fuse deferred MTP KV catch-up with the next proposal in one pass.
+                        const unsigned cnt=pendingMtpCount, startPos=pendingMtpPos;
+                        pendingMtpCount=0;
+                        memcpy(e.shifted.data(),pendingMtpHidden.data(),size_t(cnt)*8192*4);
+                        memcpy(e.shifted.data()+size_t(cnt)*8192,last.data(),8192*4);
+                        proposal=e.draft(tokens.data()+startPos,e.shifted,startPos,cnt+1,o.shortlist,
+                                         minGap,wantExtend?&confident:nullptr,strongGap);
+                        prevDraftHidden=e.draftHidden.add(size_t(cnt)*8192*4);
+                    } else {
+                        if(!i) { flushMtp(); memcpy(e.shifted.data(),last.data(),8192*4); }
+                        proposal=e.draft(&tokens.back(),i?prevDraftHidden:e.shifted,pos+i,1,o.shortlist,
+                                         minGap,wantExtend?&confident:nullptr,strongGap);
+                        prevDraftHidden=e.draftHidden;
+                    }
                     mtp=true; // even a declined first guess has populated KV
                     if(proposal<0 || tok.stop(proposal)) break;
                     tokens.push_back(proposal);
                     ++guesses;
                     if(o.adaptive && (!confident || Tokenizer::endsThinking(proposal))) break;
                 }
+            } else {
+                if(!cancelled()) flushMtp();
             }
             drafted+=guesses;
             e.forward(tokens,pos,1+guesses,Engine::All);
@@ -267,9 +328,11 @@ struct Session : ChatSession {
                 }
             }
             tokens.resize(pos+1+j);
-            commit(1+j,mtp);
+            const bool moreTokens=!tok.stop(next) && (tokens.size()-prompt+1<cap) && !cancelled();
+            commit(1+j,mtp,moreTokens);
             if(cancelled()) break;
         }
+        if(!cancelled()) flushMtp();
         double elapsed=now()-begin;
         auto count=tokens.size()-prompt;
         stats={count,tokens.size(),count>1?(count-1)/elapsed:0,count==cap,cancelled(),budget.used,budget.reason};

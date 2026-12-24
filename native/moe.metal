@@ -169,6 +169,13 @@ inline void moe_store_gate(float4 sums, device float2 * mid, uint lane) {
     if (lane == 0) *mid = float2(silu(gu.x) * gu.y, silu(gu.z) * gu.w);
 }
 
+inline bool moe_mask_active(uint4 mask, uint y, uint z) {
+    if (y == 8) return mask.z != 0;
+    const uint bit = z * 8 + y;
+    const uint word = bit < 32 ? mask.x : mask.y;
+    return ((word >> (bit & 31)) & 1u) != 0;
+}
+
 // Bank sizes mirror ExpertCache::limits. A retained expert packs the two
 // 4096-block gate/up matrices and the down matrix in their original order.
 inline device const uchar * expert_weights(uint j, device const uchar *p0,
@@ -180,6 +187,20 @@ inline device const uchar * expert_weights(uint j, device const uchar *p0,
     if(j<11) return p2+(j-8)*bytes;
     if(j<12) return p3;
     return p4+(j-12)*bytes;
+}
+
+inline device const uchar * expert_weights_ext(uint j,
+        device const uchar *p0, device const uchar *p1, device const uchar *p2,
+        device const uchar *p3, device const uchar *p4, device const uchar *p5,
+        device const uchar *p6, device const uchar *p7, device const uchar *p8,
+        device const uchar *p9) {
+    constexpr uint bytes=4096*(2*98+110);
+    if(j<16) return expert_weights(j,p0,p1,p2,p3,p4);
+    if(j<24) return p5+(j-16)*bytes;
+    if(j<32) return p6+(j-24)*bytes;
+    if(j<48) return p7+(j-32)*bytes;
+    if(j<64) return p8+(j-48)*bytes;
+    return p9+(j-64)*bytes;
 }
 
 // The paged variant uses IDs 0..63 for shared scratch and 64+ for the layer.
@@ -261,6 +282,59 @@ kernel void moe_gate_up_paged(
         ushort sg [[simdgroup_index_in_threadgroup]],
         ushort lane [[thread_index_in_simdgroup]]) {
     moe_gate_up_impl<true>(x,ids,gate,up,shared_gate,shared_up,mid,p0,p1,p2,p3,p4,gid,sg,lane);
+}
+
+kernel void moe_gate_up_v2(
+        device const float4 * x                [[buffer(0)]],
+        device const uint * ids                [[buffer(1)]],
+        device const block_iq3_xxs * gate      [[buffer(2)]],
+        device const block_iq3_xxs * up        [[buffer(3)]],
+        device const block_q8_0 * shared_gate  [[buffer(4)]],
+        device const block_q8_0 * shared_up    [[buffer(5)]],
+        device float2 * mid                    [[buffer(6)]],
+        device const uchar *p0 [[buffer(7)]],
+        device const uchar *p1 [[buffer(8)]],
+        device const uchar *p2 [[buffer(9)]],
+        device const uchar *p3 [[buffer(10)]],
+        device const uchar *p4 [[buffer(11)]],
+        device const uchar *p5 [[buffer(12)]],
+        device const uchar *p6 [[buffer(13)]],
+        device const uchar *p7 [[buffer(14)]],
+        device const uchar *p8 [[buffer(15)]],
+        device const uchar *p9 [[buffer(16)]],
+        constant uint4 &mask   [[buffer(17)]],
+        uint3 gid [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    if (!moe_mask_active(mask, gid.y, gid.z)) return;
+    const uint pair = gid.x * 2 + sg;
+    x += gid.z * 512;
+    mid += (gid.z * 9 + gid.y) * 256 + pair;
+    if (gid.y == 8) {
+        const uint off = pair * 128;
+        moe_store_gate(moe_q8_gate_pair(x, shared_gate + off, shared_up + off, lane), mid, lane);
+        return;
+    }
+    uint expert = ids[gid.z * 8 + gid.y];
+    if (expert >= 64) {
+        gate = (device const block_iq3_xxs *)expert_weights_ext(expert - 64, p0,p1,p2,p3,p4,p5,p6,p7,p8,p9);
+        up = gate + 4096;
+        expert = 0;
+    }
+    const uint base = (expert * 512 + pair * 2) * 8;
+    float4 acc = 0;
+    #pragma clang loop unroll(disable)
+    for (uint i = 0; i < 2; ++i) {
+        const uint ib = base + (lane >> 3) + i * 4;
+        float4 a[8];
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) a[j] = x[i * 256 + 8 * lane + j];
+        acc.x += moe_xxs_32(gate[ib],     lane & 7, a);
+        acc.y += moe_xxs_32(up[ib],       lane & 7, a);
+        acc.z += moe_xxs_32(gate[ib + 8], lane & 7, a);
+        acc.w += moe_xxs_32(up[ib + 8],   lane & 7, a);
+    }
+    moe_store_gate(acc * 0.5f, mid, lane);
 }
 
 inline float4 moe_q8_down_rows(device const float4 * mid, device const block_q8_0 * down,
@@ -347,6 +421,51 @@ kernel void moe_down_paged(
     moe_down_impl<true>(mid,ids,down,shared_down,projected,p0,p1,p2,p3,p4,gid,sg,lane);
 }
 
+kernel void moe_down_v2(
+        device const float4 * mid              [[buffer(0)]],
+        device const uint * ids                [[buffer(1)]],
+        device const block_iq3_s * down        [[buffer(2)]],
+        device const block_q8_0 * shared_down  [[buffer(3)]],
+        device float4 * projected              [[buffer(4)]],
+        device const uchar *p0 [[buffer(5)]],
+        device const uchar *p1 [[buffer(6)]],
+        device const uchar *p2 [[buffer(7)]],
+        device const uchar *p3 [[buffer(8)]],
+        device const uchar *p4 [[buffer(9)]],
+        device const uchar *p5 [[buffer(10)]],
+        device const uchar *p6 [[buffer(11)]],
+        device const uchar *p7 [[buffer(12)]],
+        device const uchar *p8 [[buffer(13)]],
+        device const uchar *p9 [[buffer(14)]],
+        constant uint4 &mask   [[buffer(15)]],
+        uint3 gid [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    if (!moe_mask_active(mask, gid.y, gid.z)) return;
+    const uint row4 = 2 * gid.x + sg;
+    const uint slot = 9 * gid.z + gid.y;
+    mid += slot * 128;
+    float4 acc;
+    if (gid.y == 8) {
+        acc = moe_q8_down_rows(mid, shared_down + row4 * 64, lane);
+    } else {
+        uint expert = ids[gid.z * 8 + gid.y];
+        if (expert >= 64) {
+            auto ptr = expert_weights_ext(expert - 64, p0,p1,p2,p3,p4,p5,p6,p7,p8,p9);
+            down = (device const block_iq3_s *)(ptr + 2 * 4096 * 98);
+            expert = 0;
+        }
+        const uint base = (expert * 512 + row4) * 8 + (lane >> 4);
+        float4 a[4];
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) a[j] = mid[lane * 4 + j];
+        #pragma unroll
+        for (uint r = 0; r < 4; ++r) acc[r] = moe_iq3s_16(down[base + 2 * r], lane & 15, a);
+    }
+    const float4 value = simd_sum(acc);
+    if (lane == 0) projected[slot * 512 + row4] = value;
+}
+
 kernel void moe_sum(
         device const float4 * projected [[buffer(0)]],
         device const float * weights    [[buffer(1)]],
@@ -415,6 +534,134 @@ kernel void mtp_down_cached(
         ushort lane [[thread_index_in_simdgroup]]) {
     mtp_down_impl(mid,down,shared_down,projected,gid,sg,lane,gid.y==8?0:slots[gid.y]);
 }
+
+kernel void mtp_gate_up_masked(
+        device const float4 * x               [[buffer(0)]],
+        device const block_q8_0 * gate        [[buffer(1)]],
+        device const block_q8_0 * up          [[buffer(2)]],
+        device const block_q8_0 * shared_gate [[buffer(3)]],
+        device const block_q8_0 * shared_up   [[buffer(4)]],
+        device float2 * mid                   [[buffer(5)]],
+        device const uint * slots             [[buffer(6)]],
+        constant uint4 &mask                  [[buffer(7)]],
+        uint3 gid [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    if (!moe_mask_active(mask, gid.y, 0)) return;
+    mtp_gate_up_impl(x,gate,up,shared_gate,shared_up,mid,gid,sg,lane,gid.y==8?0:slots[gid.y]);
+}
+
+kernel void mtp_down_masked(
+        device const float4 * mid             [[buffer(0)]],
+        device const block_q8_0 * down        [[buffer(1)]],
+        device const block_q8_0 * shared_down [[buffer(2)]],
+        device float4 * projected             [[buffer(3)]],
+        device const uint * slots             [[buffer(4)]],
+        constant uint4 &mask                  [[buffer(5)]],
+        uint3 gid [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    if (!moe_mask_active(mask, gid.y, 0)) return;
+    mtp_down_impl(mid,down,shared_down,projected,gid,sg,lane,gid.y==8?0:slots[gid.y]);
+}
+
+// Batched shared-expert projections read each Q8_0 weight block once across
+// all B tokens in the batch (saving (B-1) * 133.6 MB across 40 layers).
+// Compile-time B keeps all accumulators in registers with zero stack spills.
+template<int B>
+inline void moe_shared_gate_up_impl(
+        device const float4 * x,
+        device const block_q8_0 * shared_gate,
+        device const block_q8_0 * shared_up,
+        device float2 * mid,
+        uint gid, ushort sg, ushort lane) {
+    const uint pair = gid * 2 + sg;
+    const uint off = pair * 128;
+    const uint offset = (lane & 3) * 8;
+    float4 acc[B];
+    #pragma unroll
+    for (int t = 0; t < B; ++t) acc[t] = 0;
+    #pragma clang loop unroll(disable)
+    for (uint i = 0; i < 8; ++i) {
+        const uint ib = i * 8 + (lane >> 2);
+        const uint base = i * 64 + lane * 2;
+        device const block_q8_0 &g0 = shared_gate[off + ib];
+        device const block_q8_0 &u0 = shared_up[off + ib];
+        device const block_q8_0 &g1 = shared_gate[off + ib + 64];
+        device const block_q8_0 &u1 = shared_up[off + ib + 64];
+        const float dg0 = float(g0.d), du0 = float(u0.d), dg1 = float(g1.d), du1 = float(u1.d);
+        device const packed_char4 *qg0 = (device const packed_char4 *)(g0.qs + offset);
+        device const packed_char4 *qu0 = (device const packed_char4 *)(u0.qs + offset);
+        device const packed_char4 *qg1 = (device const packed_char4 *)(g1.qs + offset);
+        device const packed_char4 *qu1 = (device const packed_char4 *)(u1.qs + offset);
+        const float4 g0a = float4(char4(qg0[0])), g0b = float4(char4(qg0[1]));
+        const float4 u0a = float4(char4(qu0[0])), u0b = float4(char4(qu0[1]));
+        const float4 g1a = float4(char4(qg1[0])), g1b = float4(char4(qg1[1]));
+        const float4 u1a = float4(char4(qu1[0])), u1b = float4(char4(qu1[1]));
+        #pragma unroll
+        for (int t = 0; t < B; ++t) {
+            const float4 a = x[t * 512 + base], b = x[t * 512 + base + 1];
+            acc[t].x += dg0 * (dot(a, g0a) + dot(b, g0b));
+            acc[t].y += du0 * (dot(a, u0a) + dot(b, u0b));
+            acc[t].z += dg1 * (dot(a, g1a) + dot(b, g1b));
+            acc[t].w += du1 * (dot(a, u1a) + dot(b, u1b));
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < B; ++t)
+        moe_store_gate(acc[t], mid + (t * 9 + 8) * 256 + pair, lane);
+}
+
+template<int B>
+inline void moe_shared_down_impl(
+        device const float4 * mid,
+        device const block_q8_0 * shared_down,
+        device float4 * projected,
+        uint gid, ushort sg, ushort lane) {
+    const uint row4 = 2 * gid + sg;
+    const uint offset = (lane & 3) * 8;
+    device const block_q8_0 *down = shared_down + row4 * 64;
+    float4 acc[B];
+    #pragma unroll
+    for (int t = 0; t < B; ++t) acc[t] = 0;
+    #pragma unroll
+    for (uint i = 0; i < 2; ++i) {
+        const uint ib = i * 8 + (lane >> 2);
+        const uint base = i * 64 + lane * 2;
+        #pragma unroll
+        for (uint r = 0; r < 4; ++r) {
+            device const block_q8_0 &blk = down[ib + r * 16];
+            const float d = float(blk.d);
+            device const packed_char4 *q = (device const packed_char4 *)(blk.qs + offset);
+            const float4 u = float4(char4(q[0])), v = float4(char4(q[1]));
+            #pragma unroll
+            for (int t = 0; t < B; ++t) {
+                device const float4 *mt = mid + (t * 9 + 8) * 128;
+                acc[t][r] += d * (dot(mt[base], u) + dot(mt[base + 1], v));
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < B; ++t) {
+        const float4 val = simd_sum(acc[t]);
+        if (lane == 0) projected[(t * 9 + 8) * 512 + row4] = val;
+    }
+}
+
+#define SHARED_BATCH(B) \
+kernel void moe_shared_gate_up_##B(device const float4 *x [[buffer(0)]], \
+    device const block_q8_0 *sgw [[buffer(1)]], device const block_q8_0 *suw [[buffer(2)]], \
+    device float2 *mid [[buffer(3)]], uint gid [[threadgroup_position_in_grid]], \
+    ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) { \
+    moe_shared_gate_up_impl<B>(x, sgw, suw, mid, gid, sg, lane); } \
+kernel void moe_shared_down_##B(device const float4 *mid [[buffer(0)]], \
+    device const block_q8_0 *sdw [[buffer(1)]], device float4 *proj [[buffer(2)]], \
+    uint gid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], \
+    ushort lane [[thread_index_in_simdgroup]]) { \
+    moe_shared_down_impl<B>(mid, sdw, proj, gid, sg, lane); }
+
+SHARED_BATCH(2) SHARED_BATCH(3) SHARED_BATCH(4)
+SHARED_BATCH(5) SHARED_BATCH(6) SHARED_BATCH(7) SHARED_BATCH(8)
 
 // An older app window can create a new engine after an in-place update.
 // It still provides rank-ordered weights and no slot buffer. Keep its ABI.

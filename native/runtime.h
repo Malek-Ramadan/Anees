@@ -144,8 +144,14 @@ struct Engram {
             }
         }
         // At most 16 small, unrelated table reads per token. Let page faults overlap.
-        if(map.fd>=0) dispatch_apply_f(16*count,dispatch_get_global_queue(QOS_CLASS_UTILITY,0),
-            &src,[](void *p,size_t i){(void)*(const volatile unsigned char *)((const unsigned char **)p)[i];});
+        // Touch both endpoints of each 72-byte row so rows straddling a 16 KiB
+        // page boundary fault both pages in parallel.
+        if(map.fd>=0) dispatch_apply_f(16*count,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),
+            &src,[](void *p,size_t i){
+                const auto *row=((const unsigned char **)p)[i];
+                (void)*(const volatile unsigned char *)row;
+                (void)*(const volatile unsigned char *)(row+71);
+            });
         for(unsigned i=0;i<16*count;i++){
             const unsigned char *block=src[i];
             for(int b=0;b<4;b++,block+=18,dest+=32){
@@ -219,6 +225,7 @@ struct Buffer {
     template<class T=float> T *data() const {return (T*)((char*)buf.contents+offset);}
 };
 struct Pair { uint32_t x,y; };
+struct Quad { uint32_t x,y,z,w; };
 // Check at batch boundaries so a local run yields under memory pressure.
 inline void checkPressure() {
     using namespace std::chrono;
@@ -241,11 +248,21 @@ struct Device {
     id<MTLCommandQueue> queue=[dev newCommandQueue];
     NSMutableArray *buffers=[NSMutableArray new];
     std::unordered_map<string,id<MTLComputePipelineState>> pipeline;
-    id<MTLCommandBuffer> cmd;
+    id<MTLComputePipelineState> q8v2[MaxBatch]={}, bfv2[MaxBatch]={};
+    struct FastPipes {
+        id<MTLComputePipelineState> group_norm, hc_low, hc_mix, inject,
+            ple_gate, ple_conv, join_mtp,
+            gdn_prep, gdn_step_single, gdn_gate,
+            qsa_prepare_ring, qsa_prepare_ring_vision, qsa_score, qsa_select,
+            attn_prep, attn_prep_vision, attn_step,
+            moe_router, moe_top8, moe_top8_direct, moe_sum,
+            mtp_gate_up_cached, mtp_down_cached, mtp_gate_up_masked, mtp_down_masked,
+            moe_gate_up[3], moe_down[3], moe_gate_up_v2[3], moe_down_v2[3],
+            moe_shared_gate_up[MaxBatch], moe_shared_down[MaxBatch];
+    } fast{};
+    id<MTLCommandBuffer> cmd, lastSubmitted;
     id<MTLComputeCommandEncoder> enc;
     Device(){
-        // Let foreground applications take priority when they need the SSD.
-        setiopolicy_np(IOPOL_TYPE_DISK,IOPOL_SCOPE_PROCESS,IOPOL_UTILITY);
         if(!queue) throw runtime_error("Metal is unavailable");
         NSError *err=nil;
         NSString *path=[NSBundle.mainBundle pathForResource:@"qwen" ofType:@"metal"] ?: [NSString stringWithUTF8String:shaderPath];
@@ -260,6 +277,34 @@ struct Device {
             if(p.threadExecutionWidth!=32) throw runtime_error("Metal SIMD width must be 32");
             pipeline[name.UTF8String]=p;
         }
+        auto get=[&](const char *k)->id<MTLComputePipelineState>{
+            auto it=pipeline.find(k);
+            return it!=pipeline.end()?it->second:nil;
+        };
+        for(unsigned b=0;b<MaxBatch;++b){
+            auto s=std::to_string(b+1);
+            q8v2[b]=get(("q8v2_"+s).c_str());
+            bfv2[b]=get(("bfv2_"+s).c_str());
+        }
+        fast={
+            get("group_norm"), get("hc_low"), get("hc_mix"), get("inject"),
+            get("ple_gate"), get("ple_conv"), get("join_mtp"),
+            get("gdn_prep"), get("gdn_step_single"), get("gdn_gate"),
+            get("qsa_prepare_ring"), get("qsa_prepare_ring_vision"), get("qsa_score"), get("qsa_select"),
+            get("attn_prep"), get("attn_prep_vision"), get("attn_step"),
+            get("moe_router"), get("moe_top8"), get("moe_top8_direct"), get("moe_sum"),
+            get("mtp_gate_up_cached"), get("mtp_down_cached"), get("mtp_gate_up_masked"), get("mtp_down_masked"),
+            {get("moe_gate_up"), get("moe_gate_up_q4"), get("moe_gate_up_iq2")},
+            {get("moe_down"), get("moe_down_q4"), get("moe_down_iq2")},
+            {get("moe_gate_up_v2"), get("moe_gate_up_q4_v2"), get("moe_gate_up_iq2_v2")},
+            {get("moe_down_v2"), get("moe_down_q4_v2"), get("moe_down_iq2_v2")},
+            {}, {}
+        };
+        for(unsigned b=2;b<=MaxBatch;++b){
+            auto s=std::to_string(b);
+            fast.moe_shared_gate_up[b-1]=get(("moe_shared_gate_up_"+s).c_str());
+            fast.moe_shared_down[b-1]=get(("moe_shared_down_"+s).c_str());
+        }
     }
     Buffer alloc(size_t floats){
         auto buf=[dev newBufferWithLength:floats*4 options:MTLResourceStorageModeShared];
@@ -272,12 +317,25 @@ struct Device {
         enc=[cmd computeCommandEncoder];
         if(!enc) throw runtime_error("Metal command encoder unavailable");
     }
-    void finish(){
+    void commit(){
+        if(!cmd) return;
         [enc endEncoding]; enc=nil;
         [cmd commit];
-        [cmd waitUntilCompleted];
-        if(cmd.status!=MTLCommandBufferStatusCompleted) throw runtime_error(cmd.error.localizedDescription.UTF8String);
+        lastSubmitted=cmd;
         cmd=nil;
+    }
+    void drain(){
+        if(cmd) commit();
+        if(!lastSubmitted) return;
+        [lastSubmitted waitUntilCompleted];
+        auto status=lastSubmitted.status;
+        auto err=lastSubmitted.error;
+        lastSubmitted=nil;
+        if(status!=MTLCommandBufferStatusCompleted) throw runtime_error(err.localizedDescription.UTF8String);
+    }
+    void finish(){
+        commit();
+        drain();
     }
     void run(const string &name, unsigned threads, unsigned x, std::initializer_list<Buffer> args,
              Pair p={}, unsigned y=1, unsigned z=1, bool hasParams=true, int paramSlot=-1) {
@@ -291,10 +349,38 @@ struct Device {
         if(hasParams) [enc setBytes:&p length:sizeof(p) atIndex:(paramSlot<0?k:paramSlot)];
         [enc dispatchThreadgroups:MTLSizeMake(x,y,z) threadsPerThreadgroup:MTLSizeMake(threads,1,1)];
     }
+    void runPipeMasked(id<MTLComputePipelineState> p, unsigned threads, unsigned x,
+                       std::initializer_list<Buffer> args, Quad mask, unsigned y=1, unsigned z=1) {
+        [enc setComputePipelineState:p];
+        int k=0;
+        for(const Buffer &b:args) [enc setBuffer:b.buf offset:b.offset atIndex:k++];
+        [enc setBytes:&mask length:sizeof(mask) atIndex:k];
+        [enc dispatchThreadgroups:MTLSizeMake(x,y,z) threadsPerThreadgroup:MTLSizeMake(threads,1,1)];
+    }
+    void runPipe(id<MTLComputePipelineState> p, unsigned threads, unsigned x,
+                 std::initializer_list<Buffer> args, Pair params={}, unsigned y=1, unsigned z=1,
+                 bool hasParams=true, int paramSlot=-1) {
+        [enc setComputePipelineState:p];
+        int k=0;
+        for(const Buffer &b:args) {
+            if(k==paramSlot) k++;
+            [enc setBuffer:b.buf offset:b.offset atIndex:k];
+            k++;
+        }
+        if(hasParams) [enc setBytes:&params length:sizeof(params) atIndex:(paramSlot<0?k:paramSlot)];
+        [enc dispatchThreadgroups:MTLSizeMake(x,y,z) threadsPerThreadgroup:MTLSizeMake(threads,1,1)];
+    }
     void mv(Buffer w, Buffer x, Buffer y, unsigned batch, unsigned rows=0){
         unsigned n=rows?rows:w.rows;
         if(!batch || batch>8 || n%4 || w.width%256 || n>w.rows || (w.type!=8 && w.type!=30))
             throw runtime_error("Invalid projection shape");
+        auto pipe=w.type==8?q8v2[batch-1]:bfv2[batch-1];
+        if(pipe){
+            // B==1 Q8: 1 row/sg (4/tg); B==1 BF: 4 rows/sg (16/tg); B==2..4: 2 rows/sg (8/tg); B>=5: 1 row/sg (4/tg).
+            const unsigned perGroup=batch==1?(w.type==8?4u:16u):(batch<=4?8u:4u);
+            runPipe(pipe,128,(n+perGroup-1)/perGroup,{w,x,y},{w.width,n});
+            return;
+        }
         run((w.type==8?"q8_":"bf_")+std::to_string(batch),128,n/4,{w,x,y},{w.width,n});
     }
 };
@@ -318,7 +404,55 @@ struct Weights {
             for(int s=1;s<4;s++) memcpy(dst+s*2048,dst,2048*4);
         }
     }
+    struct HCWeights { Buffer norm, down, up; };
+    struct LayerWeights {
+        HCWeights hcAttn, hcFfn, hcHead;
+        Buffer attnQkvGate, ssmBetaAlpha, ssmConv1d, ssmA, ssmDtBias, ssmNorm, ssmOut;
+        Buffer idxKProj, idxQProj, idxKNorm, idxQNorm;
+        Buffer attnQ, attnK, attnV, attnQNorm, attnKNorm, attnOutput;
+        Buffer pleKey, pleValue, pleNormQuery, pleNormKey, pleNormConv, pleConv1d;
+        Buffer ffnGateInp, ffnGateInpSh;
+        Buffer ffnGateSh, ffnUpSh, ffnDownSh;
+        Buffer ffnGateExps, ffnUpExps, ffnDownExps;
+        Buffer nextnHNorm, nextnENorm, nextnEHProj;
+    };
     std::unordered_map<string,Buffer> params[41],output;
+    LayerWeights lw[41];
+    HCWeights outHc;
+    Buffer outWeight;
+    void resolve(){
+        auto opt=[](const std::unordered_map<string,Buffer> &m,const char *k)->Buffer{
+            auto it=m.find(k);
+            return it==m.end()?Buffer{}:it->second;
+        };
+        auto hcOf=[&](const std::unordered_map<string,Buffer> &m,const string &pref,bool head=false)->HCWeights{
+            return {opt(m,(pref+"norm.weight").c_str()),
+                    opt(m,(pref+(head?"down.weight":"down_inject.weight")).c_str()),
+                    opt(m,(pref+"up.weight").c_str())};
+        };
+        for(int l=0;l<41;++l){
+            const auto &m=params[l];
+            auto &w=lw[l];
+            w.hcAttn=hcOf(m,"hc_attn_"); w.hcFfn=hcOf(m,"hc_ffn_"); w.hcHead=hcOf(m,"nextn.hc_head_",true);
+            w.attnQkvGate=opt(m,"attn_qkv_gate.weight"); w.ssmBetaAlpha=opt(m,"ssm_beta_alpha.weight");
+            w.ssmConv1d=opt(m,"ssm_conv1d.weight"); w.ssmA=opt(m,"ssm_a");
+            w.ssmDtBias=opt(m,"ssm_dt.bias"); w.ssmNorm=opt(m,"ssm_norm.weight"); w.ssmOut=opt(m,"ssm_out.weight");
+            w.idxKProj=opt(m,"indexer.k_proj.weight"); w.idxQProj=opt(m,"indexer.q_proj.weight");
+            w.idxKNorm=opt(m,"indexer.k_norm.weight"); w.idxQNorm=opt(m,"indexer.q_norm.weight");
+            w.attnQ=opt(m,"attn_q.weight"); w.attnK=opt(m,"attn_k.weight"); w.attnV=opt(m,"attn_v.weight");
+            w.attnQNorm=opt(m,"attn_q_norm.weight"); w.attnKNorm=opt(m,"attn_k_norm.weight");
+            w.attnOutput=opt(m,"attn_output.weight");
+            w.pleKey=opt(m,"ple_key.weight"); w.pleValue=opt(m,"ple_value.weight");
+            w.pleNormQuery=opt(m,"ple_norm_query.weight"); w.pleNormKey=opt(m,"ple_norm_key.weight");
+            w.pleNormConv=opt(m,"ple_norm_conv.weight"); w.pleConv1d=opt(m,"ple_conv1d.weight");
+            w.ffnGateInp=opt(m,"ffn_gate_inp.weight"); w.ffnGateInpSh=opt(m,"ffn_gate_inp_shexp.weight");
+            w.ffnGateSh=opt(m,"ffn_gate_shexp.weight"); w.ffnUpSh=opt(m,"ffn_up_shexp.weight"); w.ffnDownSh=opt(m,"ffn_down_shexp.weight");
+            w.ffnGateExps=opt(m,"ffn_gate_exps.weight"); w.ffnUpExps=opt(m,"ffn_up_exps.weight"); w.ffnDownExps=opt(m,"ffn_down_exps.weight");
+            w.nextnHNorm=opt(m,"nextn.hnorm.weight"); w.nextnENorm=opt(m,"nextn.enorm.weight"); w.nextnEHProj=opt(m,"nextn.eh_proj.weight");
+        }
+        outHc=hcOf(output,"output_hc_",true);
+        outWeight=opt(output,"output.weight");
+    }
     template<size_t N>
     void load(Mapping &file,Device &gpu,const FileInfo &info,const TensorInfo (&spec)[N],
               const LoadProgress &progress={}) {
