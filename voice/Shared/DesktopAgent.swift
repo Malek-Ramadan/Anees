@@ -21,17 +21,72 @@ struct DiagramEdge: Equatable {
     let label: String
 }
 
-/// Generates a clean, color-coded editable draw.io (`app.diagrams.net/#R...`) URL
-/// directly from structured architecture nodes and edges using raw DEFLATE + Base64.
+struct DiagramShape: Equatable {
+    let id: String
+    let kind: String
+    let label: String
+    let x: Int
+    let y: Int
+    let width: Int
+    let height: Int
+    let fill: String?
+    let stroke: String?
+    let rotation: Int
+}
+
+/// Generates a clean, color-coded editable draw.io diagram or vector scene as
+/// `.drawio` XML (for the offline draw.io app) or a compressed `app.diagrams.net/#R...` URL.
 enum DrawIOBuilder {
-    static func xml(title: String, nodes: [DiagramNode], edges: [DiagramEdge]) -> String {
-        func esc(_ s: String) -> String {
-            s.replacingOccurrences(of: "&", with: "&amp;")
-             .replacingOccurrences(of: "<", with: "&lt;")
-             .replacingOccurrences(of: ">", with: "&gt;")
-             .replacingOccurrences(of: "\"", with: "&quot;")
-             .replacingOccurrences(of: "'", with: "&apos;")
+    private static func esc(_ s: String) -> String {
+        s.replacingOccurrences(of: "&", with: "&amp;")
+         .replacingOccurrences(of: "<", with: "&lt;")
+         .replacingOccurrences(of: ">", with: "&gt;")
+         .replacingOccurrences(of: "\"", with: "&quot;")
+         .replacingOccurrences(of: "'", with: "&apos;")
+    }
+
+    private static func safeHex(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.range(of: #"^#[0-9A-Fa-f]{6}$"#, options: .regularExpression) != nil else { return nil }
+        return trimmed
+    }
+
+    private static func shapeStyle(for shape: DiagramShape) -> String {
+        let kind = shape.kind.lowercased()
+        let defaults: (base: String, fill: String, stroke: String)
+        switch kind {
+        case "triangle", "pyramid":
+            defaults = ("triangle;whiteSpace=wrap;html=1;direction=north;fontStyle=1;", "#ffe6cc", "#d79b00")
+        case "ellipse", "circle", "oval", "sun":
+            defaults = ("ellipse;whiteSpace=wrap;html=1;fontStyle=1;", "#fff2cc", "#d6b656")
+        case "diamond", "rhombus":
+            defaults = ("rhombus;whiteSpace=wrap;html=1;fontStyle=1;", "#e1d5e7", "#9673a6")
+        case "hexagon":
+            defaults = ("shape=hexagon;perimeter=hexagonPerimeter2;whiteSpace=wrap;html=1;fixedSize=1;fontStyle=1;", "#dae8fc", "#6c8ebf")
+        case "star":
+            defaults = ("shape=mxgraph.basic.star;whiteSpace=wrap;html=1;fontStyle=1;", "#fff2cc", "#d6b656")
+        case "cloud":
+            defaults = ("ellipse;shape=cloud;whiteSpace=wrap;html=1;fontStyle=1;", "#dae8fc", "#6c8ebf")
+        case "cylinder", "database", "db", "storage":
+            defaults = ("shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=12;fontStyle=1;", "#f8cecc", "#b85450")
+        case "text":
+            return "text;html=1;align=center;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontStyle=1;fontSize=14;"
+        case "line":
+            let stroke = safeHex(shape.stroke) ?? "#666666"
+            return "line;strokeWidth=2;html=1;strokeColor=\(stroke);"
+        case "rectangle", "rect", "box", "square", "ground":
+            defaults = ("whiteSpace=wrap;html=1;fontStyle=1;", "#d5e8d4", "#82b366")
+        default:
+            defaults = ("rounded=1;whiteSpace=wrap;html=1;fontStyle=1;", "#d5e8d4", "#82b366")
         }
+        let fill = safeHex(shape.fill) ?? defaults.fill
+        let stroke = safeHex(shape.stroke) ?? defaults.stroke
+        let rot = shape.rotation != 0 ? "rotation=\(shape.rotation);" : ""
+        return "\(defaults.base)fillColor=\(fill);strokeColor=\(stroke);\(rot)"
+    }
+
+    static func xml(title: String, nodes: [DiagramNode], edges: [DiagramEdge], shapes: [DiagramShape] = []) -> String {
         func style(for kind: String) -> String {
             switch kind.lowercased() {
             case "client", "user", "frontend", "web", "mobile":
@@ -42,6 +97,8 @@ enum DrawIOBuilder {
                 return "shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=12;fillColor=#f8cecc;strokeColor=#b85450;fontStyle=1;"
             case "cache", "queue", "broker", "kafka", "redis":
                 return "rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontStyle=1;"
+            case "triangle", "pyramid":
+                return "triangle;whiteSpace=wrap;html=1;direction=north;fillColor=#ffe6cc;strokeColor=#d79b00;fontStyle=1;"
             default:
                 return "rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontStyle=1;"
             }
@@ -58,6 +115,17 @@ enum DrawIOBuilder {
         let boxW = 160, boxH = 64, gapX = 50, gapY = 95
         let maxCols = grouped.values.map(\.count).max() ?? 1
         let canvasW = max(720, maxCols * (boxW + gapX) + 80)
+
+        for shape in shapes {
+            let cellID = "s\(nextID)"
+            nextID += 1
+            idMap[shape.id] = cellID
+            let x = max(0, min(1400, shape.x))
+            let y = max(0, min(1000, shape.y))
+            let w = max(16, min(900, shape.width))
+            let h = max(16, min(700, shape.height))
+            cells.append("<mxCell id=\"\(cellID)\" value=\"\(esc(shape.label))\" style=\"\(shapeStyle(for: shape))\" vertex=\"1\" parent=\"1\"><mxGeometry x=\"\(x)\" y=\"\(y)\" width=\"\(w)\" height=\"\(h)\" as=\"geometry\"/></mxCell>")
+        }
 
         for (rowIdx, tier) in tiers.enumerated() {
             let row = grouped[tier] ?? []
@@ -80,12 +148,12 @@ enum DrawIOBuilder {
             let val = esc(edge.label)
             cells.append("<mxCell id=\"\(edgeID)\" value=\"\(val)\" style=\"edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;strokeWidth=2;\" edge=\"1\" parent=\"1\" source=\"\(src)\" target=\"\(dst)\"><mxGeometry relative=\"1\" as=\"geometry\"/></mxCell>")
         }
-        let name = esc(title.isEmpty ? "Architecture" : title)
+        let name = esc(title.isEmpty ? "Diagram" : title)
         return "<mxfile host=\"app.diagrams.net\"><diagram id=\"arch1\" name=\"\(name)\"><mxGraphModel dx=\"1000\" dy=\"700\" grid=\"1\" gridSize=\"10\" guides=\"1\" tooltips=\"1\" connect=\"1\" arrows=\"1\" fold=\"1\" page=\"1\" pageScale=\"1\" pageWidth=\"1100\" pageHeight=\"850\"><root>\(cells.joined())</root></mxGraphModel></diagram></mxfile>"
     }
 
-    static func url(title: String, nodes: [DiagramNode], edges: [DiagramEdge]) -> URL? {
-        let rawXML = xml(title: title, nodes: nodes, edges: edges)
+    static func url(title: String, nodes: [DiagramNode], edges: [DiagramEdge], shapes: [DiagramShape] = []) -> URL? {
+        let rawXML = xml(title: title, nodes: nodes, edges: edges, shapes: shapes)
         var jsAllowed = CharacterSet.alphanumerics
         jsAllowed.insert(charactersIn: "-_.!~*'()")
         guard let uriEncoded = rawXML.addingPercentEncoding(withAllowedCharacters: jsAllowed),
@@ -96,6 +164,19 @@ enum DrawIOBuilder {
         guard let payload = b64.addingPercentEncoding(withAllowedCharacters: fragAllowed) else { return nil }
         return URL(string: "https://app.diagrams.net/?splash=0#R\(payload)")
     }
+
+    static func writeFile(title: String, nodes: [DiagramNode], edges: [DiagramEdge], shapes: [DiagramShape] = []) throws -> URL {
+        let rawXML = xml(title: title, nodes: nodes, edges: edges, shapes: shapes)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("AneesDiagrams", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let slug = title.lowercased()
+            .replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        let base = slug.isEmpty ? "diagram" : String(slug.prefix(40))
+        let fileURL = dir.appendingPathComponent("\(base)-\(Int(Date().timeIntervalSince1970)).drawio")
+        try Data(rawXML.utf8).write(to: fileURL, options: .atomic)
+        return fileURL
+    }
 }
 
 /// Closed, strictly validated desktop actions proposed one step at a time by
@@ -104,6 +185,7 @@ enum AgentAction: Equatable {
     case openURL(url: URL, browser: String?)
     case openApp(name: String)
     case drawDiagram(title: String, nodes: [DiagramNode], edges: [DiagramEdge], browser: String?)
+    case drawShapes(title: String, shapes: [DiagramShape], edges: [DiagramEdge], target: String?)
     case click(x: Int, y: Int, button: AgentMouseButton, clicks: Int)
     case move(x: Int, y: Int)
     case drag(fromX: Int, fromY: Int, toX: Int, toY: Int)
@@ -124,8 +206,11 @@ enum AgentAction: Equatable {
             return "Open \(host)"
         case .openApp(let name): return "Open \(name)"
         case .drawDiagram(let title, let nodes, _, let browser):
-            let target = (browser ?? "chrome").capitalized
-            return "Draw “\(title)” (\(nodes.count) components) in draw.io (\(target))"
+            let target = (browser == nil || browser == "draw.io") ? "draw.io" : "draw.io (\(browser!.capitalized))"
+            return "Draw “\(title)” (\(nodes.count) components) in \(target)"
+        case .drawShapes(let title, let shapes, _, let target):
+            let dest = (target == nil || target == "draw.io") ? "draw.io" : "draw.io (\(target!.capitalized))"
+            return "Draw “\(title)” (\(shapes.count) shapes) in \(dest)"
         case .click(let x, let y, let button, let clicks):
             let kind = button == .right ? "Right-click" : (clicks == 2 ? "Double-click" : "Click")
             return "\(kind) at (\(x), \(y))"
@@ -211,19 +296,43 @@ struct AgentStep: Equatable {
         "[": kVK_ANSI_LeftBracket, "]": kVK_ANSI_RightBracket
     ]
 
+    static let appBundleAliases: [String: String] = [
+        "draw.io": "com.jgraph.drawio.desktop",
+        "drawio": "com.jgraph.drawio.desktop",
+        "diagrams.net": "com.jgraph.drawio.desktop",
+        "vscode": "com.microsoft.VSCode",
+        "vs code": "com.microsoft.VSCode",
+        "visual studio code": "com.microsoft.VSCode"
+    ]
+
     /// Extract and validate a single JSON action object from model output.
     static func parse(_ raw: String) -> AgentStep? {
-        guard raw.utf8.count <= 4096, let json = extractJSONObject(raw),
-              let data = json.data(using: .utf8),
+        guard raw.utf8.count <= 8192, let extracted = extractJSONObject(raw) else { return nil }
+        let cleaned = extracted.replacingOccurrences(of: #",\s*([}\]])"#, with: "$1", options: .regularExpression)
+        guard let data = cleaned.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rawKind = (object["action"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              !rawKind.isEmpty else { return nil }
+              let rawAction = (object["action"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !rawAction.isEmpty else { return nil }
+        let rawKind: String
+        switch rawAction {
+        case "finish", "complete", "completed": rawKind = "done"
+        case "left_click", "tap": rawKind = "click"
+        case "press", "press_key": rawKind = "key"
+        case "shortcut", "key_combo", "combo": rawKind = "hotkey"
+        case "input", "write", "enter_text": rawKind = "type"
+        case "open": rawKind = object["url"] != nil ? "open_url" : "open_app"
+        default: rawKind = rawAction
+        }
         let thought = ((object["thought"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let boundedThought = String(thought.prefix(200))
 
-        func intVal(_ key: String) -> Int? {
-            if let num = object[key] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
+        func intVal(_ key: String, in dict: [String: Any] = object) -> Int? {
+            if let num = dict[key] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
                 return Int(num.doubleValue.rounded())
+            }
+            if let str = dict[key] as? String,
+               let dbl = Double(str.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                return Int(dbl.rounded())
             }
             return nil
         }
@@ -232,8 +341,37 @@ struct AgentStep: Equatable {
             return v
         }
         func boolVal(_ key: String) -> Bool {
-            guard let num = object[key] as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() else { return false }
-            return num.boolValue
+            if let num = object[key] as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() {
+                return num.boolValue
+            }
+            if let str = (object[key] as? String)?.lowercased() {
+                return str == "true"
+            }
+            return false
+        }
+        func parseEdges() -> [DiagramEdge] {
+            var edges = [DiagramEdge]()
+            if let rawEdges = object["edges"] as? [[String: Any]] {
+                for item in rawEdges.prefix(40) {
+                    guard let from = (item["from"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          let to = (item["to"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !from.isEmpty, !to.isEmpty else { continue }
+                    let label = ((item["label"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    edges.append(DiagramEdge(from: String(from.prefix(40)), to: String(to.prefix(40)), label: String(label.prefix(40))))
+                }
+            }
+            return edges
+        }
+        func parseDrawTarget() -> (valid: Bool, target: String?) {
+            guard let raw = (object["app"] as? String ?? object["browser"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+                return (true, nil)
+            }
+            if ["draw.io", "drawio", "diagrams.net", "offline", "desktop", "app", "local"].contains(raw) {
+                return (true, "draw.io")
+            }
+            if browserBundleIDs[raw] != nil { return (true, raw) }
+            return (false, nil)
         }
 
         let action: AgentAction
@@ -251,32 +389,48 @@ struct AgentStep: Equatable {
                   !name.isEmpty, name.count <= 80,
                   !blockedAppNames.contains(name.lowercased()) else { return nil }
             action = .openApp(name: name)
-        case "draw_diagram":
-            guard let rawNodes = object["nodes"] as? [[String: Any]], !rawNodes.isEmpty, rawNodes.count <= 20 else { return nil }
-            var nodes = [DiagramNode]()
-            for (idx, item) in rawNodes.enumerated() {
-                let id = ((item["id"] as? String) ?? "n\(idx)").trimmingCharacters(in: .whitespacesAndNewlines)
-                let label = ((item["label"] as? String) ?? id).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !id.isEmpty, !label.isEmpty, label.count <= 80 else { continue }
-                let tier = (item["tier"] as? NSNumber)?.intValue ?? min(3, idx / 3)
-                let kind = ((item["kind"] as? String) ?? "service").trimmingCharacters(in: .whitespacesAndNewlines)
-                nodes.append(DiagramNode(id: String(id.prefix(40)), label: String(label.prefix(80)), tier: tier, kind: String(kind.prefix(24))))
-            }
-            guard !nodes.isEmpty else { return nil }
-            var edges = [DiagramEdge]()
-            if let rawEdges = object["edges"] as? [[String: Any]] {
-                for item in rawEdges.prefix(40) {
-                    guard let from = (item["from"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          let to = (item["to"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          !from.isEmpty, !to.isEmpty else { continue }
+        case "draw_diagram", "draw_shapes":
+            let parsedTarget = parseDrawTarget()
+            guard parsedTarget.valid else { return nil }
+            let title = ((object["title"] as? String) ?? "Diagram").trimmingCharacters(in: .whitespacesAndNewlines)
+            let edges = parseEdges()
+            if let rawShapes = object["shapes"] as? [[String: Any]], !rawShapes.isEmpty, rawShapes.count <= 30 {
+                var shapes = [DiagramShape]()
+                for (idx, item) in rawShapes.enumerated() {
+                    let id = ((item["id"] as? String) ?? "s\(idx)").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let kind = ((item["kind"] as? String ?? item["shape"] as? String ?? item["type"] as? String) ?? "rounded")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
                     let label = ((item["label"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    edges.append(DiagramEdge(from: String(from.prefix(40)), to: String(to.prefix(40)), label: String(label.prefix(40))))
+                    guard !id.isEmpty, !kind.isEmpty, label.count <= 80,
+                          let x = intVal("x", in: item), let y = intVal("y", in: item),
+                          let w = intVal("width", in: item) ?? intVal("w", in: item),
+                          let h = intVal("height", in: item) ?? intVal("h", in: item) else { continue }
+                    let fill = (item["fill"] as? String ?? item["color"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let stroke = (item["stroke"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rotation = intVal("rotation", in: item) ?? 0
+                    shapes.append(DiagramShape(id: String(id.prefix(40)), kind: String(kind.prefix(24)),
+                                               label: String(label.prefix(80)),
+                                               x: max(0, min(1400, x)), y: max(0, min(1000, y)),
+                                               width: max(16, min(900, w)), height: max(16, min(700, h)),
+                                               fill: fill, stroke: stroke, rotation: rotation))
                 }
+                guard !shapes.isEmpty else { return nil }
+                action = .drawShapes(title: String(title.prefix(80)), shapes: shapes, edges: edges, target: parsedTarget.target)
+            } else if let rawNodes = object["nodes"] as? [[String: Any]], !rawNodes.isEmpty, rawNodes.count <= 20 {
+                var nodes = [DiagramNode]()
+                for (idx, item) in rawNodes.enumerated() {
+                    let id = ((item["id"] as? String) ?? "n\(idx)").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let label = ((item["label"] as? String) ?? id).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !id.isEmpty, !label.isEmpty, label.count <= 80 else { continue }
+                    let tier = intVal("tier", in: item) ?? min(3, idx / 3)
+                    let kind = ((item["kind"] as? String) ?? "service").trimmingCharacters(in: .whitespacesAndNewlines)
+                    nodes.append(DiagramNode(id: String(id.prefix(40)), label: String(label.prefix(80)), tier: tier, kind: String(kind.prefix(24))))
+                }
+                guard !nodes.isEmpty else { return nil }
+                action = .drawDiagram(title: String(title.prefix(80)), nodes: nodes, edges: edges, browser: parsedTarget.target)
+            } else {
+                return nil
             }
-            let title = ((object["title"] as? String) ?? "Architecture").trimmingCharacters(in: .whitespacesAndNewlines)
-            let browser = (object["app"] as? String ?? object["browser"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if let browser, !browser.isEmpty, browserBundleIDs[browser] == nil { return nil }
-            action = .drawDiagram(title: String(title.prefix(80)), nodes: nodes, edges: edges, browser: browser?.isEmpty == true ? "chrome" : browser)
         case "click", "double_click", "right_click":
             guard let x = coord("x"), let y = coord("y") else { return nil }
             let button: AgentMouseButton = (rawKind == "right_click" || (object["button"] as? String)?.lowercased() == "right") ? .right : .left
@@ -297,7 +451,15 @@ struct AgentStep: Equatable {
                   keyCodes[name] != nil, name.count > 1 || ["return", "tab", "space"].contains(name) else { return nil }
             action = .key(name: name)
         case "hotkey":
-            guard let rawKeys = object["keys"] as? [String], rawKeys.count >= 2, rawKeys.count <= 4 else { return nil }
+            let rawKeys: [String]
+            if let arr = object["keys"] as? [String] {
+                rawKeys = arr
+            } else if let str = object["keys"] as? String {
+                rawKeys = str.split(separator: "+").map(String.init)
+            } else {
+                return nil
+            }
+            guard rawKeys.count >= 2, rawKeys.count <= 4 else { return nil }
             let normalized = rawKeys.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             let key = normalized.last!
             let mods = normalized.dropLast().map { mod -> String in
@@ -428,11 +590,17 @@ enum AgentFastPath {
         "linkedin": ("https://www.linkedin.com", "LinkedIn")
     ]
 
-    static func parse(_ raw: String) -> AgentStep? {
+    static func parse(_ raw: String, hasInstalledApp: (String) -> Bool = { AgentExecutor.findInstalledApp(named: $0) != nil }) -> AgentStep? {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.count <= 300, !text.contains(where: \.isNewline) else { return nil }
         while let last = text.last, [".", "!", "?"].contains(last) { text.removeLast() }
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Strip natural conversational lead-ins ("Hey Anees, I need you to ...").
+        let leadIn = #"(?i)^(?:(?:hey\s+anees|anees|okay|ok|now)[,\s]+)*(?:(?:please|police)[,\s]+)*(?:(?:i\s+(?:need|want)\s+you\s+to|can\s+you|could\s+you|would\s+you)\s+)*(?:(?:please|police)\s+)*"#
+        if let range = text.range(of: leadIn, options: .regularExpression), !range.isEmpty {
+            text = String(text[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !text.isEmpty else { return nil }
         let lower = text.lowercased()
 
         // Never fast-path multi-step diagram creation — let Qwen design the diagram.
@@ -440,10 +608,12 @@ enum AgentFastPath {
 
         // Detect optional browser preference ("in chrome", "in safari", etc.).
         var browser = "chrome"
+        var explicitBrowser = false
         var cleaned = text
         for (name, _) in AgentStep.browserBundleIDs {
             if let range = cleaned.range(of: #"(?i)\s+(?:in|on|with|using)\s+\#(name)\b"#, options: .regularExpression) {
                 browser = name
+                explicitBrowser = true
                 cleaned.removeSubrange(range)
                 cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
                 break
@@ -493,10 +663,28 @@ enum AgentFastPath {
 
         // 3. Direct single-step "open <site or app>" (only if no follow-up "and"/"then")
         if !cleanLower.contains(" and ") && !cleanLower.contains(" then ") {
-            for verb in ["open ", "go to ", "launch ", "please open "] where cleanLower.hasPrefix(verb) {
-                var target = String(cleaned.dropFirst(verb.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                if target.lowercased().hasSuffix(" website") { target = String(target.dropLast(8)).trimmingCharacters(in: .whitespaces) }
+            for verb in ["open ", "go to ", "launch ", "start ", "switch to ", "bring up ", "focus "] where cleanLower.hasPrefix(verb) {
+                let rawTarget = String(cleaned.dropFirst(verb.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawLower = rawTarget.lowercased()
+                let wantsWeb = explicitBrowser || rawLower.contains("website") || rawLower.contains("online") || rawLower.contains(" web")
+                let wantsLocalApp = !wantsWeb && (
+                    rawLower.contains("offline") || rawLower.contains("installed") ||
+                    rawLower.contains("desktop") || rawLower.contains("local") ||
+                    rawLower.hasSuffix(" app") || rawLower.hasSuffix(" application") ||
+                    rawLower.contains("application of ") || rawLower.contains("app of ")
+                )
+                let target = AgentExecutor.normalizeAppName(rawTarget)
                 let targetLower = target.lowercased()
+                guard !targetLower.isEmpty else { continue }
+                if AgentStep.blockedAppNames.contains(targetLower) { return nil }
+                if !wantsWeb && (wantsLocalApp || hasInstalledApp(target)) {
+                    if AgentStep.browserBundleIDs[targetLower] != nil ||
+                       VoiceAction.applications[targetLower] != nil ||
+                       AgentStep.appBundleAliases[targetLower] != nil ||
+                       hasInstalledApp(target) {
+                        return AgentStep(thought: "Opening \(target)", action: .openApp(name: target))
+                    }
+                }
                 if let site = directSites[targetLower], let url = URL(string: site.url) {
                     return AgentStep(thought: "Opening \(site.display)",
                                      action: .openURL(url: url, browser: browser))
@@ -508,16 +696,69 @@ enum AgentFastPath {
                                          action: .openURL(url: url, browser: browser))
                     }
                 }
-                if !AgentStep.blockedAppNames.contains(targetLower),
-                   AgentStep.browserBundleIDs[targetLower] != nil || VoiceAction.applications[targetLower] != nil {
+                if AgentStep.browserBundleIDs[targetLower] != nil || VoiceAction.applications[targetLower] != nil {
                     return AgentStep(thought: "Opening \(target)", action: .openApp(name: target))
                 }
             }
         }
 
-        // 4. Instant direct scroll / key / literal type commands
+        // 4. Instant direct mouse, drag, scroll, key, hotkey, and typing commands
+        if let dragMatch = matchRegex(#"^(?:drag|drag mouse|drag cursor)\s+(?:from\s+)?([0-9]{1,4})(?:,\s*|\s+)([0-9]{1,4})\s+(?:to\s+)([0-9]{1,4})(?:,\s*|\s+)([0-9]{1,4})$"#, in: lower),
+           dragMatch.count == 4,
+           let fx = Int(dragMatch[0]), let fy = Int(dragMatch[1]),
+           let tx = Int(dragMatch[2]), let ty = Int(dragMatch[3]),
+           (0...1000).contains(fx), (0...1000).contains(fy),
+           (0...1000).contains(tx), (0...1000).contains(ty) {
+            return AgentStep(thought: "Dragging (\(fx), \(fy)) → (\(tx), \(ty))",
+                             action: .drag(fromX: fx, fromY: fy, toX: tx, toY: ty))
+        }
+        if let dblMatch = matchRegex(#"^double[- ]?click(?:\s+at)?\s+([0-9]{1,4})(?:,\s*|\s+)([0-9]{1,4})$"#, in: lower),
+           dblMatch.count == 2, let x = Int(dblMatch[0]), let y = Int(dblMatch[1]),
+           (0...1000).contains(x), (0...1000).contains(y) {
+            return AgentStep(thought: "Double-clicking at (\(x), \(y))",
+                             action: .click(x: x, y: y, button: .left, clicks: 2))
+        }
+        if let rightMatch = matchRegex(#"^right[- ]?click(?:\s+at)?\s+([0-9]{1,4})(?:,\s*|\s+)([0-9]{1,4})$"#, in: lower),
+           rightMatch.count == 2, let x = Int(rightMatch[0]), let y = Int(rightMatch[1]),
+           (0...1000).contains(x), (0...1000).contains(y) {
+            return AgentStep(thought: "Right-clicking at (\(x), \(y))",
+                             action: .click(x: x, y: y, button: .right, clicks: 1))
+        }
+        if let typeSubmit = matchRegex(#"(?i)^type\s+(.+?)\s+(?:and\s+)?press\s+(?:enter|return)$"#, in: text),
+           let literal = typeSubmit.first, AgentStep.validAgentText(literal) {
+            return AgentStep(thought: "Typing “\(literal)” and pressing Return",
+                             action: .type(text: literal, submit: true))
+        }
+        if lower.hasPrefix("type ") {
+            let literal = String(text.dropFirst(5))
+            if AgentStep.validAgentText(literal) {
+                return AgentStep(thought: "Typing “\(literal)”", action: .type(text: literal, submit: false))
+            }
+        }
+        switch lower {
+        case "copy", "copy that", "press command c", "press cmd c":
+            return AgentStep(thought: "Pressing Command+C", action: .hotkey(modifiers: ["command"], key: "c"))
+        case "paste", "paste it", "press command v", "press cmd v":
+            return AgentStep(thought: "Pressing Command+V", action: .hotkey(modifiers: ["command"], key: "v"))
+        case "select all", "press command a", "press cmd a":
+            return AgentStep(thought: "Pressing Command+A", action: .hotkey(modifiers: ["command"], key: "a"))
+        case "undo", "press command z", "press cmd z":
+            return AgentStep(thought: "Pressing Command+Z", action: .hotkey(modifiers: ["command"], key: "z"))
+        case "press enter", "press return", "hit enter", "hit return":
+            return AgentStep(thought: "Pressing Return", action: .key(name: "return"))
+        case "press space", "press spacebar":
+            return AgentStep(thought: "Pressing Space", action: .key(name: "space"))
+        case "press backspace", "press delete":
+            return AgentStep(thought: "Pressing Backspace", action: .key(name: "backspace"))
+        default: break
+        }
         if let direct = DesktopInput.parse(lower.hasPrefix("type ") ? text : lower) {
             switch direct {
+            case .move(let x, let y):
+                return AgentStep(thought: "Moving mouse to (\(x), \(y))", action: .move(x: x, y: y))
+            case .click(let x, let y):
+                return AgentStep(thought: "Clicking at (\(x), \(y))",
+                                 action: .click(x: x, y: y, button: .left, clicks: 1))
             case .scroll(let dy):
                 return AgentStep(thought: dy > 0 ? "Scrolling up" : "Scrolling down",
                                  action: .scroll(x: 500, y: 500, dy: dy * 2))
@@ -525,10 +766,19 @@ enum AgentFastPath {
                 return AgentStep(thought: "Pressing \(k)", action: .key(name: k))
             case .type(let literal):
                 return AgentStep(thought: "Typing “\(literal)”", action: .type(text: literal, submit: false))
-            default: break
             }
         }
         return nil
+    }
+
+    private static func matchRegex(_ pattern: String, in text: String) -> [String]? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              match.numberOfRanges > 1 else { return nil }
+        return (1..<match.numberOfRanges).compactMap { idx in
+            guard let range = Range(match.range(at: idx), in: text) else { return nil }
+            return String(text[range])
+        }
     }
 
     private static func searchURL(template: String, query: String) -> URL? {
@@ -543,40 +793,91 @@ enum AgentFastPath {
 enum AgentPromptBuilder {
     static func isDiagramGoal(_ goal: String) -> Bool {
         let lower = goal.lowercased()
-        let wantsDiagram = lower.contains("diagram") || lower.contains("architecture") || lower.contains("flowchart")
-        let hasCreateVerb = lower.contains("draw ") || lower.contains("create ") || lower.contains("design ") ||
-            lower.contains("build ") || lower.contains("make ")
-        return wantsDiagram && (hasCreateVerb || lower.contains("draw.io") || lower.contains("drawio") || lower.contains("diagrams.net"))
+        // If the user explicitly asks to drive the mouse/cursor/drag directly,
+        // use the interactive live mouse & keyboard loop instead of XML export.
+        if lower.range(of: #"\b(mouse|cursor|drag|dragging|click)\b"#, options: .regularExpression) != nil {
+            return false
+        }
+        let mentionsDrawIO = lower.contains("draw.io") || lower.contains("drawio") || lower.contains("diagrams.net")
+        let withoutAppName = lower
+            .replacingOccurrences(of: "draw.io", with: " ")
+            .replacingOccurrences(of: "drawio", with: " ")
+            .replacingOccurrences(of: "diagrams.net", with: " ")
+        let wantsDiagram = withoutAppName.contains("diagram") || withoutAppName.contains("architecture") ||
+            withoutAppName.contains("flowchart") || withoutAppName.contains("org chart") || withoutAppName.contains("mind map")
+        let hasCreateVerb = withoutAppName.range(of: #"\b(draw|drawing|sketch|create|design|build|make|paint|render|illustrate)\b"#, options: .regularExpression) != nil
+        if wantsDiagram && (hasCreateVerb || mentionsDrawIO) { return true }
+        if mentionsDrawIO && hasCreateVerb { return true }
+        return false
     }
 
-    static func prompt(goal: String, frontApp: String, step: Int, maxSteps: Int, history: [String]) -> String {
-        var lines = [
-            "Goal: \(goal)",
-            "App: \(frontApp) | Step \(step)/\(maxSteps)"
-        ]
+    static func wantsWebDrawIO(_ goal: String) -> Bool {
+        let lower = goal.lowercased()
+        if lower.contains("offline") || lower.contains("installed") || lower.contains("desktop") || lower.contains("local") {
+            return false
+        }
+        if lower.contains("website") || lower.contains("online") || lower.contains("browser") { return true }
+        return AgentStep.browserBundleIDs.keys.contains { lower.contains("in \($0)") || lower.contains("on \($0)") || lower.contains("using \($0)") }
+    }
+
+    static func isQuestionGoal(_ goal: String) -> Bool {
+        let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+            .replacingOccurrences(of: "draw.io", with: "drawio")
+        let actionPattern = #"\b(open|launch|start|draw|drawing|click|double[- ]?click|right[- ]?click|drag|type|press|scroll|close|create|make|build|move|switch|highlight|search|go to)\b"#
+        if lower.range(of: actionPattern, options: .regularExpression) != nil { return false }
+        if trimmed.hasSuffix("?") { return true }
+        let questionStarts = ["what ", "where ", "who ", "why ", "how ", "which ", "is ", "are ", "do you see", "can you see", "describe ", "explain ", "read ", "tell me"]
+        return questionStarts.contains { lower.hasPrefix($0) }
+    }
+
+    static func prompt(goal: String, frontApp: String, visibleApp: String? = nil, openApps: [String] = [],
+                       recentContext: [String] = [], step: Int, maxSteps: Int, history: [String],
+                       preferOfflineDrawIO: Bool = false) -> String {
+        var lines = ["Goal: \(goal)"]
+        if !recentContext.isEmpty {
+            lines.append("Recent: " + recentContext.suffix(2).joined(separator: " | "))
+        }
+        var appLine = "App: \(frontApp)"
+        if frontApp.lowercased().contains("anees"), let visibleApp, !visibleApp.isEmpty {
+            appLine += " (overlay; visible window: \(visibleApp))"
+        }
+        if !openApps.isEmpty {
+            appLine += " | Open: \(openApps.prefix(6).joined(separator: ", "))"
+        }
+        appLine += " | Step \(step)/\(maxSteps)"
+        lines.append(appLine)
         if !history.isEmpty {
             lines.append("Done:\n" + history.suffix(6).joined(separator: "\n"))
         }
-        if isDiagramGoal(goal) && step == 1 {
+        if isDiagramGoal(goal) && !history.contains(where: { !$0.contains("invalid reply") }) {
+            let targetApp = (preferOfflineDrawIO && !wantsWebDrawIO(goal)) ? "draw.io" : "chrome"
+            let targetDesc = targetApp == "draw.io" ? "the offline draw.io app" : "draw.io in Chrome"
             lines.append("""
-                Return ONLY ONE JSON object using draw_diagram to open the complete editable diagram in draw.io (Chrome):
-                {"action":"draw_diagram","app":"chrome","title":"Short Title","nodes":[{"id":"c","label":"Web App","tier":0,"kind":"client"},{"id":"gw","label":"API Gateway","tier":1,"kind":"gateway"},{"id":"s1","label":"Core Service","tier":2,"kind":"service"},{"id":"db","label":"Database","tier":3,"kind":"database"}],"edges":[{"from":"c","to":"gw","label":"HTTPS"},{"from":"gw","to":"s1"},{"from":"s1","to":"db","label":"SQL"}],"thought":"Drawing architecture in draw.io"}
-                Use 5-10 relevant nodes (tier 0..3; kind: client|gateway|service|cache|queue|database) and edges for the user's requested app. Output ONLY valid JSON.
+                Return ONLY ONE JSON object (start with { and end with }) to draw this directly in \(targetDesc).
+                For shapes/scenes/drawings (e.g. pyramids, houses, geometry), use shapes (kind: triangle|pyramid|rectangle|ellipse|diamond|hexagon|star|cloud|cylinder|line|text; x:0..950, y:0..700, width, height, optional fill/stroke hex):
+                {"action":"draw_diagram","app":"\(targetApp)","title":"Pyramids","shapes":[{"id":"p1","kind":"pyramid","label":"Great Pyramid","x":140,"y":220,"width":260,"height":240,"fill":"#ffe6cc","stroke":"#d79b00"},{"id":"p2","kind":"pyramid","label":"Khafre","x":360,"y":260,"width":210,"height":200,"fill":"#f8cecc","stroke":"#b85450"},{"id":"sun","kind":"ellipse","label":"Sun","x":680,"y":60,"width":90,"height":90,"fill":"#fff2cc","stroke":"#d6b656"}],"thought":"Drawing pyramids in draw.io"}
+                For system architectures/flowcharts, use nodes (tier 0..3; kind: client|gateway|service|cache|queue|database) and edges:
+                {"action":"draw_diagram","app":"\(targetApp)","title":"Short Title","nodes":[{"id":"c","label":"Web App","tier":0,"kind":"client"},{"id":"db","label":"Database","tier":1,"kind":"database"}],"edges":[{"from":"c","to":"db","label":"SQL"}],"thought":"Drawing diagram in draw.io"}
+                Output ONLY valid JSON starting with {.
                 """)
             return lines.joined(separator: "\n")
         }
         lines.append("""
-            Return ONLY ONE JSON object (0-1000 top-left grid). Prefer direct search URLs (e.g. youtube.com/results?search_query=..., google.com/search?q=...) in open_url instead of clicking search boxes:
-            {"action":"open_url","url":"https://...","app":"chrome","thought":"..."}
-            {"action":"open_app","app":"Chrome","thought":"..."}
-            {"action":"click","x":500,"y":300,"thought":"..."}
-            {"action":"double_click","x":500,"y":300,"thought":"..."}
-            {"action":"drag","from_x":100,"from_y":220,"to_x":420,"to_y":280,"thought":"..."}
-            {"action":"type","text":"...","submit":false,"thought":"..."}
-            {"action":"key","key":"return","thought":"..."}
-            {"action":"hotkey","keys":["command","l"],"thought":"..."}
-            {"action":"scroll","x":500,"y":500,"dy":-4,"thought":"..."}
-            {"action":"wait","ms":1000,"thought":"..."}
+            Return ONLY ONE compact JSON object starting with { and ending with } (0-1000 top-left grid). No prose or explanations.
+            If the requested app is not active yet, call open_app first. Prefer direct search URLs in open_url:
+            {"action":"open_app","app":"draw.io"}
+            {"action":"open_url","url":"https://...","app":"chrome"}
+            {"action":"move","x":500,"y":300}
+            {"action":"click","x":500,"y":300}
+            {"action":"double_click","x":500,"y":300}
+            {"action":"right_click","x":500,"y":300}
+            {"action":"drag","from_x":100,"from_y":220,"to_x":420,"to_y":280}
+            {"action":"type","text":"...","submit":false}
+            {"action":"key","key":"return"}
+            {"action":"hotkey","keys":["command","l"]}
+            {"action":"scroll","x":500,"y":500,"dy":-4}
+            {"action":"wait","ms":800}
             {"action":"ask_user","question":"..."}
             {"action":"done","summary":"..."}
             """)
@@ -602,11 +903,9 @@ enum AgentExecutor {
             try await openApp(named: name)
             return "Opened \(name)."
         case .drawDiagram(let title, let nodes, let edges, let browser):
-            guard let url = DrawIOBuilder.url(title: title, nodes: nodes, edges: edges) else {
-                throw AgentIssue("Couldn’t encode the draw.io diagram URL.")
-            }
-            try await openURL(url, browser: browser ?? "chrome")
-            return "Opened “\(title)” in draw.io with \(nodes.count) components and \(edges.count) connections."
+            return try await openDrawIO(title: title, nodes: nodes, edges: edges, shapes: [], target: browser)
+        case .drawShapes(let title, let shapes, let edges, let target):
+            return try await openDrawIO(title: title, nodes: [], edges: edges, shapes: shapes, target: target)
         case .wait(let ms):
             try await Task.sleep(for: .milliseconds(ms))
             return "Waited \(ms) ms."
@@ -617,9 +916,126 @@ enum AgentExecutor {
         case .askUser(let q): return q
         case .done(let summary): return summary
         case .click, .move, .drag, .type, .key, .hotkey, .scroll:
-            try await postInput(action, display: display)
+            try await postInput(action, display: display, overlay: overlay)
             return action.title
         }
+    }
+
+    private static func openDrawIO(title: String, nodes: [DiagramNode], edges: [DiagramEdge],
+                                   shapes: [DiagramShape], target: String?) async throws -> String {
+        let wantsBrowser = target.map { AgentStep.browserBundleIDs[$0.lowercased()] != nil } ?? false
+        if !wantsBrowser, let drawioApp = findInstalledApp(named: "draw.io") {
+            let fileURL = try DrawIOBuilder.writeFile(title: title, nodes: nodes, edges: edges, shapes: shapes)
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            let launched = try await NSWorkspace.shared.open([fileURL], withApplicationAt: drawioApp, configuration: config)
+            launched.activate()
+            for _ in 0..<30 where NSWorkspace.shared.frontmostApplication?.processIdentifier != launched.processIdentifier {
+                try await Task.sleep(for: .milliseconds(80))
+            }
+            let count = shapes.isEmpty ? nodes.count : shapes.count
+            let unit = shapes.isEmpty ? "components" : "shapes"
+            return "Opened “\(title)” in draw.io with \(count) \(unit)."
+        }
+        guard let url = DrawIOBuilder.url(title: title, nodes: nodes, edges: edges, shapes: shapes) else {
+            throw AgentIssue("Couldn’t encode the draw.io diagram URL.")
+        }
+        let browser = wantsBrowser ? target : "chrome"
+        try await openURL(url, browser: browser)
+        let count = shapes.isEmpty ? nodes.count : shapes.count
+        let unit = shapes.isEmpty ? "components" : "shapes"
+        return "Opened “\(title)” in draw.io with \(count) \(unit) and \(edges.count) connections."
+    }
+
+    nonisolated static func normalizeAppName(_ rawName: String) -> String {
+        var name = rawName.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r\"'“”.,!?"))
+        let leading = #"(?i)^(?:the\s+|my\s+|an?\s+|opened\s+|open\s+|offline\s+|installed\s+|desktop\s+|local\s+|native\s+)+"#
+        if let range = name.range(of: leading, options: .regularExpression) {
+            name.removeSubrange(range)
+        }
+        let ofPrefix = #"(?i)^(?:application|app)\s+of\s+"#
+        if let range = name.range(of: ofPrefix, options: .regularExpression) {
+            name.removeSubrange(range)
+        }
+        let trailing = #"(?i)(?:\s+(?:application|app|desktop|offline|installed|local|program|website))+$"#
+        if let range = name.range(of: trailing, options: .regularExpression) {
+            name.removeSubrange(range)
+        }
+        return name.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r\"'“”.,!?"))
+    }
+
+    nonisolated static func findInstalledApp(named rawName: String) -> URL? {
+        let normalized = normalizeAppName(rawName)
+        let lower = normalized.lowercased()
+        guard !lower.isEmpty,
+              !AgentStep.blockedAppNames.contains(rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()),
+              !AgentStep.blockedAppNames.contains(lower) else { return nil }
+        let workspace = NSWorkspace.shared
+        if let bundleID = AgentStep.appBundleAliases[lower] ?? AgentStep.browserBundleIDs[lower] ?? VoiceAction.applications[lower]?.id,
+           !AgentStep.blockedBundleIDs.contains(bundleID),
+           let url = workspace.urlForApplication(withBundleIdentifier: bundleID) {
+            return url
+        }
+        let roots = [URL(fileURLWithPath: "/Applications"), URL(fileURLWithPath: "/System/Applications"),
+                     FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")]
+        var bestPrefix: URL?
+        var bestContains: URL?
+        for root in roots {
+            guard let items = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { continue }
+            for item in items where item.pathExtension.lowercased() == "app" {
+                let stem = item.deletingPathExtension().lastPathComponent.lowercased()
+                let bundle = Bundle(url: item)
+                if let bundleID = bundle?.bundleIdentifier, AgentStep.blockedBundleIDs.contains(bundleID) { continue }
+                if AgentStep.blockedAppNames.contains(stem) { continue }
+                let display = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)?.lowercased() ?? stem
+                if stem == lower || display == lower { return item }
+                if bestPrefix == nil && (stem.hasPrefix(lower) || display.hasPrefix(lower)) { bestPrefix = item }
+                if bestContains == nil && (stem.contains(lower) || display.contains(lower)) { bestContains = item }
+            }
+        }
+        return bestPrefix ?? bestContains
+    }
+
+    static func visibleApp(at point: CGPoint? = nil) -> NSRunningApplication? {
+        let myPID = getpid()
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        var fallback: NSRunningApplication?
+        for info in list {
+            guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid > 0, pid != myPID,
+                  let app = NSRunningApplication(processIdentifier: pid),
+                  app.activationPolicy == .regular, !app.isTerminated else { continue }
+            if fallback == nil { fallback = app }
+            if let point, let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+               let rect = CGRect(dictionaryRepresentation: boundsDict),
+               rect.width >= 24, rect.height >= 24, rect.contains(point) {
+                return app
+            }
+        }
+        return fallback
+    }
+
+    static func openRegularAppNames() -> [String] {
+        let myPID = getpid()
+        var names = [String]()
+        var seen = Set<pid_t>()
+        if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+            for info in list {
+                guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                      let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid > 0, pid != myPID,
+                      !seen.contains(pid),
+                      let app = NSRunningApplication(processIdentifier: pid),
+                      app.activationPolicy == .regular, !app.isTerminated else { continue }
+                if let bid = app.bundleIdentifier, AgentStep.blockedBundleIDs.contains(bid) { continue }
+                if let name = app.localizedName, !AgentStep.blockedAppNames.contains(name.lowercased()) {
+                    seen.insert(pid)
+                    names.append(name)
+                }
+            }
+        }
+        return names
     }
 
     private static func openURL(_ url: URL, browser: String?) async throws {
@@ -629,7 +1045,8 @@ enum AgentExecutor {
         if let browser, let bundleID = AgentStep.browserBundleIDs[browser.lowercased()],
            let appURL = workspace.urlForApplication(withBundleIdentifier: bundleID) {
             let launched = try await workspace.open([url], withApplicationAt: appURL, configuration: config)
-            for _ in 0..<25 where !launched.isActive {
+            launched.activate()
+            for _ in 0..<25 where NSWorkspace.shared.frontmostApplication?.processIdentifier != launched.processIdentifier {
                 try await Task.sleep(for: .milliseconds(80))
             }
             return
@@ -644,9 +1061,33 @@ enum AgentExecutor {
     }
 
     private static func openApp(named rawName: String) async throws {
-        let lower = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !AgentStep.blockedAppNames.contains(lower) else {
+        let normalized = normalizeAppName(rawName)
+        let lower = normalized.lowercased()
+        guard !lower.isEmpty,
+              !AgentStep.blockedAppNames.contains(rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()),
+              !AgentStep.blockedAppNames.contains(lower) else {
             throw AgentIssue("Blocked opening protected app \(rawName).")
+        }
+        let runningURL = NSWorkspace.shared.runningApplications.first { running in
+            guard running.activationPolicy == .regular, running.processIdentifier != getpid() else { return false }
+            if let bid = running.bundleIdentifier, AgentStep.blockedBundleIDs.contains(bid) { return false }
+            guard let loc = running.localizedName?.lowercased(), !AgentStep.blockedAppNames.contains(loc) else { return false }
+            return loc == lower || loc.contains(lower)
+        }?.bundleURL
+        if let targetURL = findInstalledApp(named: normalized) ?? runningURL {
+            if let bundleID = Bundle(url: targetURL)?.bundleIdentifier,
+               AgentStep.blockedBundleIDs.contains(bundleID) {
+                throw AgentIssue("Blocked opening protected app \(rawName).")
+            }
+            let workspace = NSWorkspace.shared
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            let launched = try await workspace.openApplication(at: targetURL, configuration: config)
+            launched.activate()
+            for _ in 0..<30 where NSWorkspace.shared.frontmostApplication?.processIdentifier != launched.processIdentifier {
+                try await Task.sleep(for: .milliseconds(80))
+            }
+            return
         }
         if lower == "draw.io" || lower == "drawio" || lower == "diagrams.net" {
             if let url = URL(string: "https://app.diagrams.net/?splash=0") {
@@ -654,38 +1095,43 @@ enum AgentExecutor {
                 return
             }
         }
-        let workspace = NSWorkspace.shared
-        var appURL: URL?
-        if let bundleID = AgentStep.browserBundleIDs[lower] ?? VoiceAction.applications[lower]?.id {
-            appURL = workspace.urlForApplication(withBundleIdentifier: bundleID)
+        throw AgentIssue("I couldn’t find \(rawName) installed on this Mac.")
+    }
+
+    /// If Anees itself is frontmost (because the user spoke from or clicked
+    /// the Voice window while another app is visible behind the excluded Anees
+    /// window), bring that non-blocked visible target app forward first.
+    private static func ensureTargetForeground(display: CGDirectDisplayID, action: AgentAction) async throws {
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.isActive, front.activationPolicy == .regular,
+           front.processIdentifier > 0, front.processIdentifier != getpid() {
+            return
         }
-        if appURL == nil {
-            let roots = [URL(fileURLWithPath: "/Applications"), URL(fileURLWithPath: "/System/Applications"),
-                         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")]
-            outer: for root in roots {
-                guard let items = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { continue }
-                for item in items where item.pathExtension.lowercased() == "app" {
-                    let stem = item.deletingPathExtension().lastPathComponent.lowercased()
-                    if stem == lower || stem.contains(lower) {
-                        if let bundleID = Bundle(url: item)?.bundleIdentifier,
-                           AgentStep.blockedBundleIDs.contains(bundleID) {
-                            throw AgentIssue("Blocked opening protected app \(rawName).")
-                        }
-                        appURL = item
-                        break outer
-                    }
-                }
+        var targetPoint: CGPoint?
+        if display == CGMainDisplayID(), let screen = NSScreen.screens.first,
+           (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display,
+           let area = try? DesktopArea(bounds: CGDisplayBounds(display), frame: screen.frame, visible: screen.visibleFrame) {
+            switch action {
+            case .click(let x, let y, _, _), .move(let x, let y), .scroll(let x, let y, _):
+                targetPoint = try? area.point(x: x, y: y)
+            case .drag(let fx, let fy, _, _):
+                targetPoint = try? area.point(x: fx, y: fy)
+            default:
+                break
             }
         }
-        guard let targetURL = appURL else {
-            throw AgentIssue("I couldn’t find \(rawName) installed on this Mac.")
+        guard let candidate = visibleApp(at: targetPoint) else { return }
+        if let id = candidate.bundleIdentifier, AgentStep.blockedBundleIDs.contains(id) {
+            throw AgentIssue("Paused: \(candidate.localizedName ?? id) is protected from autonomous input.")
         }
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = true
-        let launched = try await workspace.openApplication(at: targetURL, configuration: config)
-        for _ in 0..<25 where !launched.isActive {
-            try await Task.sleep(for: .milliseconds(80))
+        if let name = candidate.localizedName, AgentStep.blockedAppNames.contains(name.lowercased()) {
+            throw AgentIssue("Paused: \(name) is protected from autonomous input.")
         }
+        candidate.activate()
+        for _ in 0..<20 where NSWorkspace.shared.frontmostApplication?.processIdentifier != candidate.processIdentifier {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        try await Task.sleep(for: .milliseconds(80))
     }
 
     private static func validateForeground(display: CGDirectDisplayID) throws -> (pid: pid_t, area: DesktopArea) {
@@ -712,11 +1158,43 @@ enum AgentExecutor {
         return (app.processIdentifier, area)
     }
 
-    private static func postInput(_ action: AgentAction, display: CGDirectDisplayID) async throws {
+    /// Pure smooth cubic ease-in-out trajectory for visible mouse control.
+    nonisolated static func mouseTrajectory(from start: CGPoint, to end: CGPoint) -> [CGPoint] {
+        let distance = hypot(end.x - start.x, end.y - start.y)
+        guard distance >= 2 else { return [end] }
+        let steps = max(14, min(36, Int((distance / 18).rounded())))
+        return (1...steps).map { i in
+            let u = CGFloat(i) / CGFloat(steps)
+            let eased = u * u * (3 - 2 * u)
+            return CGPoint(x: start.x + (end.x - start.x) * eased,
+                           y: start.y + (end.y - start.y) * eased)
+        }
+    }
+
+    private static func smoothMoveMouse(to target: CGPoint, source: CGEventSource,
+                                        display: CGDirectDisplayID, overlay: DesktopOverlay,
+                                        label: String) async throws {
+        let start = CGEvent(source: nil)?.location ?? target
+        let points = mouseTrajectory(from: start, to: target)
+        for p in points {
+            try Task.checkCancellation()
+            CGWarpMouseCursorPosition(p)
+            CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?
+                .post(tap: .cghidEventTap)
+            overlay.showLiveCursor(display: display, quartzPoint: p, clicking: false, label: label)
+            if points.count > 1 {
+                try await Task.sleep(for: .milliseconds(11))
+            }
+        }
+    }
+
+    private static func postInput(_ action: AgentAction, display: CGDirectDisplayID, overlay: DesktopOverlay) async throws {
+        try await ensureTargetForeground(display: display, action: action)
         let (_, area) = try validateForeground(display: display)
         guard let source = CGEventSource(stateID: .hidSystemState) else {
             throw AgentIssue("Couldn’t create input event source.")
         }
+        source.localEventsSuppressionInterval = 0
 
         func sendKey(_ code: Int, flags: CGEventFlags = [], unicode: [UInt16] = []) throws {
             _ = try validateForeground(display: display)
@@ -734,15 +1212,12 @@ enum AgentExecutor {
         switch action {
         case .move(let x, let y):
             let pt = try area.point(x: x, y: y)
-            CGWarpMouseCursorPosition(pt)
-            CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?
-                .post(tap: .cghidEventTap)
+            try await smoothMoveMouse(to: pt, source: source, display: display, overlay: overlay, label: "Anees · Moving")
         case .click(let x, let y, let button, let clicks):
             let pt = try area.point(x: x, y: y)
-            CGWarpMouseCursorPosition(pt)
-            CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?
-                .post(tap: .cghidEventTap)
-            try await Task.sleep(for: .milliseconds(30))
+            let clickLabel = button == .right ? "Anees · Right-clicking" : (clicks == 2 ? "Anees · Double-clicking" : "Anees · Clicking")
+            try await smoothMoveMouse(to: pt, source: source, display: display, overlay: overlay, label: clickLabel)
+            try await Task.sleep(for: .milliseconds(40))
             let downType: CGEventType = button == .right ? .rightMouseDown : .leftMouseDown
             let upType: CGEventType = button == .right ? .rightMouseUp : .leftMouseUp
             let mouseButton: CGMouseButton = button == .right ? .right : .left
@@ -754,56 +1229,67 @@ enum AgentExecutor {
                 }
                 down.setIntegerValueField(.mouseEventClickState, value: Int64(count))
                 up.setIntegerValueField(.mouseEventClickState, value: Int64(count))
+                overlay.showLiveCursor(display: display, quartzPoint: pt, clicking: true, label: clickLabel)
                 down.post(tap: .cghidEventTap)
+                try await Task.sleep(for: .milliseconds(45))
                 up.post(tap: .cghidEventTap)
-                if count < clicks { try await Task.sleep(for: .milliseconds(45)) }
+                if count < clicks { try await Task.sleep(for: .milliseconds(55)) }
             }
+            overlay.showLiveCursor(display: display, quartzPoint: pt, clicking: false, label: clickLabel)
         case .drag(let fx, let fy, let tx, let ty):
             let start = try area.point(x: fx, y: fy)
             let end = try area.point(x: tx, y: ty)
-            CGWarpMouseCursorPosition(start)
-            CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: start, mouseButton: .left)?
-                .post(tap: .cghidEventTap)
-            try await Task.sleep(for: .milliseconds(40))
+            try await smoothMoveMouse(to: start, source: source, display: display, overlay: overlay, label: "Anees · Dragging")
+            try await Task.sleep(for: .milliseconds(45))
             guard let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left) else {
                 throw AgentIssue("Couldn’t start drag.")
             }
+            overlay.showLiveCursor(display: display, quartzPoint: start, clicking: true, label: "Anees · Dragging")
             down.post(tap: .cghidEventTap)
-            let steps = 14
-            for i in 1...steps {
-                try await Task.sleep(for: .milliseconds(22))
+            var currentPos = start
+            defer {
+                CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: currentPos, mouseButton: .left)?
+                    .post(tap: .cghidEventTap)
+                overlay.showLiveCursor(display: display, quartzPoint: currentPos, clicking: false, label: "Anees · Dragged")
+            }
+            let dragPoints = mouseTrajectory(from: start, to: end)
+            for p in dragPoints {
+                try await Task.sleep(for: .milliseconds(16))
                 _ = try validateForeground(display: display)
-                let t = CGFloat(i) / CGFloat(steps)
-                let p = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+                currentPos = p
                 CGWarpMouseCursorPosition(p)
                 CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)?
                     .post(tap: .cghidEventTap)
+                overlay.showLiveCursor(display: display, quartzPoint: p, clicking: true, label: "Anees · Dragging")
             }
-            try await Task.sleep(for: .milliseconds(35))
-            CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left)?
-                .post(tap: .cghidEventTap)
+            try await Task.sleep(for: .milliseconds(45))
         case .type(let text, let submit):
+            let cursor = CGEvent(source: nil)?.location ?? CGPoint(x: area.usable.midX, y: area.usable.midY)
+            overlay.showLiveCursor(display: display, quartzPoint: cursor, clicking: false, label: "Anees · Typing")
             var units = [UInt16]()
             for ch in text {
                 if ch == "\n" {
                     if !units.isEmpty { try sendKey(0, unicode: units); units.removeAll(keepingCapacity: true) }
                     try sendKey(kVK_Return)
+                    try await Task.sleep(for: .milliseconds(25))
                     continue
                 }
-                if units.count + ch.utf16.count > 16 {
+                if units.count + ch.utf16.count > 4 {
                     try sendKey(0, unicode: units)
                     units.removeAll(keepingCapacity: true)
-                    try await Task.sleep(for: .milliseconds(12))
+                    try await Task.sleep(for: .milliseconds(18))
                 }
                 units.append(contentsOf: ch.utf16)
             }
             if !units.isEmpty { try sendKey(0, unicode: units) }
             if submit {
-                try await Task.sleep(for: .milliseconds(25))
+                try await Task.sleep(for: .milliseconds(35))
                 try sendKey(kVK_Return)
             }
         case .key(let name):
             guard let code = AgentStep.keyCodes[name] else { throw AgentIssue("Unsupported key \(name).") }
+            let cursor = CGEvent(source: nil)?.location ?? CGPoint(x: area.usable.midX, y: area.usable.midY)
+            overlay.showLiveCursor(display: display, quartzPoint: cursor, clicking: true, label: "Anees · Key \(name.capitalized)")
             try sendKey(code)
         case .hotkey(let mods, let key):
             guard let code = AgentStep.keyCodes[key] else { throw AgentIssue("Unsupported shortcut key \(key).") }
@@ -817,16 +1303,29 @@ enum AgentExecutor {
                 default: break
                 }
             }
+            let cursor = CGEvent(source: nil)?.location ?? CGPoint(x: area.usable.midX, y: area.usable.midY)
+            overlay.showLiveCursor(display: display, quartzPoint: cursor, clicking: true,
+                                   label: "Anees · \((mods + [key]).joined(separator: "+"))")
             try sendKey(code, flags: flags)
         case .scroll(let x, let y, let dy):
             let pt = try area.point(x: x, y: y)
-            CGWarpMouseCursorPosition(pt)
-            guard let event = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 1,
-                                      wheel1: Int32(dy), wheel2: 0, wheel3: 0) else {
-                throw AgentIssue("Couldn’t create scroll event.")
+            try await smoothMoveMouse(to: pt, source: source, display: display, overlay: overlay,
+                                      label: dy > 0 ? "Anees · Scrolling up" : "Anees · Scrolling down")
+            let total = abs(dy)
+            let dir: Int32 = dy > 0 ? 1 : -1
+            let ticks = max(1, min(6, total))
+            let perTick = max(1, total / ticks)
+            for idx in 0..<ticks {
+                try Task.checkCancellation()
+                let lines = idx == ticks - 1 ? max(1, total - perTick * (ticks - 1)) : perTick
+                guard let event = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 1,
+                                          wheel1: dir * Int32(lines), wheel2: 0, wheel3: 0) else {
+                    throw AgentIssue("Couldn’t create scroll event.")
+                }
+                event.location = pt
+                event.post(tap: .cghidEventTap)
+                if idx + 1 < ticks { try await Task.sleep(for: .milliseconds(28)) }
             }
-            event.location = pt
-            event.post(tap: .cghidEventTap)
         default: break
         }
     }

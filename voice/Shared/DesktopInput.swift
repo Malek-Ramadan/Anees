@@ -549,6 +549,8 @@ struct DesktopTarget {
                 guard CGWarpMouseCursorPosition(point) == .success else { throw DesktopIssue.event }
                 event.postToPid(pid)
             } else {
+                _ = CGWarpMouseCursorPosition(point)
+                (try? mouse(.mouseMoved))?.post(tap: .cghidEventTap)
                 let down = try mouse(.leftMouseDown), up = try mouse(.leftMouseUp)
                 for event in [down, up] {
                     event.setIntegerValueField(.mouseEventClickState, value: 1)

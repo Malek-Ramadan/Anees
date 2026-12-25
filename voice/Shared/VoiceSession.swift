@@ -105,6 +105,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
     @Published private(set) var desktop: LiveDesktop?
     @Published private(set) var lastActionOutcome: DesktopActionOutcome?
     @Published private(set) var agentProgress: String?
+    private var recentAgentContext: [String] = []
     private var desktopTask: Task<Void, Never>?
     private var cancelAgentReview: (() -> Void)?
     private let inputReview = DesktopReview()
@@ -466,6 +467,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
         desktop = nil
         lastActionOutcome = nil
         agentProgress = nil
+        recentAgentContext.removeAll()
     }
 
     private func updateBar() {
@@ -591,11 +593,33 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
             guard let self, self.epoch == turn, self.desktop === desk else { return }
             var history = [String]()
             do {
-                if let instant = AgentFastPath.parse(goal) {
+                var instantStep = AgentFastPath.parse(goal)
+                // Instant local OCR click/move resolution (e.g. "Click Search" or "Move to Save")
+                // glides the visible mouse immediately without waiting on model inference.
+                if instantStep == nil, let intent = DesktopIntent.parse(goal), !intent.annotate, let frame = desk.newest {
+                    let labels = await desk.labels(for: frame)
+                    guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
+                    if let match = try? intent.resolveMatch(labels) {
+                        switch match.input {
+                        case .click(let x, let y):
+                            instantStep = AgentStep(thought: "Clicking “\(intent.label)”",
+                                                    action: .click(x: x, y: y, button: .left, clicks: 1))
+                        case .move(let x, let y):
+                            instantStep = AgentStep(thought: "Moving mouse to “\(intent.label)”",
+                                                    action: .move(x: x, y: y))
+                        default: break
+                        }
+                    }
+                }
+                if let instant = instantStep {
                     let displayID = desk.newest?.display ?? CGMainDisplayID()
                     self.agentProgress = instant.thought
                     self.messages[self.messages.count - 1].text = instant.thought
                     self.updateBar()
+                    self.overlay.avoid(display: displayID, point: instant.action.primaryPoint)
+                    if let start = instant.action.dragOrigin, let end = instant.action.primaryPoint {
+                        self.overlay.showDragPath(display: displayID, from: start, to: end, label: instant.thought)
+                    }
                     if !desk.agentAutoRun {
                         self.phase = .reviewing
                         let approved: Bool = await withCheckedContinuation { continuation in
@@ -617,6 +641,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         }
                         guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
                         guard approved else {
+                            self.overlay.clearHighlight()
                             self.agentProgress = nil
                             self.finishOutcome(.cancelled("Action was not performed."), turn: turn)
                             return
@@ -625,18 +650,22 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     self.phase = .executing
                     let result = try await executor(instant.action, displayID, self.overlay)
                     guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
+                    self.overlay.clearHighlight()
+                    self.recordAgentContext(goal: goal, outcome: result)
                     self.agentProgress = nil
                     self.finishOutcome(.verified(result), turn: turn)
                     return
                 }
+                let preferOfflineDrawIO = AgentExecutor.findInstalledApp(named: "draw.io") != nil
                 for stepNum in 1...maxSteps {
                     try Task.checkCancellation()
                     guard self.epoch == turn, self.desktop === desk, self.handsFree else { return }
-                    let fastDiagramStep = stepNum == 1 && AgentPromptBuilder.isDiagramGoal(goal)
+                    let fastDiagramStep = AgentPromptBuilder.isDiagramGoal(goal) &&
+                        !history.contains(where: { !$0.contains("invalid reply") })
                     let evidence: DesktopEvidence?
                     if fastDiagramStep {
                         evidence = nil
-                        self.agentProgress = "Step 1 · Qwen is designing your draw.io diagram…"
+                        self.agentProgress = "Step \(stepNum) · Qwen is designing your draw.io drawing…"
                     } else {
                         self.agentProgress = "Step \(stepNum)/\(maxSteps) · Capturing screen…"
                         self.phase = .readingScreen
@@ -646,11 +675,17 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         desk.release(); return
                     }
                     let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName ?? "Desktop"
+                    let visibleApp = AgentExecutor.visibleApp()?.localizedName
+                    let openApps = AgentExecutor.openRegularAppNames()
                     let prompt = AgentPromptBuilder.prompt(goal: goal, frontApp: frontApp,
-                                                           step: stepNum, maxSteps: maxSteps, history: history)
+                                                           visibleApp: visibleApp, openApps: openApps,
+                                                           recentContext: self.recentAgentContext,
+                                                           step: stepNum, maxSteps: maxSteps,
+                                                           history: history,
+                                                           preferOfflineDrawIO: preferOfflineDrawIO)
                     self.agentProgress = fastDiagramStep
-                        ? "Step 1 · Qwen is building the architecture diagram…"
-                        : "Step \(stepNum)/\(maxSteps) · Qwen is thinking…"
+                        ? "Step \(stepNum) · Qwen is building the draw.io drawing…"
+                        : "Step \(stepNum)/\(maxSteps) · Planning next action…"
                     self.phase = .proposing
                     self.updateBar()
 
@@ -663,7 +698,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             continuation.resume(with: result)
                         }
                         let onChunk: (String) -> Void = { [weak self] chunk in
-                            if buffer.utf8.count <= 4096 { buffer += chunk }
+                            if buffer.utf8.count <= 8192 { buffer += chunk }
                             Task { @MainActor [weak self] in
                                 guard let self, self.epoch == turn, self.phase == .proposing else { return }
                                 self.agentProgress = "Step \(stepNum)/\(maxSteps) · Qwen planning (\(buffer.count) chars)…"
@@ -695,13 +730,20 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
 
                     let trimmed = rawResponse.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard let step = AgentStep.parse(trimmed) else {
-                        if stepNum == 1 && !trimmed.isEmpty && !trimmed.contains("{") {
+                        let lowerTrimmed = trimmed.lowercased()
+                        let looksLikeScaffolding = lowerTrimmed.hasPrefix("thought:") ||
+                            lowerTrimmed.hasPrefix("action:") ||
+                            lowerTrimmed.hasPrefix("step ") ||
+                            lowerTrimmed.hasPrefix("observation:") ||
+                            trimmed.contains("{") || trimmed.contains("```")
+                        if stepNum == 1 && !trimmed.isEmpty && !looksLikeScaffolding && AgentPromptBuilder.isQuestionGoal(goal) {
+                            self.recordAgentContext(goal: goal, outcome: trimmed)
                             self.agentProgress = nil
                             self.finishOutcome(.verified(trimmed), turn: turn)
                             return
                         }
-                        history.append("Step \(stepNum): invalid response format — return ONLY valid JSON.")
-                        if history.filter({ $0.contains("invalid response format") }).count >= 2 {
+                        history.append("Step \(stepNum): invalid reply (not valid JSON) — output ONLY one JSON object starting with { and ending with }. Never write Thought: outside JSON.")
+                        if history.filter({ $0.contains("invalid reply") }).count >= 3 {
                             throw ScreenFailure(message: "Qwen returned an unreadable action step. Stopped safely.")
                         }
                         continue
@@ -710,11 +752,13 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     switch step.action {
                     case .done(let summary):
                         self.overlay.clearHighlight()
+                        self.recordAgentContext(goal: goal, outcome: summary)
                         self.agentProgress = nil
                         self.finishOutcome(.verified(summary), turn: turn)
                         return
                     case .askUser(let question):
                         self.overlay.clearHighlight()
+                        self.recordAgentContext(goal: goal, outcome: question)
                         self.agentProgress = nil
                         self.finishInput(question, turn: turn)
                         return
@@ -774,28 +818,47 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     let result = try await executor(step.action, displayID, self.overlay)
                     guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
                     if case .annotate = step.action {} else { self.overlay.clearHighlight() }
-                    if case .drawDiagram = step.action {
+                    switch step.action {
+                    case .drawDiagram, .drawShapes:
+                        self.recordAgentContext(goal: goal, outcome: result)
                         self.agentProgress = nil
                         self.finishOutcome(.verified(result), turn: turn)
                         return
+                    default:
+                        break
                     }
                     history.append("Step \(stepNum): \(step.action.title) -> \(result)")
                     await desk.waitForFreshFrame(after: priorStamp, timeoutMs: 1200)
                 }
                 self.overlay.clearHighlight()
+                self.overlay.clearLiveCursor()
+                self.recordAgentContext(goal: goal, outcome: "Reached 25-step limit")
                 self.agentProgress = nil
                 self.finishOutcome(.sentUnverified("Reached the 25-step limit. Say “continue” to keep going."), turn: turn)
             } catch is CancellationError {
                 desk.release()
                 self.overlay.clearHighlight()
+                self.overlay.clearLiveCursor()
                 self.agentProgress = nil
             } catch {
                 desk.release()
                 self.overlay.clearHighlight()
+                self.overlay.clearLiveCursor()
                 self.agentProgress = nil
                 guard self.epoch == turn, self.desktop === desk else { return }
+                self.recordAgentContext(goal: goal, outcome: "Failed: \(error.localizedDescription)")
                 self.finishOutcome(.failed(error.localizedDescription), turn: turn)
             }
+        }
+    }
+
+    private func recordAgentContext(goal: String, outcome: String) {
+        let shortGoal = String(goal.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+        let shortOutcome = String(outcome.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+        guard !shortGoal.isEmpty else { return }
+        recentAgentContext.append("\(shortGoal) => \(shortOutcome)")
+        if recentAgentContext.count > 3 {
+            recentAgentContext.removeFirst(recentAgentContext.count - 3)
         }
     }
 

@@ -59,6 +59,9 @@ final class DesktopOverlay: NSObject, NSTextFieldDelegate {
     private var stop: (() -> Void)?
     private var bar: NSPanel?
     private var annotation: NSPanel?
+    private var cursorOverlay: NSPanel?
+    private weak var cursorView: LiveCursorView?
+    private var cursorExpiry: Task<Void, Never>?
     private weak var field: CommandField?
     private weak var statusLabel: NSTextField?
     private weak var sendButton: NSButton?
@@ -112,7 +115,14 @@ final class DesktopOverlay: NSObject, NSTextFieldDelegate {
         background.layer?.cornerRadius = 16
         background.layer?.masksToBounds = true
         panel.contentView = background
-        let brand = NSTextField(labelWithString: "Anees")
+        let liveDot = NSView()
+        liveDot.wantsLayer = true
+        liveDot.layer?.backgroundColor = NSColor.systemRed.cgColor
+        liveDot.layer?.cornerRadius = 4
+        liveDot.translatesAutoresizingMaskIntoConstraints = false
+        liveDot.widthAnchor.constraint(equalToConstant: 8).isActive = true
+        liveDot.heightAnchor.constraint(equalToConstant: 8).isActive = true
+        let brand = NSTextField(labelWithString: "Anees LIVE")
         brand.font = .systemFont(ofSize: 13, weight: .semibold)
         let status = NSTextField(labelWithString: "Ready")
         status.font = .systemFont(ofSize: 12)
@@ -128,7 +138,7 @@ final class DesktopOverlay: NSObject, NSTextFieldDelegate {
         end.contentTintColor = .systemRed
         end.setAccessibilityLabel("Stop desktop sharing")
         for button in [microphone, end] { button.controlSize = .small }
-        let header = NSStackView(views: [brand, status, microphone, end])
+        let header = NSStackView(views: [liveDot, brand, status, microphone, end])
         let input = CommandField()
         input.controlSize = .large
         input.bezelStyle = .roundedBezel
@@ -337,6 +347,59 @@ final class DesktopOverlay: NSObject, NSTextFieldDelegate {
         }
     }
 
+    /// Shows a lightweight click-through visual halo following the real macOS
+    /// cursor while Anees moves, clicks, drags, scrolls, or types on screen.
+    func showLiveCursor(display: CGDirectDisplayID, quartzPoint: CGPoint, clicking: Bool, label: String?) {
+        guard let screen = screen(display) else { return }
+        let bounds = CGDisplayBounds(display)
+        let appKitPoint = CGPoint(x: screen.frame.minX + (quartzPoint.x - bounds.minX),
+                                  y: screen.frame.maxY - (quartzPoint.y - bounds.minY))
+        let panelSize = CGSize(width: 240, height: 84)
+        let origin = CGPoint(x: appKitPoint.x - panelSize.width / 2, y: appKitPoint.y - panelSize.height / 2)
+        let panel: NSPanel
+        let view: LiveCursorView
+        if let existing = cursorOverlay, let existingView = cursorView {
+            panel = existing
+            view = existingView
+            panel.setFrameOrigin(origin)
+        } else {
+            panel = NSPanel(contentRect: CGRect(origin: origin, size: panelSize),
+                            styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+            panel.isReleasedWhenClosed = false
+            panel.hidesOnDeactivate = false
+            panel.ignoresMouseEvents = true
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.hasShadow = false
+            panel.level = .statusBar
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            panel.animationBehavior = .none
+            view = LiveCursorView(frame: CGRect(origin: .zero, size: panelSize))
+            view.setAccessibilityElement(false)
+            panel.contentView = view
+            cursorOverlay = panel
+            cursorView = view
+            panel.orderFrontRegardless()
+        }
+        view.clicking = clicking
+        view.label = String((label ?? "").prefix(36))
+        view.needsDisplay = true
+        cursorExpiry?.cancel()
+        cursorExpiry = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(1300)) } catch { return }
+            self?.clearLiveCursor()
+        }
+    }
+
+    func clearLiveCursor() {
+        cursorExpiry?.cancel()
+        cursorExpiry = nil
+        cursorOverlay?.orderOut(nil)
+        cursorOverlay = nil
+        cursorView = nil
+    }
+
     func clearHighlight() {
         expiry?.cancel()
         expiry = nil
@@ -348,6 +411,7 @@ final class DesktopOverlay: NSObject, NSTextFieldDelegate {
         pending?.cancel()
         pending = nil
         clearHighlight()
+        clearLiveCursor()
         draftApp = nil
         submit = nil
         stop = nil
@@ -490,6 +554,45 @@ private final class DesktopMarker: NSView {
         NSColor.black.withAlphaComponent(0.90).setFill()
         NSBezierPath(roundedRect: box, xRadius: 10, yRadius: 10).fill()
         text.draw(in: box.insetBy(dx: 10, dy: 7))
+    }
+}
+
+private final class LiveCursorView: NSView {
+    var clicking = false
+    var label = ""
+
+    override func draw(_ dirtyRect: NSRect) {
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let outerRadius: CGFloat = clicking ? 22 : 15
+        let outer = NSBezierPath(ovalIn: CGRect(x: center.x - outerRadius, y: center.y - outerRadius,
+                                                width: outerRadius * 2, height: outerRadius * 2))
+        (clicking ? NSColor.systemOrange : NSColor.systemCyan).withAlphaComponent(clicking ? 0.30 : 0.18).setFill()
+        outer.fill()
+        NSColor.black.withAlphaComponent(0.65).setStroke()
+        outer.lineWidth = 4.5
+        outer.stroke()
+        (clicking ? NSColor.systemOrange : NSColor.systemCyan).setStroke()
+        outer.lineWidth = 2.5
+        outer.stroke()
+
+        let dot = NSBezierPath(ovalIn: CGRect(x: center.x - 3.5, y: center.y - 3.5, width: 7, height: 7))
+        (clicking ? NSColor.systemOrange : NSColor.systemCyan).setFill()
+        dot.fill()
+
+        guard !label.isEmpty else { return }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        paragraph.alignment = .center
+        let text = NSAttributedString(string: label, attributes: [
+            .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+            .foregroundColor: NSColor.white,
+            .paragraphStyle: paragraph
+        ])
+        let pillWidth = min(bounds.width - 8, ceil(text.size().width) + 16)
+        let pill = CGRect(x: center.x - pillWidth / 2, y: 4, width: pillWidth, height: 22)
+        NSColor.black.withAlphaComponent(0.84).setFill()
+        NSBezierPath(roundedRect: pill, xRadius: 8, yRadius: 8).fill()
+        text.draw(in: pill.insetBy(dx: 6, dy: 4))
     }
 }
 #endif

@@ -668,10 +668,42 @@ extension VoiceSessionTests {
         XCTAssertEqual(ytSafari.action, .openURL(url: URL(string: "https://www.youtube.com/results?search_query=Qwen4")!, browser: "safari"))
         let gg = try XCTUnwrap(AgentFastPath.parse("Search Google for Apple Silicon"))
         XCTAssertEqual(gg.action, .openURL(url: URL(string: "https://www.google.com/search?q=Apple%20Silicon")!, browser: "chrome"))
-        let site = try XCTUnwrap(AgentFastPath.parse("Open draw.io"))
+        let site = try XCTUnwrap(AgentFastPath.parse("Open draw.io", hasInstalledApp: { _ in false }))
         XCTAssertEqual(site.action, .openURL(url: URL(string: "https://app.diagrams.net/?splash=0")!, browser: "chrome"))
+        let siteWeb = try XCTUnwrap(AgentFastPath.parse("Open draw.io in Chrome", hasInstalledApp: { _ in true }))
+        XCTAssertEqual(siteWeb.action, .openURL(url: URL(string: "https://app.diagrams.net/?splash=0")!, browser: "chrome"))
+        let offlineApp = try XCTUnwrap(AgentFastPath.parse("I need you to open the installed draw.io application.", hasInstalledApp: { $0.lowercased() == "draw.io" }))
+        XCTAssertEqual(offlineApp.action, .openApp(name: "draw.io"))
+        let offlineApp2 = try XCTUnwrap(AgentFastPath.parse("Open the offline application of draw.io", hasInstalledApp: { $0.lowercased() == "draw.io" }))
+        XCTAssertEqual(offlineApp2.action, .openApp(name: "draw.io"))
         XCTAssertNil(AgentFastPath.parse("Open draw.io in Chrome and draw an architecture diagram for an e-commerce app"))
+        XCTAssertNil(AgentFastPath.parse("Open draw.io and draw the pyramids."))
+        XCTAssertNil(AgentFastPath.parse("Open the offline application of draw.io and draw the pyramids."))
         XCTAssertNil(AgentFastPath.parse("Open Terminal"))
+
+        // IQ2 parser resilience: trailing commas, numeric strings, action aliases, offline draw.io shapes
+        let trailing = try XCTUnwrap(AgentStep.parse(#"{"action":"left_click","x":"420","y":"300","thought":"Click canvas",}"#))
+        XCTAssertEqual(trailing.action, .click(x: 420, y: 300, button: .left, clicks: 1))
+        let aliasFinish = try XCTUnwrap(AgentStep.parse(#"{"action":"finish","summary":"All done."}"#))
+        XCTAssertEqual(aliasFinish.action, .done(summary: "All done."))
+        let stringHotkey = try XCTUnwrap(AgentStep.parse(#"{"action":"shortcut","keys":"cmd+l"}"#))
+        XCTAssertEqual(stringHotkey.action, .hotkey(modifiers: ["command"], key: "l"))
+        let shapesStep = try XCTUnwrap(AgentStep.parse(##"{"action":"draw_diagram","app":"draw.io","title":"Pyramids","shapes":[{"id":"p1","kind":"pyramid","label":"Great Pyramid","x":140,"y":220,"width":260,"height":240,"fill":"#ffe6cc","stroke":"#d79b00"},{"id":"p2","kind":"triangle","label":"Khafre","x":360,"y":260,"width":200,"height":200}]}"##))
+        guard case .drawShapes(let sTitle, let shapes, _, let sTarget) = shapesStep.action else {
+            return XCTFail("Expected drawShapes")
+        }
+        XCTAssertEqual(sTitle, "Pyramids")
+        XCTAssertEqual(shapes.count, 2)
+        XCTAssertEqual(sTarget, "draw.io")
+        let shapeXML = DrawIOBuilder.xml(title: sTitle, nodes: [], edges: [], shapes: shapes)
+        XCTAssertTrue(shapeXML.contains("triangle;whiteSpace=wrap;html=1;direction=north;"))
+        XCTAssertTrue(shapeXML.contains("Great Pyramid"))
+
+        XCTAssertTrue(AgentPromptBuilder.isDiagramGoal("Open draw.io and draw the pyramids."))
+        XCTAssertTrue(AgentPromptBuilder.isDiagramGoal("Please draw the pyramids in the opened application of draw.io."))
+        XCTAssertFalse(AgentPromptBuilder.isDiagramGoal("I need you to open the installed draw.io application."))
+        XCTAssertFalse(AgentPromptBuilder.isQuestionGoal("Now the target ab is in the front, so police start drawing the pyramids."))
+        XCTAssertTrue(AgentPromptBuilder.isQuestionGoal("What is on my screen?"))
     }
 
     func testAutonomousAgentMultiStepLoopAndStop() async throws {
@@ -783,6 +815,144 @@ extension VoiceSessionTests {
         XCTAssertEqual(session.lastActionOutcome, .failed(staleMsg))
         // Status must remain set even after hands-free listening resumes so Reveal App / Open Settings stay visible.
         XCTAssertEqual(session.status, staleMsg)
+        session.end()
+    }
+
+    func testAgentRejectsNonJSONThoughtAndPreservesRecentContext() async throws {
+        final class RetryingAgentProvider: NSObject, AneesVoiceProvider {
+            var prompts: [String] = []
+            var responses: [String]
+            init(_ responses: [String]) { self.responses = responses }
+            func unavailableReason(_ model: String, mode: String) -> String? { nil }
+            func generate(_ text: String, model: String, mode: String, prior: Data,
+                          update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                prompts.append(text)
+                let next = responses.isEmpty ? #"{"action":"done","summary":"Done"}"# : responses.removeFirst()
+                update(next)
+                done(Data([1]), nil)
+            }
+            func generateLiveAgent(_ text: String, model: String, mode: String, stamp: String, ocr: String,
+                                   update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                generate(text, model: model, mode: mode, prior: Data(), update: update, done: done)
+            }
+            func generateAgentText(_ text: String, model: String, mode: String,
+                                   update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                generate(text, model: model, mode: mode, prior: Data(), update: update, done: done)
+            }
+            func cancelGeneration() {}
+        }
+
+        let image = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
+            NSColor.white.setFill(); rect.fill(); return true
+        }
+        let cg = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let provider = RetryingAgentProvider([
+            "Thought: This is a finish.",
+            #"{"action":"draw_diagram","app":"draw.io","title":"Pyramids","shapes":[{"id":"p1","kind":"pyramid","label":"Great Pyramid","x":140,"y":220,"width":260,"height":240}]}"#,
+            #"{"action":"done","summary":"Continued drawing in draw.io."}"#
+        ])
+        let session = VoiceSession(provider: provider, model: "qwen.iq2", mode: "Hybrid", close: {})
+        session.muted = true
+        session.startLiveStream = { desk in
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: cg))
+        }
+        var executed: [AgentAction] = []
+        session.executeAgentAction = { action, _, _ in
+            executed.append(action)
+            return "Opened “Pyramids” in draw.io with 1 shapes."
+        }
+        session.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        try await Task.sleep(for: .milliseconds(60))
+
+        // Turn 1: "Thought: This is a finish." must NOT be treated as Verified; it must retry and execute the drawing.
+        session.submitDesktopText("Please draw the pyramids in the opened draw.io application.")
+        for _ in 0..<40 where session.phase != .idle {
+            try await Task.sleep(for: .milliseconds(60))
+        }
+        XCTAssertEqual(executed.count, 1)
+        if case .drawShapes(let title, let shapes, _, let target) = executed[0] {
+            XCTAssertEqual(title, "Pyramids")
+            XCTAssertEqual(shapes.count, 1)
+            XCTAssertEqual(target, "draw.io")
+        } else {
+            XCTFail("Expected drawShapes after retry, got \(executed[0])")
+        }
+        XCTAssertEqual(session.lastActionOutcome, .verified("Opened “Pyramids” in draw.io with 1 shapes."))
+
+        // Turn 2: Follow-up utterance must receive prior goal context.
+        session.submitDesktopText("Now it's on the front and I have clicked it.")
+        for _ in 0..<40 where session.phase != .idle {
+            try await Task.sleep(for: .milliseconds(60))
+        }
+        XCTAssertTrue(provider.prompts.last?.contains("Please draw the pyramids") == true)
+        session.end()
+    }
+
+    func testVisibleMouseTrajectoryFastPathsAndInstantOCRClick() async throws {
+        // Smooth ease-in-out trajectory for visible mouse motion
+        let path = AgentExecutor.mouseTrajectory(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 600, y: 400))
+        XCTAssertGreaterThanOrEqual(path.count, 14)
+        XCTAssertLessThanOrEqual(path.count, 36)
+        XCTAssertEqual(path.last, CGPoint(x: 600, y: 400))
+        XCTAssertGreaterThan(path[0].x, 100)
+        XCTAssertLessThan(path[0].x, 600)
+        // Tiny move snaps directly without redundant steps
+        XCTAssertEqual(AgentExecutor.mouseTrajectory(from: CGPoint(x: 10, y: 10), to: CGPoint(x: 10.5, y: 10.5)),
+                       [CGPoint(x: 10.5, y: 10.5)])
+
+        // Direct mouse/drag/keyboard fast-path commands execute without waiting on LLM inference
+        XCTAssertEqual(AgentFastPath.parse("Move mouse to 500 320")?.action, .move(x: 500, y: 320))
+        XCTAssertEqual(AgentFastPath.parse("Click at 400 300")?.action, .click(x: 400, y: 300, button: .left, clicks: 1))
+        XCTAssertEqual(AgentFastPath.parse("Double click at 420 260")?.action, .click(x: 420, y: 260, button: .left, clicks: 2))
+        XCTAssertEqual(AgentFastPath.parse("Right click at 300 300")?.action, .click(x: 300, y: 300, button: .right, clicks: 1))
+        XCTAssertEqual(AgentFastPath.parse("Drag from 120 220 to 520 420")?.action, .drag(fromX: 120, fromY: 220, toX: 520, toY: 420))
+        XCTAssertEqual(AgentFastPath.parse("Type hello world and press enter")?.action, .type(text: "hello world", submit: true))
+        XCTAssertEqual(AgentFastPath.parse("Press command c")?.action, .hotkey(modifiers: ["command"], key: "c"))
+        XCTAssertEqual(AgentFastPath.parse("Press enter")?.action, .key(name: "return"))
+
+        // Explicit mouse/drag instructions stay in interactive mouse loop instead of XML diagram export
+        XCTAssertFalse(AgentPromptBuilder.isDiagramGoal("Draw a box in draw.io using the mouse"))
+        XCTAssertFalse(AgentPromptBuilder.isDiagramGoal("Drag a triangle onto the draw.io canvas"))
+
+        // Instant OCR click in agent mode resolves a unique visible label without invoking the model
+        final class NeverCalledProvider: NSObject, AneesVoiceProvider {
+            var calls = 0
+            func unavailableReason(_ model: String, mode: String) -> String? { nil }
+            func generate(_ text: String, model: String, mode: String, prior: Data,
+                          update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                calls += 1
+                done(nil, "Should not invoke model for exact OCR click")
+            }
+            func cancelGeneration() {}
+        }
+
+        let image = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
+            NSColor.white.setFill(); rect.fill(); return true
+        }
+        let cg = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let provider = NeverCalledProvider()
+        let session = VoiceSession(provider: provider, model: "qwen.q4", mode: "Hybrid", close: {})
+        session.muted = true
+        session.startLiveStream = { desk in
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: cg),
+                                 labels: [DesktopLabel(text: "Search", x: 350, y: 180)])
+        }
+        var executed: [AgentAction] = []
+        session.executeAgentAction = { action, _, _ in
+            executed.append(action)
+            return action.title
+        }
+        session.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(session.desktop?.liveFrameCount, 1)
+
+        session.submitDesktopText("Click Search")
+        for _ in 0..<30 where session.phase != .idle {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertEqual(provider.calls, 0)
+        XCTAssertEqual(executed, [.click(x: 350, y: 180, button: .left, clicks: 1)])
+        XCTAssertEqual(session.lastActionOutcome?.tag, "Verified")
         session.end()
     }
 }
