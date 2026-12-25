@@ -135,8 +135,8 @@ struct DesktopEvidence {
     }
 
     var compactText: String {
-        let shortLabels = labels.filter { $0.text.count <= 36 }.prefix(24)
-        let visible = shortLabels.map { "[\($0.x),\($0.y)] \($0.text)" }.joined(separator: "\n").prefix(520)
+        let shortLabels = labels.filter { $0.text.count <= 60 }.prefix(36)
+        let visible = shortLabels.map { "[\($0.x),\($0.y)] \($0.text)" }.joined(separator: "\n").prefix(900)
         return "Grid 0-1000:\n" + visible
     }
 }
@@ -153,6 +153,8 @@ final class LiveDesktop: ObservableObject {
     let agentAutoRun: Bool
     @Published private(set) var preview: CGImage?
     @Published private(set) var projectionCount = 0
+    @Published private(set) var liveFrameCount = 0
+    @Published private(set) var liveFPS: Double = 0
     private(set) var newest: DesktopFrame?
     private let provider: AneesVoiceProvider
     private let stream = DesktopStream()
@@ -161,6 +163,8 @@ final class LiveDesktop: ObservableObject {
     private var running = false
     private var processing = false
     private var reserved = false
+    private var lastPreviewUpdate: ContinuousClock.Instant?
+    private var recentFrameInstants: [ContinuousClock.Instant] = []
     private var pump: Task<Void, Never>?
     var onError: ((String) -> Void)?
 
@@ -180,6 +184,7 @@ final class LiveDesktop: ObservableObject {
         newest = frame
         latest = DesktopEvidence(frame: frame, labels: labels, processed: .now, audio: "")
         preview = frame.image
+        liveFrameCount += 1
     }
 
     func waitForFreshFrame(after previousStamp: String?, timeoutMs: Int = 1500) async {
@@ -219,8 +224,16 @@ final class LiveDesktop: ObservableObject {
 
     private func accept(_ image: CGImage, display: CGDirectDisplayID) {
         guard running else { return }
+        let now = ContinuousClock.now
         newest = DesktopFrame(display: display, image: image)
-        if preview == nil { preview = image }
+        liveFrameCount += 1
+        recentFrameInstants.append(now)
+        recentFrameInstants.removeAll { $0.duration(to: now) > .seconds(1) }
+        liveFPS = Double(recentFrameInstants.count)
+        if preview == nil || (lastPreviewUpdate?.duration(to: now) ?? .seconds(1)) >= .milliseconds(90) {
+            preview = image
+            lastPreviewUpdate = now
+        }
     }
 
     private func refresh() async throws {
@@ -239,7 +252,7 @@ final class LiveDesktop: ObservableObject {
         defer { processing = false }
         let visual = self.visual
         let isAgent = self.agentMode
-        let maxArea: Double = isAgent ? 28672.0 : 147456.0
+        let maxArea: Double = isAgent ? 65536.0 : 147456.0
         let (labels, pixels) = try await Task.detached(priority: .userInitiated) {
             (DesktopLabel.read(frame.image, fast: isAgent), visual ? try VoiceScreen.pixels(frame.image, maxArea: maxArea) : nil)
         }.value
@@ -303,6 +316,10 @@ final class LiveDesktop: ObservableObject {
         newest = nil
         latest = nil
         preview = nil
+        liveFrameCount = 0
+        liveFPS = 0
+        lastPreviewUpdate = nil
+        recentFrameInstants.removeAll()
         provider.clearLiveFrames?()
     }
 }

@@ -117,9 +117,15 @@ public struct VoiceView: View {
                     HStack(spacing: 16) {
                         Toggle("Live desktop", isOn: $shareDesktop)
                             .accessibilityIdentifier("voice.desktop")
+                        Toggle("Cursor and keyboard", isOn: Binding(
+                            get: { desktopControls },
+                            set: { enabled in
+                                desktopControls = enabled
+                                if enabled { shareDesktop = true }
+                            }
+                        ))
                         if shareDesktop {
                             Toggle("System audio", isOn: $systemAudio)
-                            Toggle("Cursor and keyboard", isOn: $desktopControls)
                         }
                     }.disabled(session.isEnded || session.busy)
                     if shareDesktop {
@@ -381,15 +387,34 @@ private extension VoiceView {
     var body: some View {
         HStack(spacing: 12) {
             if let image = desktop.preview {
-                Image(decorative: image, scale: 1).resizable().scaledToFit().frame(width: 124, height: 74)
+                ZStack(alignment: .topLeading) {
+                    Image(decorative: image, scale: 1)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 184, height: 108)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.red.opacity(0.6), lineWidth: 1.5))
+                    HStack(spacing: 4) {
+                        Circle().fill(.red).frame(width: 6, height: 6)
+                        Text("LIVE")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.black.opacity(0.75), in: Capsule())
+                    .padding(5)
+                }
             }
             VStack(alignment: .leading, spacing: 4) {
-                Label("Sharing main display", systemImage: "display").font(.headline).foregroundStyle(.red)
-                Text(desktop.visual ? "Qwen vision + OCR" : "Muse · OCR only")
+                Label("Streaming main display", systemImage: "display").font(.headline).foregroundStyle(.red)
+                Text(desktop.visual ? "Qwen vision + OCR · Live stream" : "Muse · OCR only · Live stream")
                 Text((desktop.systemAudio ? "System audio on" : "System audio off") +
                      (desktop.agentMode ? (desktop.agentAutoRun ? " · Qwen Agent (Auto-run)" : " · Qwen Agent (Step review)")
                       : (desktop.controls ? " · Input by approval" : " · View only")))
-                Text(progress ?? (desktop.projectionCount == 0 ? "Preparing live context…" : "Processed views · \(desktop.projectionCount)"))
+                Text(progress ?? (desktop.liveFrameCount == 0
+                                  ? "Connecting live display stream…"
+                                  : "Live · \(desktop.liveFrameCount) frames (\(Int(desktop.liveFPS.rounded())) fps) · \(desktop.projectionCount) analyzed"))
                 if let outcome {
                     Text(outcome.tag)
                         .font(.caption.bold())

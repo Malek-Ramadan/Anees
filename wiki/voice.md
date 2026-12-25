@@ -14,7 +14,7 @@ For editable text, use Dictate, Finish recording, correct the words and click Se
 
 In local Voice, enable Live desktop. Choose Start with keyboard or Start conversation. Allow Screen & System Audio Recording in macOS if prompted. Switch to the window you want to discuss on the main display. Ask “What changed?” or “Where is the search box?” Anees excludes its own windows. Other apps, notifications and private information may be visible. Stop sharing before opening confidential material.
 
-ScreenCaptureKit streams up to five frames per second, at most 1,600 pixels on the long edge. Qwen4 projects sampled views into visual tokens while listening. Qwen answers each live question with greedy decoding over up to two recent views and recognized text. The last view is current. Muse uses recognized text only. Analysis can lag the stream and skip frames. Live turns use fresh screen evidence and do not replay earlier questions.
+ScreenCaptureKit streams continuously at up to ten frames per second, at most 1,600 pixels on the long edge, updating the live preview with a LIVE badge and frame-rate counter in the Voice window and floating bar. Qwen4 projects sampled views into visual tokens while listening (or on demand in agent mode). Qwen answers each live question with greedy decoding and thinking disabled over up to two recent views and recognized text. The last view is current. Muse uses recognized text only. Analysis can lag the stream and skip frames. Live turns use fresh screen evidence and do not replay earlier questions.
 
 ## Type or speak while working in another Mac app
 

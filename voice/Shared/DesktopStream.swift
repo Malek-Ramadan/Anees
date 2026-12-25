@@ -169,7 +169,7 @@ final class DesktopStream: NSObject {
         let config = SCStreamConfiguration()
         config.width = max(1, Int((size.width * factor).rounded()))
         config.height = max(1, Int((size.height * factor).rounded()))
-        config.minimumFrameInterval = CMTime(value: 1, timescale: 5)
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 10)
         config.queueDepth = 3
         config.showsCursor = true
         config.pixelFormat = kCVPixelFormatType_32BGRA
