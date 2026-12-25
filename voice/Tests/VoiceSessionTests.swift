@@ -955,6 +955,45 @@ extension VoiceSessionTests {
         XCTAssertEqual(session.lastActionOutcome?.tag, "Verified")
         session.end()
     }
+
+    func testExcelBuilderSpreadsheetGoalWhatsAppDiagramAndBlindClickGuard() async throws {
+        // 1. ExcelBuilder creates a valid ZIP/.xlsx containing styled XML and live Excel formulas
+        let xlsx = ExcelBuilder.xlsxData(
+            title: "Payroll & Budget",
+            sheetName: "Q1/Payroll:2026",
+            headers: ["Employee", "Hours", "Rate", "Total"],
+            rows: [
+                ["Alice", "40", "50", "=B3*C3"],
+                ["Bob", "35", "60", "=B4*C4"],
+                ["Total", "=SUM(B3:B4)", "", "=SUM(D3:D4)"]
+            ]
+        )
+        // ZIP magic header PK\x03\x04 and End-of-Central-Directory PK\x05\x06
+        XCTAssertEqual(Array(xlsx.prefix(4)), [0x50, 0x4B, 0x03, 0x04])
+        XCTAssertTrue(xlsx.range(of: Data([0x50, 0x4B, 0x05, 0x06])) != nil)
+        let xml = ExcelBuilder.sheetXML(
+            title: "Payroll & Budget",
+            headers: ["Employee", "Hours", "Rate", "Total"],
+            rows: [["Alice", "40", "50", "=B3*C3"], ["Total", "=SUM(B3:B3)", "", "=SUM(D3:D3)"]]
+        )
+        XCTAssertTrue(xml.contains("Payroll &amp; Budget"))
+        XCTAssertTrue(xml.contains("<f>B3*C3</f>"))
+        XCTAssertTrue(xml.contains("<f>SUM(D3:D3)</f>"))
+        XCTAssertTrue(xml.contains("<v>40</v>"))
+        XCTAssertTrue(xml.contains("A1:D1"))
+
+        // 2. AgentStep parses create_spreadsheet and aliases plus draw_diagram with source/target edges
+        let sheetStep = try XCTUnwrap(AgentStep.parse(#"{"action":"create_spreadsheet","title":"Monthly Budget","sheet":"Budget","headers":["Item","Planned","Actual"],"rows":[["Rent",1500,1500],["Total","=SUM(B3:B3)","=SUM(C3:C3)"]]}"#))
+        guard case .createSpreadsheet(let sTitle, let sName, let sHeaders, let sRows) = sheetStep.action else {
+            return XCTFail("Expected createSpreadsheet")
+        }
+        XCTAssertEqual(sTitle, "Monthly Budget")
+        XCTAssertEqual(sName, "Budget")
+        XCTAssertEqual(sHeaders, ["Item", "Planned", "Actual"])
+        XCTAssertEqual(sRows.count, 2)
+        XCTAssertEqual(sRows[0], ["Rent", "1500", "1500"])
+        XCTAssertEqual(sRows[1][1], "=SUM(B3:B3)")
+
         let whatsapp = try XCTUnwrap(AgentStep.parse(#"{"action":"draw_diagram","app":"draw.io","title":"WhatsApp Architecture","nodes":[{"id":"c","name":"Mobile Client","tier":0,"kind":"client"},{"id":"gw","name":"Chat Gateway","tier":1,"kind":"gateway"},{"id":"db","name":"Cassandra","tier":2,"kind":"database"}],"edges":[{"source":"c","target":"gw","text":"WS"},{"source":"gw","target":"db","label":"Write"}]}"#))
         guard case .drawDiagram(let dTitle, let dNodes, let dEdges, _) = whatsapp.action else {
             return XCTFail("Expected drawDiagram")
@@ -963,9 +1002,14 @@ extension VoiceSessionTests {
         XCTAssertEqual(dNodes.count, 3)
         XCTAssertEqual(dEdges.count, 2)
 
+        // 3. Goal classification: Excel templates, WhatsApp architecture, and manual mouse opt-out
+        XCTAssertTrue(AgentPromptBuilder.isSpreadsheetGoal("draw the excel template", frontApp: "Microsoft Excel"))
+        XCTAssertTrue(AgentPromptBuilder.isSpreadsheetGoal("create a payroll template in Excel"))
+        XCTAssertFalse(AgentPromptBuilder.isSpreadsheetGoal("double click on the workbook", frontApp: "Microsoft Excel"))
         XCTAssertTrue(AgentPromptBuilder.isDiagramGoal("draw architecture diagram for whatsapp application", frontApp: "draw.io"))
         XCTAssertTrue(AgentPromptBuilder.isDiagramGoal("I clicked it, now draw architecture diagram for whatsapp"))
         XCTAssertFalse(AgentPromptBuilder.isDiagramGoal("draw a box in draw.io using the mouse"))
+        XCTAssertNil(AgentFastPath.parse("Open Excel and draw the payroll template"))
 
         // 5. Blind clicks returned during fastDiagramStep/fastSpreadsheetStep must be rejected and retried
         final class BlindClickThenDiagramProvider: NSObject, AneesVoiceProvider {

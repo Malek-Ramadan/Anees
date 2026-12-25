@@ -179,6 +179,285 @@ enum DrawIOBuilder {
     }
 }
 
+/// Pure-Swift OOXML `.xlsx` generator for Microsoft Excel templates with
+/// styled title banner, column headers, zebra rows, borders, auto-fit column
+/// widths, numeric cells, and live Excel formulas (`=SUM(...)`, etc.).
+enum ExcelBuilder {
+    private static func esc(_ s: String) -> String {
+        s.replacingOccurrences(of: "&", with: "&amp;")
+         .replacingOccurrences(of: "<", with: "&lt;")
+         .replacingOccurrences(of: ">", with: "&gt;")
+         .replacingOccurrences(of: "\"", with: "&quot;")
+         .replacingOccurrences(of: "'", with: "&apos;")
+    }
+
+    static func columnName(_ zeroBasedIndex: Int) -> String {
+        var n = zeroBasedIndex + 1
+        var out = ""
+        while n > 0 {
+            let rem = (n - 1) % 26
+            out = String(UnicodeScalar(65 + rem)!) + out
+            n = (n - 1) / 26
+        }
+        return out
+    }
+
+    private static func safeSheetName(_ raw: String) -> String {
+        let forbidden = CharacterSet(charactersIn: "[]:*?/\\")
+        let cleaned = raw.components(separatedBy: forbidden).joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = cleaned.isEmpty ? "Sheet1" : cleaned
+        return String(base.prefix(31))
+    }
+
+    private static func isNumeric(_ text: String) -> Bool {
+        guard !text.isEmpty, text.count <= 24 else { return false }
+        if text.hasPrefix("0") && text.count > 1 && !text.hasPrefix("0.") { return false }
+        return Double(text) != nil && text.range(of: #"^-?[0-9]+(?:\.[0-9]+)?$"#, options: .regularExpression) != nil
+    }
+
+    static func sheetXML(title: String, headers: [String], rows: [[String]]) -> String {
+        let colCount = max(1, max(headers.count, rows.map(\.count).max() ?? 1))
+        var maxLens = [Int](repeating: 10, count: colCount)
+        for (idx, h) in headers.prefix(colCount).enumerated() {
+            maxLens[idx] = max(maxLens[idx], h.count + 4)
+        }
+        for row in rows {
+            for (idx, cell) in row.prefix(colCount).enumerated() {
+                let displayLen = cell.hasPrefix("=") ? 12 : cell.count + 3
+                maxLens[idx] = max(maxLens[idx], displayLen)
+            }
+        }
+        let colsXML = (0..<colCount).map { idx in
+            let w = max(12, min(36, maxLens[idx]))
+            return "<col min=\"\(idx + 1)\" max=\"\(idx + 1)\" width=\"\(w)\" customWidth=\"1\"/>"
+        }.joined()
+
+        var sheetRows = [String]()
+        let cleanTitle = title.isEmpty ? "Workbook Template" : title
+        // Row 1: Styled Title Banner
+        var bannerCells = "<c r=\"A1\" t=\"inlineStr\" s=\"1\"><is><t>\(esc(cleanTitle))</t></is></c>"
+        if colCount > 1 {
+            for c in 1..<colCount {
+                bannerCells += "<c r=\"\(columnName(c))1\" s=\"1\"/>"
+            }
+        }
+        sheetRows.append("<row r=\"1\" ht=\"28\" customHeight=\"1\">\(bannerCells)</row>")
+
+        // Row 2: Styled Column Headers
+        let headerRowIndex = 2
+        var headerCells = ""
+        for c in 0..<colCount {
+            let text = c < headers.count ? headers[c] : "Column \(c + 1)"
+            headerCells += "<c r=\"\(columnName(c))\(headerRowIndex)\" t=\"inlineStr\" s=\"2\"><is><t>\(esc(text))</t></is></c>"
+        }
+        sheetRows.append("<row r=\"\(headerRowIndex)\" ht=\"22\" customHeight=\"1\">\(headerCells)</row>")
+
+        // Rows 3+: Data & Formula Rows
+        for (rIdx, row) in rows.enumerated() {
+            let excelRow = headerRowIndex + 1 + rIdx
+            let firstLower = (row.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let isTotalRow = firstLower.hasPrefix("total") || firstLower.hasPrefix("summary") ||
+                firstLower.hasPrefix("grand total") || (rIdx == rows.count - 1 && row.contains { $0.trimmingCharacters(in: .whitespaces).uppercased().hasPrefix("=SUM(") })
+            let styleID = isTotalRow ? 5 : (rIdx % 2 == 0 ? 3 : 4)
+            var cells = ""
+            for c in 0..<colCount {
+                let raw = c < row.count ? row[c].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+                let ref = "\(columnName(c))\(excelRow)"
+                if raw.isEmpty {
+                    cells += "<c r=\"\(ref)\" s=\"\(styleID)\"/>"
+                } else if raw.hasPrefix("=") && raw.count > 1 {
+                    let formula = String(raw.dropFirst())
+                    cells += "<c r=\"\(ref)\" s=\"\(styleID)\"><f>\(esc(formula))</f></c>"
+                } else if isNumeric(raw) {
+                    cells += "<c r=\"\(ref)\" s=\"\(styleID)\"><v>\(raw)</v></c>"
+                } else {
+                    cells += "<c r=\"\(ref)\" t=\"inlineStr\" s=\"\(styleID)\"><is><t>\(esc(raw))</t></is></c>"
+                }
+            }
+            sheetRows.append("<row r=\"\(excelRow)\" ht=\"20\" customHeight=\"1\">\(cells)</row>")
+        }
+
+        let mergeXML = colCount > 1
+            ? "<mergeCells count=\"1\"><mergeCell ref=\"A1:\(columnName(colCount - 1))1\"/></mergeCells>"
+            : ""
+        return """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+            <cols>\(colsXML)</cols>
+            <sheetData>\(sheetRows.joined())</sheetData>
+            \(mergeXML)
+            </worksheet>
+            """
+    }
+
+    static func xlsxData(title: String, sheetName: String, headers: [String], rows: [[String]]) -> Data {
+        let safeSheet = esc(safeSheetName(sheetName))
+        let contentTypes = """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+            <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+            <Default Extension="xml" ContentType="application/xml"/>
+            <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+            <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+            <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+            </Types>
+            """
+        let rootRels = """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+            </Relationships>
+            """
+        let workbook = """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+            <sheets><sheet name="\(safeSheet)" sheetId="1" r:id="rId1"/></sheets>
+            </workbook>
+            """
+        let workbookRels = """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+            <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+            </Relationships>
+            """
+        let styles = """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+            <fonts count="4">
+            <font><sz val="11"/><color rgb="FF1F1F1F"/><name val="Calibri"/></font>
+            <font><b/><sz val="14"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>
+            <font><b/><sz val="11"/><color rgb="FF1F4E78"/><name val="Calibri"/></font>
+            <font><b/><sz val="11"/><color rgb="FF1F1F1F"/><name val="Calibri"/></font>
+            </fonts>
+            <fills count="6">
+            <fill><patternFill patternType="none"/></fill>
+            <fill><patternFill patternType="gray125"/></fill>
+            <fill><patternFill patternType="solid"><fgColor rgb="FF1F4E78"/><bgColor indexed="64"/></patternFill></fill>
+            <fill><patternFill patternType="solid"><fgColor rgb="FFD9E1F2"/><bgColor indexed="64"/></patternFill></fill>
+            <fill><patternFill patternType="solid"><fgColor rgb="FFF2F6FC"/><bgColor indexed="64"/></patternFill></fill>
+            <fill><patternFill patternType="solid"><fgColor rgb="FFE2EFDA"/><bgColor indexed="64"/></patternFill></fill>
+            </fills>
+            <borders count="3">
+            <border><left/><right/><top/><bottom/><diagonal/></border>
+            <border><left style="thin"><color rgb="FFBFBFBF"/></left><right style="thin"><color rgb="FFBFBFBF"/></right><top style="thin"><color rgb="FFBFBFBF"/></top><bottom style="thin"><color rgb="FFBFBFBF"/></bottom><diagonal/></border>
+            <border><left style="thin"><color rgb="FFBFBFBF"/></left><right style="thin"><color rgb="FFBFBFBF"/></right><top style="thin"><color rgb="FF1F4E78"/></top><bottom style="double"><color rgb="FF1F4E78"/></bottom><diagonal/></border>
+            </borders>
+            <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+            <cellXfs count="6">
+            <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+            <xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+            <xf numFmtId="0" fontId="2" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+            <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>
+            <xf numFmtId="0" fontId="0" fillId="4" borderId="1" xfId="0" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>
+            <xf numFmtId="0" fontId="3" fillId="5" borderId="2" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>
+            </cellXfs>
+            </styleSheet>
+            """
+        let sheet = sheetXML(title: title, headers: headers, rows: rows)
+        return zipArchive([
+            ("[Content_Types].xml", Data(contentTypes.utf8)),
+            ("_rels/.rels", Data(rootRels.utf8)),
+            ("xl/workbook.xml", Data(workbook.utf8)),
+            ("xl/_rels/workbook.xml.rels", Data(workbookRels.utf8)),
+            ("xl/styles.xml", Data(styles.utf8)),
+            ("xl/worksheets/sheet1.xml", Data(sheet.utf8))
+        ])
+    }
+
+    static func writeFile(title: String, sheetName: String, headers: [String], rows: [[String]]) throws -> URL {
+        let data = xlsxData(title: title, sheetName: sheetName, headers: headers, rows: rows)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("AneesSpreadsheets", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let slug = title.lowercased()
+            .replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        let base = slug.isEmpty ? "template" : String(slug.prefix(40))
+        let fileURL = dir.appendingPathComponent("\(base)-\(Int(Date().timeIntervalSince1970)).xlsx")
+        try data.write(to: fileURL, options: .atomic)
+        return fileURL
+    }
+
+    private static func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in data {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB8_8320 : (crc >> 1)
+            }
+        }
+        return ~crc
+    }
+
+    private static func appendLE16(_ value: UInt16, to data: inout Data) {
+        var v = value.littleEndian
+        withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+    }
+
+    private static func appendLE32(_ value: UInt32, to data: inout Data) {
+        var v = value.littleEndian
+        withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+    }
+
+    private static func zipArchive(_ entries: [(String, Data)]) -> Data {
+        var archive = Data()
+        var central = Data()
+        for (name, content) in entries {
+            let nameData = Data(name.utf8)
+            let crc = crc32(content)
+            let size = UInt32(content.count)
+            let offset = UInt32(archive.count)
+            // Local file header (STORE method 0)
+            appendLE32(0x0403_4B50, to: &archive)
+            appendLE16(20, to: &archive)
+            appendLE16(0, to: &archive)
+            appendLE16(0, to: &archive)
+            appendLE16(0, to: &archive)
+            appendLE16(0, to: &archive)
+            appendLE32(crc, to: &archive)
+            appendLE32(size, to: &archive)
+            appendLE32(size, to: &archive)
+            appendLE16(UInt16(nameData.count), to: &archive)
+            appendLE16(0, to: &archive)
+            archive.append(nameData)
+            archive.append(content)
+            // Central directory header
+            appendLE32(0x0201_4B50, to: &central)
+            appendLE16(20, to: &central)
+            appendLE16(20, to: &central)
+            appendLE16(0, to: &central)
+            appendLE16(0, to: &central)
+            appendLE16(0, to: &central)
+            appendLE16(0, to: &central)
+            appendLE32(crc, to: &central)
+            appendLE32(size, to: &central)
+            appendLE32(size, to: &central)
+            appendLE16(UInt16(nameData.count), to: &central)
+            appendLE16(0, to: &central)
+            appendLE16(0, to: &central)
+            appendLE16(0, to: &central)
+            appendLE16(0, to: &central)
+            appendLE32(0, to: &central)
+            appendLE32(offset, to: &central)
+            central.append(nameData)
+        }
+        let centralOffset = UInt32(archive.count)
+        let centralSize = UInt32(central.count)
+        archive.append(central)
+        // End of central directory record
+        appendLE32(0x0605_4B50, to: &archive)
+        appendLE16(0, to: &archive)
+        appendLE16(0, to: &archive)
+        appendLE16(UInt16(entries.count), to: &archive)
+        appendLE16(UInt16(entries.count), to: &archive)
+        appendLE32(centralSize, to: &archive)
+        appendLE32(centralOffset, to: &archive)
+        appendLE16(0, to: &archive)
+        return archive
+    }
+}
+
 /// Closed, strictly validated desktop actions proposed one step at a time by
 /// the local vision model during an explicit live desktop agent session.
 enum AgentAction: Equatable {
@@ -186,6 +465,7 @@ enum AgentAction: Equatable {
     case openApp(name: String)
     case drawDiagram(title: String, nodes: [DiagramNode], edges: [DiagramEdge], browser: String?)
     case drawShapes(title: String, shapes: [DiagramShape], edges: [DiagramEdge], target: String?)
+    case createSpreadsheet(title: String, sheetName: String, headers: [String], rows: [[String]])
     case click(x: Int, y: Int, button: AgentMouseButton, clicks: Int)
     case move(x: Int, y: Int)
     case drag(fromX: Int, fromY: Int, toX: Int, toY: Int)
@@ -211,6 +491,8 @@ enum AgentAction: Equatable {
         case .drawShapes(let title, let shapes, _, let target):
             let dest = (target == nil || target == "draw.io") ? "draw.io" : "draw.io (\(target!.capitalized))"
             return "Draw “\(title)” (\(shapes.count) shapes) in \(dest)"
+        case .createSpreadsheet(let title, _, let headers, let rows):
+            return "Create Excel template “\(title)” (\(headers.count) columns, \(rows.count) rows)"
         case .click(let x, let y, let button, let clicks):
             let kind = button == .right ? "Right-click" : (clicks == 2 ? "Double-click" : "Click")
             return "\(kind) at (\(x), \(y))"
@@ -307,7 +589,7 @@ struct AgentStep: Equatable {
 
     /// Extract and validate a single JSON action object from model output.
     static func parse(_ raw: String) -> AgentStep? {
-        guard raw.utf8.count <= 8192, let extracted = extractJSONObject(raw) else { return nil }
+        guard raw.utf8.count <= 16384, let extracted = extractJSONObject(raw) else { return nil }
         let cleaned = extracted.replacingOccurrences(of: #",\s*([}\]])"#, with: "$1", options: .regularExpression)
         guard let data = cleaned.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -320,6 +602,8 @@ struct AgentStep: Equatable {
         case "press", "press_key": rawKind = "key"
         case "shortcut", "key_combo", "combo": rawKind = "hotkey"
         case "input", "write", "enter_text": rawKind = "type"
+        case "create_excel", "draw_excel", "build_spreadsheet", "make_spreadsheet", "excel_template", "create_table":
+            rawKind = "create_spreadsheet"
         case "open": rawKind = object["url"] != nil ? "open_url" : "open_app"
         default: rawKind = rawAction
         }
@@ -435,6 +719,26 @@ struct AgentStep: Equatable {
             } else {
                 return nil
             }
+        case "create_spreadsheet":
+            func stringifyCell(_ value: Any) -> String {
+                if let str = value as? String { return String(str.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120)) }
+                if let num = value as? NSNumber {
+                    if CFGetTypeID(num) == CFBooleanGetTypeID() { return num.boolValue ? "TRUE" : "FALSE" }
+                    return num.stringValue
+                }
+                return ""
+            }
+            let title = ((object["title"] as? String) ?? "Excel Template").trimmingCharacters(in: .whitespacesAndNewlines)
+            let sheetName = ((object["sheet"] as? String ?? object["sheet_name"] as? String) ?? "Template")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawHeaders = (object["headers"] as? [Any]) ?? (object["columns"] as? [Any]) ?? []
+            let headers = rawHeaders.prefix(16).map(stringifyCell).filter { !$0.isEmpty }
+            let rawRows = (object["rows"] as? [[Any]]) ?? (object["data"] as? [[Any]]) ?? []
+            let rows = rawRows.prefix(60).map { row in row.prefix(16).map(stringifyCell) }
+            guard !headers.isEmpty else { return nil }
+            action = .createSpreadsheet(title: String(title.prefix(80)),
+                                        sheetName: String(sheetName.prefix(31)),
+                                        headers: headers, rows: rows)
         case "click", "double_click", "right_click":
             guard let x = coord("x"), let y = coord("y") else { return nil }
             let button: AgentMouseButton = (rawKind == "right_click" || (object["button"] as? String)?.lowercased() == "right") ? .right : .left
@@ -607,8 +911,8 @@ enum AgentFastPath {
         guard !text.isEmpty else { return nil }
         let lower = text.lowercased()
 
-        // Never fast-path multi-step diagram creation — let Qwen design the diagram.
-        if AgentPromptBuilder.isDiagramGoal(text) { return nil }
+        // Never fast-path multi-step diagram or spreadsheet template creation — let Qwen design them.
+        if AgentPromptBuilder.isDiagramGoal(text) || AgentPromptBuilder.isSpreadsheetGoal(text) { return nil }
 
         // Detect optional browser preference ("in chrome", "in safari", etc.).
         var browser = "chrome"
@@ -822,6 +1126,24 @@ enum AgentPromptBuilder {
         return false
     }
 
+    static func isSpreadsheetGoal(_ goal: String, frontApp: String = "", visibleApp: String? = nil) -> Bool {
+        let lower = goal.lowercased()
+        if wantsManualMouseControl(lower) { return false }
+        if lower.range(of: #"\b(?:click|double[- ]?click|type)\s+(?:in|on|into)?\s*(?:cell|workbook)\b"#, options: .regularExpression) != nil {
+            return false
+        }
+        let mentionsExcel = lower.contains("excel") || lower.contains("spreadsheet") || lower.contains("workbook") || lower.contains("xlsx")
+        let excelActive = [frontApp, visibleApp ?? ""].contains {
+            let app = $0.lowercased()
+            return app.contains("excel") || app.contains("numbers")
+        }
+        let wantsTemplate = lower.contains("template") || lower.contains("spreadsheet") || lower.contains("table") ||
+            lower.contains("payroll") || lower.contains("budget") || lower.contains("invoice") ||
+            lower.contains("tracker") || lower.contains("schedule") || lower.contains("sheet") ||
+            lower.contains("report") || lower.contains("expense") || lower.contains("inventory")
+        let hasCreateVerb = lower.range(of: #"\b(draw|drawing|create|design|build|make|generate|fill|populate|prepare|format)\b"#, options: .regularExpression) != nil
+        if mentionsExcel && hasCreateVerb && (wantsTemplate || lower.contains("workbook")) { return true }
+        if excelActive && hasCreateVerb && wantsTemplate { return true }
         return false
     }
 
@@ -865,6 +1187,17 @@ enum AgentPromptBuilder {
             lines.append("Done:\n" + history.suffix(6).joined(separator: "\n"))
         }
         let noRealStepYet = !history.contains(where: { !$0.contains("invalid reply") })
+        if isSpreadsheetGoal(goal, frontApp: frontApp, visibleApp: visibleApp) && noRealStepYet {
+            lines.append("""
+                Return ONLY ONE create_spreadsheet JSON object (start with { and end with }) to build this formatted Excel workbook directly. Do NOT output click, move, or type.
+                Include a clear title, short sheet name, 4-8 descriptive headers, 5-10 realistic template rows, and live Excel formulas (starting with =) such as =SUM(...) or row calculations:
+                {"action":"create_spreadsheet","title":"Monthly Budget Template","sheet":"Budget","headers":["Category","Planned","Actual","Variance"],"rows":[["Housing",1500,1500,"=B3-C3"],["Groceries",500,460,"=B4-C4"],["Utilities",200,185,"=B5-C5"],["Total","=SUM(B3:B5)","=SUM(C3:C5)","=SUM(D3:D5)"]]}
+                Note: Row 1 is the merged title banner, Row 2 is the headers, so data rows start at Row 3!
+                Output ONLY valid JSON starting with {.
+                """)
+            return lines.joined(separator: "\n")
+        }
+        if isDiagramGoal(goal, frontApp: frontApp, visibleApp: visibleApp) && noRealStepYet {
             let targetApp = (preferOfflineDrawIO && !wantsWebDrawIO(goal)) ? "draw.io" : "chrome"
             let targetDesc = targetApp == "draw.io" ? "the offline draw.io app" : "draw.io in Chrome"
             lines.append("""
@@ -883,6 +1216,7 @@ enum AgentPromptBuilder {
             {"action":"open_app","app":"draw.io"}
             {"action":"open_url","url":"https://...","app":"chrome"}
             {"action":"draw_diagram","app":"draw.io","title":"...","nodes":[{"id":"a","label":"Client","tier":0,"kind":"client"}],"edges":[]}
+            {"action":"create_spreadsheet","title":"...","sheet":"Template","headers":["Col1","Col2"],"rows":[["Row1",100]]}
             {"action":"move","x":500,"y":300}
             {"action":"click","x":500,"y":300}
             {"action":"double_click","x":500,"y":300}
@@ -921,6 +1255,8 @@ enum AgentExecutor {
             return try await openDrawIO(title: title, nodes: nodes, edges: edges, shapes: [], target: browser)
         case .drawShapes(let title, let shapes, let edges, let target):
             return try await openDrawIO(title: title, nodes: [], edges: edges, shapes: shapes, target: target)
+        case .createSpreadsheet(let title, let sheetName, let headers, let rows):
+            return try await openExcel(title: title, sheetName: sheetName, headers: headers, rows: rows)
         case .wait(let ms):
             try await Task.sleep(for: .milliseconds(ms))
             return "Waited \(ms) ms."
@@ -960,6 +1296,30 @@ enum AgentExecutor {
         let count = shapes.isEmpty ? nodes.count : shapes.count
         let unit = shapes.isEmpty ? "components" : "shapes"
         return "Opened “\(title)” in draw.io with \(count) \(unit) and \(edges.count) connections."
+    }
+
+    private static func openExcel(title: String, sheetName: String, headers: [String], rows: [[String]]) async throws -> String {
+        let fileURL = try ExcelBuilder.writeFile(title: title, sheetName: sheetName, headers: headers, rows: rows)
+        let workspace = NSWorkspace.shared
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        if let excelApp = workspace.urlForApplication(withBundleIdentifier: "com.microsoft.Excel")
+            ?? workspace.urlForApplication(withBundleIdentifier: "com.apple.iWork.Numbers") {
+            let launched = try await workspace.open([fileURL], withApplicationAt: excelApp, configuration: config)
+            launched.activate()
+            for _ in 0..<30 where NSWorkspace.shared.frontmostApplication?.processIdentifier != launched.processIdentifier {
+                try await Task.sleep(for: .milliseconds(80))
+            }
+            let appLabel = excelApp.deletingPathExtension().lastPathComponent
+            return "Created “\(title)” in \(appLabel) with \(headers.count) columns and \(rows.count) rows."
+        }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            workspace.open(fileURL, configuration: config) { _, error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume() }
+            }
+        }
+        return "Created Excel template “\(title)” with \(headers.count) columns and \(rows.count) rows."
     }
 
     nonisolated static func normalizeAppName(_ rawName: String) -> String {

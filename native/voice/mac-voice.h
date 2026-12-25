@@ -262,7 +262,7 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
                 Engine::checkPreload(c,true);
                 if(stopped()) throw Cancelled();
                 Options o;
-                o.ctx=4096; o.limit=agent?512:192; o.thinking=false; o.forbidThinking=true;
+                o.ctx=4096; o.limit=agent?1024:192; o.thinking=false; o.forbidThinking=true;
                 o.keepWarm=true; o.timings=false; o.spare=true; o.seed=std::random_device{}();
                 o.greedy = (stamp != nil || agent); // Keep live descriptions and action proposals reproducible.
                 ChatSession *session=nullptr;

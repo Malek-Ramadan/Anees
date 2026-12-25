@@ -665,10 +665,15 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     let openApps = AgentExecutor.openRegularAppNames()
                     let noRealStepYet = !history.contains(where: { !$0.contains("invalid reply") })
                     let fastDiagramStep = AgentPromptBuilder.isDiagramGoal(goal, frontApp: frontApp, visibleApp: visibleApp) && noRealStepYet
+                    let fastSpreadsheetStep = !fastDiagramStep &&
+                        AgentPromptBuilder.isSpreadsheetGoal(goal, frontApp: frontApp, visibleApp: visibleApp) && noRealStepYet
+                    let fastStructuredStep = fastDiagramStep || fastSpreadsheetStep
                     let evidence: DesktopEvidence?
-                    if fastDiagramStep {
+                    if fastStructuredStep {
                         evidence = nil
-                        self.agentProgress = "Step \(stepNum) · Qwen is designing your draw.io drawing…"
+                        self.agentProgress = fastSpreadsheetStep
+                            ? "Step \(stepNum) · Designing Excel template…"
+                            : "Step \(stepNum) · Designing draw.io diagram…"
                     } else {
                         self.agentProgress = "Step \(stepNum)/\(maxSteps) · Capturing screen…"
                         self.phase = .readingScreen
@@ -683,9 +688,11 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                                            step: stepNum, maxSteps: maxSteps,
                                                            history: history,
                                                            preferOfflineDrawIO: preferOfflineDrawIO)
-                    self.agentProgress = fastDiagramStep
-                        ? "Step \(stepNum) · Qwen is building the draw.io drawing…"
-                        : "Step \(stepNum)/\(maxSteps) · Planning next action…"
+                    self.agentProgress = fastSpreadsheetStep
+                        ? "Step \(stepNum) · Building Excel template…"
+                        : (fastDiagramStep
+                            ? "Step \(stepNum) · Building draw.io diagram…"
+                            : "Step \(stepNum)/\(maxSteps) · Planning next action…")
                     self.phase = .proposing
                     self.updateBar()
 
@@ -698,7 +705,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             continuation.resume(with: result)
                         }
                         let onChunk: (String) -> Void = { [weak self] chunk in
-                            if buffer.utf8.count <= 8192 { buffer += chunk }
+                            if buffer.utf8.count <= 16384 { buffer += chunk }
                             Task { @MainActor [weak self] in
                                 guard let self, self.epoch == turn, self.phase == .proposing else { return }
                                 self.agentProgress = "Step \(stepNum)/\(maxSteps) · Qwen planning (\(buffer.count) chars)…"
@@ -710,7 +717,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             else if ids == nil { finishOnce(.failure(ScreenFailure(message: "Stopped."))) }
                             else { finishOnce(.success(buffer)) }
                         }
-                        if fastDiagramStep {
+                        if fastStructuredStep {
                             if let runAgentText = provider.generateAgentText {
                                 runAgentText(prompt, self.selection, self.mode, onChunk, onDone)
                             } else {
@@ -762,6 +769,14 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         self.agentProgress = nil
                         self.finishInput(question, turn: turn)
                         return
+                    case .click, .move, .drag, .scroll:
+                        // On a text-only diagram/spreadsheet generation step (no screenshot sent),
+                        // reject blind coordinate actions once and ask for the structured payload.
+                        if fastStructuredStep && !history.contains(where: { $0.contains("structured payload") }) {
+                            let expected = fastSpreadsheetStep ? "create_spreadsheet" : "draw_diagram"
+                            history.append("Step \(stepNum): invalid reply (structured payload required; do NOT click/move/drag) — return ONLY ONE \(expected) JSON object.")
+                            continue
+                        }
                     default:
                         break
                     }
@@ -819,7 +834,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
                     if case .annotate = step.action {} else { self.overlay.clearHighlight() }
                     switch step.action {
-                    case .drawDiagram, .drawShapes:
+                    case .drawDiagram, .drawShapes, .createSpreadsheet:
                         self.recordAgentContext(goal: goal, outcome: result)
                         self.agentProgress = nil
                         self.finishOutcome(.verified(result), turn: turn)
