@@ -6,7 +6,7 @@ In either Mac app, open Voice and select an installed local model. Click Start c
 
 ## Record and speak on the Mac
 
-Speech defaults to English for conversation. Arabic is also available. Both use a shorter Whisper window for brief speech and show provisional captions on longer turns. Auto detects the language and can take longer. The Mac streams microphone samples to a local worker. Silero detects about half a second of quiet. Only a final transcript can start a turn. Keep questions under 29 seconds. Silent windows restart automatically. Anees can speak complete sentences during generation. Use Interrupt and listen or Mute. Listening pauses during replies. Talking over the system voice does not interrupt it automatically.
+Speech defaults to English for conversation. Arabic is also available. Both use a shorter Whisper window for brief speech and show provisional captions on longer turns. Auto detects the language and can take longer. The Mac streams microphone samples to a local worker every 25 ms. Silero detects about 0.38 seconds of quiet. Only a final transcript can start a turn. Keep questions under 29 seconds. Silent windows restart automatically. Anees pre-warms the selected local model when a session starts, disables thinking completely for instant responses, and speaks complete sentences or long opening clauses during generation. Use Interrupt and listen or Mute. Listening pauses during replies. Talking over the system voice does not interrupt it automatically.
 
 For editable text, use Dictate, Finish recording, correct the words and click Send. Dictate uses automatic language detection. A stalled final transcription resets the worker after 15 seconds.
 

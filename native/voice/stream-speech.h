@@ -246,7 +246,7 @@ struct SpeechStream {
                     nextPreview=through+rate*3/2;
                     if(turn.automatic) update(turn,@"onset");
                 }
-                if(turn.automatic && onset && voiced>=5 && negative>=15){
+                if(turn.automatic && onset && voiced>=5 && negative>=12){
                     end=done+(i+1)*frame;
                     update(turn,@"endpoint");
                     break;

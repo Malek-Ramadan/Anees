@@ -320,8 +320,8 @@ final class VoiceAudio: VoiceRecorder {
                 }
                 try engine.start()
                 timer = Task { [weak self] in
-                    for _ in 0..<580 {
-                        do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return }
+                    for _ in 0..<1160 {
+                        do { try await Task.sleep(nanoseconds: 25_000_000) } catch { return }
                         guard let self, self.token == id, self.capture != nil else { return }
                         self.stream?.pump()
                     }

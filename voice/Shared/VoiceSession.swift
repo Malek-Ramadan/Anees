@@ -32,6 +32,7 @@ import SwiftUI
     @objc optional func generateAgentText(_ text: String, model: String, mode: String,
                                           update: @escaping (String) -> Void,
                                           done: @escaping (Data?, String?) -> Void)
+    @objc optional func warmModel(_ model: String, mode: String)
     #endif
     func cancelGeneration()
 }
@@ -65,11 +66,18 @@ struct SpokenReply {
 
     mutating func append(_ piece: String) -> String? {
         pending += piece
-        guard !pending.contains("\u{60}"),
-              let boundary = pending.range(of: #"[.!?؟。][\s\n]+"#, options: .regularExpression) else { return nil }
-        let complete = String(pending[..<boundary.upperBound])
-        pending.removeSubrange(..<boundary.upperBound)
-        return complete
+        guard !pending.contains("\u{60}") else { return nil }
+        if let boundary = pending.range(of: #"[.!?؟。][\s\n]+"#, options: .regularExpression) {
+            let complete = String(pending[..<boundary.upperBound])
+            pending.removeSubrange(..<boundary.upperBound)
+            return complete
+        }
+        if pending.count >= 55, let clause = pending.range(of: #"[,;:،؛][\s\n]+"#, options: .regularExpression) {
+            let complete = String(pending[..<clause.upperBound])
+            pending.removeSubrange(..<clause.upperBound)
+            return complete
+        }
+        return nil
     }
 }
 
@@ -298,6 +306,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
         microphoneEnabled = !typedOnly
         handsFree = true
         #if os(macOS)
+        provider?.warmModel?(selection, mode: mode)
         if shareDesktop, let provider {
             beginDesktop(provider, includeAudio: includeAudio, controls: controls,
                          agentMode: controls && agentMode, agentAutoRun: controls && agentMode && agentAutoRun)
@@ -344,6 +353,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
         #endif
         caption = ""
         #if os(macOS)
+        provider?.warmModel?(selection, mode: mode)
         if let microphone = audio as? VoiceAudio {
             microphone.language = speechLanguage
             microphone.onCaption = { [weak self] text in
