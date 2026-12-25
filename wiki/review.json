@@ -81,7 +81,7 @@
   },
   "inputs": {
     "chapter": "de50c3576d16809617c8c950f93037f97c6d9776aafa79014e33bacc4e9c6a59",
-    "review": "Aligned sanitizeFilename test assertion with trimmed stem output",
+    "review": "Switched PDF export to direct CoreGraphics multi-page layout with 54pt margins and page footers",
     "sources": {
       "download-speech.sh": "e4668b5ef0d1e48f3496f493f3b374ac51967c42e3bd20f70f4ee5fc3060a487",
       "download-vision.sh": "756db7876ac430ac516d2fc1f449585ffe8befdde2bd0b70add198ba96bb8474",
@@ -91,11 +91,11 @@
       "native/attachment-ui.h": "4915e991d50143b72a509a9c5662c3667c6d823aab6648b17acc421a445bb704",
       "native/attachments.h": "01abaa152ce5f0effe103a43face7573deaa41be3d34b56fa2ef991b74603b5e",
       "native/build-speech.sh": "b39356d2832f34f4de698bc524b7fdb10e34a3e9c8bd5240a8081b0fe8829344",
-      "native/file-export.h": "4295ebe9adb1de308086870935d7120b6b62f0470c814e5703f1a0e6522f107e",
+      "native/file-export.h": "5f3dca2850b956ba943bd9ab0cc4ec0d1e815dd798acb47b92f6201a285117a5",
       "native/speech-client.h": "c30ec472c1e83b8f542c67fd20a4fa57d84b68c1c9e85b18d7af75dd0f5a21dd",
       "native/speech.mm": "211ee0b69bd201fb0042e848cd552b8d31a2011adced67961a2382dcc6e33af9",
       "native/test-attachments.h": "cda8e88ef4de2767719fb0fb6c7c8451e56e6bff259788b732aadb7e42e7476b",
-      "native/test-export.h": "4ca0d7ec1435951a6d71df52845d0def8af519a627a8c0915c1ebc0c40955557",
+      "native/test-export.h": "601b4fe63e27646a823ac14cce4dbbcccdcdf39955e684ed5ae6d5a4c45ef9e1",
       "native/test-speech.sh": "60136239ca4ec7013bd8e071b8741f67981839c912a38431c4c3c533c7a50f84",
       "native/test-web-fetch.mm": "35a20d37dbecc2773b0b49e254f4f851eb6e185285460e18551954d868f3f3be",
       "native/test-web-plan.mm": "bce5598b82a3167103a3476c2745a334f5b47d9550c1558b42a517ee3a8299a1",

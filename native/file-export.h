@@ -55,24 +55,6 @@ void archive_entry_free(archive_entry *);
 @implementation AneesGeneratedFile
 @end
 
-@interface AneesPrintTextView : NSTextView
-@property(nonatomic) NSInteger currentPageNumber;
-@end
-@implementation AneesPrintTextView
-- (void)drawPageBorderWithSize:(NSSize)borderSize {
-    NSInteger page=NSPrintOperation.currentOperation.currentPage;
-    if(page<=0) page=++self.currentPageNumber;
-    NSString *footer=[NSString stringWithFormat:@"Page %ld",(long)page];
-    NSDictionary *attrs=@{
-        NSFontAttributeName:[NSFont systemFontOfSize:9 weight:NSFontWeightRegular],
-        NSForegroundColorAttributeName:[NSColor colorWithSRGBRed:.42 green:.45 blue:.50 alpha:1]
-    };
-    NSSize size=[footer sizeWithAttributes:attrs];
-    NSPoint pt=NSMakePoint((borderSize.width-size.width)*0.5, 22);
-    [footer drawAtPoint:pt withAttributes:attrs];
-}
-@end
-
 namespace qexport {
 constexpr NSUInteger maxFilesPerTurn=8;
 constexpr NSUInteger maxContentChars=500000;
@@ -617,41 +599,80 @@ static inline NSData *runOnMain(NSData *(^work)(void)) {
 static inline NSData *buildPDF(NSString *markdown) {
     return runOnMain(^NSData *{
         NSAttributedString *rich=renderPrintAttributed(markdown);
-        const CGFloat pageW=612, pageH=792, margin=50, contentW=pageW-2*margin;
-        AneesPrintTextView *tv=[[AneesPrintTextView alloc] initWithFrame:NSMakeRect(0,0,contentW,pageH-2*margin)];
-        tv.appearance=[NSAppearance appearanceNamed:NSAppearanceNameAqua];
-        tv.drawsBackground=YES;
-        tv.backgroundColor=NSColor.whiteColor;
-        tv.textContainerInset=NSMakeSize(0,0);
-        tv.textContainer.lineFragmentPadding=0;
-        tv.textContainer.containerSize=NSMakeSize(contentW,CGFLOAT_MAX);
-        tv.textContainer.widthTracksTextView=YES;
-        tv.verticallyResizable=YES;
-        tv.horizontallyResizable=NO;
-        [tv.textStorage setAttributedString:rich];
-        [tv.layoutManager ensureLayoutForTextContainer:tv.textContainer];
-        NSRect used=[tv.layoutManager usedRectForTextContainer:tv.textContainer];
-        tv.frame=NSMakeRect(0,0,contentW,MAX(60.0,ceil(used.size.height)+16.0));
-        NSMutableData *pdf=[NSMutableData new];
-        NSPrintInfo *pi=[[NSPrintInfo alloc] initWithDictionary:@{}];
-        pi.paperSize=NSMakeSize(pageW,pageH);
-        pi.topMargin=margin;
-        pi.bottomMargin=margin+6;
-        pi.leftMargin=margin;
-        pi.rightMargin=margin;
-        pi.horizontalPagination=NSPrintingPaginationModeFit;
-        pi.verticalPagination=NSPrintingPaginationModeAutomatic;
-        pi.horizontallyCentered=NO;
-        pi.verticallyCentered=NO;
-        NSPrintOperation *op=[NSPrintOperation PDFOperationWithView:tv insideRect:tv.bounds toData:pdf printInfo:pi];
-        op.showsPrintPanel=NO;
-        op.showsProgressPanel=NO;
-        __block BOOL ok=NO;
-        [tv.appearance performAsCurrentDrawingAppearance:^{
-            ok=[op runOperation];
+        const CGFloat pageW=612.0, pageH=792.0;
+        const CGFloat marginX=54.0, marginTop=54.0, marginBottom=60.0;
+        const CGFloat contentW=pageW-2.0*marginX, contentH=pageH-marginTop-marginBottom;
+
+        NSTextStorage *storage=[[NSTextStorage alloc] initWithAttributedString:rich];
+        NSLayoutManager *lm=[NSLayoutManager new];
+        [storage addLayoutManager:lm];
+
+        NSMutableArray<NSTextContainer *> *containers=[NSMutableArray new];
+        for(NSUInteger page=0;page<500;++page){
+            NSTextContainer *tc=[[NSTextContainer alloc] initWithContainerSize:NSMakeSize(contentW,contentH)];
+            tc.lineFragmentPadding=0;
+            [lm addTextContainer:tc];
+            NSRange gr=[lm glyphRangeForTextContainer:tc];
+            if(!gr.length){
+                if(containers.count){
+                    [lm removeTextContainerAtIndex:lm.textContainers.count-1];
+                    break;
+                }
+                [containers addObject:tc];
+                break;
+            }
+            [containers addObject:tc];
+            if(NSMaxRange(gr)>=lm.numberOfGlyphs) break;
+        }
+        if(!containers.count) throw std::runtime_error("Could not paginate PDF.");
+
+        CFMutableDataRef pdfData=CFDataCreateMutable(kCFAllocatorDefault,0);
+        CGDataConsumerRef consumer=CGDataConsumerCreateWithCFData(pdfData);
+        CGRect mediaBox=CGRectMake(0,0,pageW,pageH);
+        CGContextRef ctx=CGPDFContextCreate(consumer,&mediaBox,nullptr);
+        if(!ctx){
+            if(consumer) CFRelease(consumer);
+            if(pdfData) CFRelease(pdfData);
+            throw std::runtime_error("Could not create PDF context.");
+        }
+
+        NSDictionary *footerAttrs=@{
+            NSFontAttributeName:[NSFont systemFontOfSize:9.0 weight:NSFontWeightRegular],
+            NSForegroundColorAttributeName:[NSColor colorWithSRGBRed:.42 green:.45 blue:.50 alpha:1]
+        };
+        NSAppearance *aqua=[NSAppearance appearanceNamed:NSAppearanceNameAqua];
+        [aqua performAsCurrentDrawingAppearance:^{
+            for(NSUInteger i=0;i<containers.count;++i) @autoreleasepool {
+                NSTextContainer *tc=containers[i];
+                NSRange gr=[lm glyphRangeForTextContainer:tc];
+                CGPDFContextBeginPage(ctx,nullptr);
+                CGContextSetRGBFillColor(ctx,1,1,1,1);
+                CGContextFillRect(ctx,mediaBox);
+                CGContextSaveGState(ctx);
+                CGContextTranslateCTM(ctx,0,pageH);
+                CGContextScaleCTM(ctx,1.0,-1.0);
+                NSGraphicsContext *gc=[NSGraphicsContext graphicsContextWithCGContext:ctx flipped:YES];
+                [NSGraphicsContext saveGraphicsState];
+                [NSGraphicsContext setCurrentContext:gc];
+                if(gr.length){
+                    NSPoint origin=NSMakePoint(marginX,marginTop);
+                    [lm drawBackgroundForGlyphRange:gr atPoint:origin];
+                    [lm drawGlyphsForGlyphRange:gr atPoint:origin];
+                }
+                NSString *footer=[NSString stringWithFormat:@"Page %lu of %lu",(unsigned long)(i+1),(unsigned long)containers.count];
+                NSSize fSize=[footer sizeWithAttributes:footerAttrs];
+                [footer drawAtPoint:NSMakePoint((pageW-fSize.width)*0.5,pageH-34.0) withAttributes:footerAttrs];
+                [NSGraphicsContext restoreGraphicsState];
+                CGContextRestoreGState(ctx);
+                CGPDFContextEndPage(ctx);
+            }
         }];
-        if(!ok || !pdf.length) throw std::runtime_error("Could not render PDF.");
-        return pdf;
+        CGPDFContextClose(ctx);
+        CGContextRelease(ctx);
+        CGDataConsumerRelease(consumer);
+        NSData *result=(__bridge_transfer NSData *)pdfData;
+        if(!result.length) throw std::runtime_error("Could not render PDF.");
+        return result;
     });
 }
 

@@ -85,13 +85,30 @@
          "## Scientific Goals\n- Map water ice\n- Measure atmosphere\n";
 
     auto never=[]{ return false; };
-    // PDF
+    // PDF (verify Letter page size, real margins on all 4 sides, footer, and multi-page pagination)
     NSData *pdfBytes=qexport::generateBytes(docSample,@"Cpp_Guide.pdf");
     PDFDocument *pdfDoc=[[PDFDocument alloc] initWithData:pdfBytes];
     require(pdfDoc && pdfDoc.pageCount>=1,"Generated PDF invalid");
+    PDFPage *firstPage=[pdfDoc pageAtIndex:0];
+    NSRect mediaBox=[firstPage boundsForBox:kPDFDisplayBoxMediaBox];
+    require(fabs(mediaBox.size.width-612.0)<1.0 && fabs(mediaBox.size.height-792.0)<1.0,"PDF page size not Letter");
+    // Verify text sits inside the 54pt left/right/top margins (PDF coordinates: origin bottom-left).
+    PDFSelection *headingSel=[pdfDoc findString:@"Ultimate Beginner" withOptions:0].firstObject;
+    NSRect headingRect=headingSel?[headingSel boundsForPage:firstPage]:NSZeroRect;
+    require(headingRect.origin.x>=50.0 && NSMaxX(headingRect)<=612.0-50.0 &&
+            NSMaxY(headingRect)<=792.0-48.0,"PDF text ran into page margins");
     NSString *pdfText=qfiles::docs::pdf(pdfBytes,never);
     require([pdfText containsString:@"Ultimate Beginner"] && [pdfText containsString:@"#include <iostream>"] &&
-            [pdfText containsString:@"3.14"],"PDF round-trip text");
+            [pdfText containsString:@"3.14"] && [pdfText containsString:@"Page 1 of 1"],"PDF round-trip text");
+    // Verify multi-page pagination produces multiple properly sized pages.
+    NSMutableString *longDoc=[NSMutableString new];
+    for(int k=1;k<=12;++k) [longDoc appendFormat:@"## Section %d\n\n%@\n\n",k,docSample];
+    NSData *multiPdf=qexport::generateBytes(longDoc,@"Long_Guide.pdf");
+    PDFDocument *multiDoc=[[PDFDocument alloc] initWithData:multiPdf];
+    require(multiDoc && multiDoc.pageCount>=2,"Multi-page PDF pagination failed");
+    NSString *multiText=qfiles::docs::pdf(multiPdf,never);
+    require([multiText containsString:@"Section 1"] && [multiText containsString:@"Section 12"] &&
+            [multiText containsString:@"Page 2 of "],"Multi-page PDF text or footer missing");
 
     // DOCX
     NSData *docxBytes=qexport::generateBytes(docSample,@"Cpp_Guide.docx");
