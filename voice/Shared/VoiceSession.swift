@@ -660,8 +660,11 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 for stepNum in 1...maxSteps {
                     try Task.checkCancellation()
                     guard self.epoch == turn, self.desktop === desk, self.handsFree else { return }
-                    let fastDiagramStep = AgentPromptBuilder.isDiagramGoal(goal) &&
-                        !history.contains(where: { !$0.contains("invalid reply") })
+                    let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName ?? "Desktop"
+                    let visibleApp = AgentExecutor.visibleApp()?.localizedName
+                    let openApps = AgentExecutor.openRegularAppNames()
+                    let noRealStepYet = !history.contains(where: { !$0.contains("invalid reply") })
+                    let fastDiagramStep = AgentPromptBuilder.isDiagramGoal(goal, frontApp: frontApp, visibleApp: visibleApp) && noRealStepYet
                     let evidence: DesktopEvidence?
                     if fastDiagramStep {
                         evidence = nil
@@ -674,9 +677,6 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else {
                         desk.release(); return
                     }
-                    let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName ?? "Desktop"
-                    let visibleApp = AgentExecutor.visibleApp()?.localizedName
-                    let openApps = AgentExecutor.openRegularAppNames()
                     let prompt = AgentPromptBuilder.prompt(goal: goal, frontApp: frontApp,
                                                            visibleApp: visibleApp, openApps: openApps,
                                                            recentContext: self.recentAgentContext,

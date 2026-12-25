@@ -352,11 +352,13 @@ struct AgentStep: Equatable {
         func parseEdges() -> [DiagramEdge] {
             var edges = [DiagramEdge]()
             if let rawEdges = object["edges"] as? [[String: Any]] {
-                for item in rawEdges.prefix(40) {
-                    guard let from = (item["from"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          let to = (item["to"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                for item in rawEdges.prefix(50) {
+                    let rawFrom = (item["from"] as? String) ?? (item["source"] as? String)
+                    let rawTo = (item["to"] as? String) ?? (item["target"] as? String)
+                    guard let from = rawFrom?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          let to = rawTo?.trimmingCharacters(in: .whitespacesAndNewlines),
                           !from.isEmpty, !to.isEmpty else { continue }
-                    let label = ((item["label"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let label = ((item["label"] as? String) ?? (item["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     edges.append(DiagramEdge(from: String(from.prefix(40)), to: String(to.prefix(40)), label: String(label.prefix(40))))
                 }
             }
@@ -400,7 +402,8 @@ struct AgentStep: Equatable {
                     let id = ((item["id"] as? String) ?? "s\(idx)").trimmingCharacters(in: .whitespacesAndNewlines)
                     let kind = ((item["kind"] as? String ?? item["shape"] as? String ?? item["type"] as? String) ?? "rounded")
                         .trimmingCharacters(in: .whitespacesAndNewlines)
-                    let label = ((item["label"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let label = ((item["label"] as? String ?? item["name"] as? String ?? item["text"] as? String) ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !id.isEmpty, !kind.isEmpty, label.count <= 80,
                           let x = intVal("x", in: item), let y = intVal("y", in: item),
                           let w = intVal("width", in: item) ?? intVal("w", in: item),
@@ -416,14 +419,15 @@ struct AgentStep: Equatable {
                 }
                 guard !shapes.isEmpty else { return nil }
                 action = .drawShapes(title: String(title.prefix(80)), shapes: shapes, edges: edges, target: parsedTarget.target)
-            } else if let rawNodes = object["nodes"] as? [[String: Any]], !rawNodes.isEmpty, rawNodes.count <= 20 {
+            } else if let rawNodes = object["nodes"] as? [[String: Any]], !rawNodes.isEmpty, rawNodes.count <= 30 {
                 var nodes = [DiagramNode]()
                 for (idx, item) in rawNodes.enumerated() {
                     let id = ((item["id"] as? String) ?? "n\(idx)").trimmingCharacters(in: .whitespacesAndNewlines)
-                    let label = ((item["label"] as? String) ?? id).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let label = ((item["label"] as? String ?? item["name"] as? String ?? item["text"] as? String ?? item["title"] as? String) ?? id)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !id.isEmpty, !label.isEmpty, label.count <= 80 else { continue }
                     let tier = intVal("tier", in: item) ?? min(3, idx / 3)
-                    let kind = ((item["kind"] as? String) ?? "service").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let kind = ((item["kind"] as? String ?? item["type"] as? String) ?? "service").trimmingCharacters(in: .whitespacesAndNewlines)
                     nodes.append(DiagramNode(id: String(id.prefix(40)), label: String(label.prefix(80)), tier: tier, kind: String(kind.prefix(24))))
                 }
                 guard !nodes.isEmpty else { return nil }
@@ -791,23 +795,33 @@ enum AgentFastPath {
 
 /// Builds concise, structured per-step prompts for Qwen4 during live agent runs.
 enum AgentPromptBuilder {
-    static func isDiagramGoal(_ goal: String) -> Bool {
+    private static func wantsManualMouseControl(_ lower: String) -> Bool {
+        lower.range(of: #"\b(?:with|using|by)\s+(?:the\s+)?(?:mouse|cursor)\b|\bdrag\s+(?:a|an|the|from)\b|\bmove\s+(?:the\s+)?(?:mouse|cursor)\b"#,
+                    options: .regularExpression) != nil
+    }
+
+    static func isDiagramGoal(_ goal: String, frontApp: String = "", visibleApp: String? = nil) -> Bool {
         let lower = goal.lowercased()
-        // If the user explicitly asks to drive the mouse/cursor/drag directly,
-        // use the interactive live mouse & keyboard loop instead of XML export.
-        if lower.range(of: #"\b(mouse|cursor|drag|dragging|click)\b"#, options: .regularExpression) != nil {
-            return false
-        }
+        if wantsManualMouseControl(lower) { return false }
+        if lower.contains("excel") || lower.contains("spreadsheet") || lower.contains("workbook") { return false }
         let mentionsDrawIO = lower.contains("draw.io") || lower.contains("drawio") || lower.contains("diagrams.net")
+        let drawIOActive = [frontApp, visibleApp ?? ""].contains {
+            let app = $0.lowercased()
+            return app.contains("draw.io") || app.contains("drawio") || app.contains("diagrams.net")
+        }
         let withoutAppName = lower
             .replacingOccurrences(of: "draw.io", with: " ")
             .replacingOccurrences(of: "drawio", with: " ")
             .replacingOccurrences(of: "diagrams.net", with: " ")
         let wantsDiagram = withoutAppName.contains("diagram") || withoutAppName.contains("architecture") ||
-            withoutAppName.contains("flowchart") || withoutAppName.contains("org chart") || withoutAppName.contains("mind map")
-        let hasCreateVerb = withoutAppName.range(of: #"\b(draw|drawing|sketch|create|design|build|make|paint|render|illustrate)\b"#, options: .regularExpression) != nil
-        if wantsDiagram && (hasCreateVerb || mentionsDrawIO) { return true }
-        if mentionsDrawIO && hasCreateVerb { return true }
+            withoutAppName.contains("flowchart") || withoutAppName.contains("org chart") ||
+            withoutAppName.contains("mind map") || withoutAppName.contains("system design")
+        let hasCreateVerb = withoutAppName.range(of: #"\b(draw|drawing|sketch|create|design|build|make|paint|render|illustrate|generate)\b"#, options: .regularExpression) != nil
+        if wantsDiagram && (hasCreateVerb || mentionsDrawIO || drawIOActive) { return true }
+        if (mentionsDrawIO || drawIOActive) && hasCreateVerb { return true }
+        return false
+    }
+
         return false
     }
 
@@ -850,15 +864,15 @@ enum AgentPromptBuilder {
         if !history.isEmpty {
             lines.append("Done:\n" + history.suffix(6).joined(separator: "\n"))
         }
-        if isDiagramGoal(goal) && !history.contains(where: { !$0.contains("invalid reply") }) {
+        let noRealStepYet = !history.contains(where: { !$0.contains("invalid reply") })
             let targetApp = (preferOfflineDrawIO && !wantsWebDrawIO(goal)) ? "draw.io" : "chrome"
             let targetDesc = targetApp == "draw.io" ? "the offline draw.io app" : "draw.io in Chrome"
             lines.append("""
-                Return ONLY ONE JSON object (start with { and end with }) to draw this directly in \(targetDesc).
+                Return ONLY ONE draw_diagram JSON object (start with { and end with }) to draw this directly in \(targetDesc). Do NOT output click, move, or drag.
+                For system architectures/flowcharts, use 5-10 nodes (tier 0..3; kind: client|gateway|service|cache|queue|database) and edges (from, to, label):
+                {"action":"draw_diagram","app":"\(targetApp)","title":"WhatsApp Architecture","nodes":[{"id":"c","label":"Mobile & Web Clients","tier":0,"kind":"client"},{"id":"gw","label":"Chat Gateway","tier":1,"kind":"gateway"},{"id":"msg","label":"Messaging Service","tier":2,"kind":"service"},{"id":"media","label":"Media Service","tier":2,"kind":"service"},{"id":"db","label":"Message DB","tier":3,"kind":"database"}],"edges":[{"from":"c","to":"gw","label":"WebSocket"},{"from":"gw","to":"msg","label":"Route"},{"from":"gw","to":"media","label":"Upload"},{"from":"msg","to":"db","label":"Store"}]}
                 For shapes/scenes/drawings (e.g. pyramids, houses, geometry), use shapes (kind: triangle|pyramid|rectangle|ellipse|diamond|hexagon|star|cloud|cylinder|line|text; x:0..950, y:0..700, width, height, optional fill/stroke hex):
-                {"action":"draw_diagram","app":"\(targetApp)","title":"Pyramids","shapes":[{"id":"p1","kind":"pyramid","label":"Great Pyramid","x":140,"y":220,"width":260,"height":240,"fill":"#ffe6cc","stroke":"#d79b00"},{"id":"p2","kind":"pyramid","label":"Khafre","x":360,"y":260,"width":210,"height":200,"fill":"#f8cecc","stroke":"#b85450"},{"id":"sun","kind":"ellipse","label":"Sun","x":680,"y":60,"width":90,"height":90,"fill":"#fff2cc","stroke":"#d6b656"}],"thought":"Drawing pyramids in draw.io"}
-                For system architectures/flowcharts, use nodes (tier 0..3; kind: client|gateway|service|cache|queue|database) and edges:
-                {"action":"draw_diagram","app":"\(targetApp)","title":"Short Title","nodes":[{"id":"c","label":"Web App","tier":0,"kind":"client"},{"id":"db","label":"Database","tier":1,"kind":"database"}],"edges":[{"from":"c","to":"db","label":"SQL"}],"thought":"Drawing diagram in draw.io"}
+                {"action":"draw_diagram","app":"\(targetApp)","title":"Pyramids","shapes":[{"id":"p1","kind":"pyramid","label":"Great Pyramid","x":140,"y":220,"width":260,"height":240,"fill":"#ffe6cc","stroke":"#d79b00"},{"id":"sun","kind":"ellipse","label":"Sun","x":680,"y":60,"width":90,"height":90,"fill":"#fff2cc","stroke":"#d6b656"}]}
                 Output ONLY valid JSON starting with {.
                 """)
             return lines.joined(separator: "\n")
@@ -868,6 +882,7 @@ enum AgentPromptBuilder {
             If the requested app is not active yet, call open_app first. Prefer direct search URLs in open_url:
             {"action":"open_app","app":"draw.io"}
             {"action":"open_url","url":"https://...","app":"chrome"}
+            {"action":"draw_diagram","app":"draw.io","title":"...","nodes":[{"id":"a","label":"Client","tier":0,"kind":"client"}],"edges":[]}
             {"action":"move","x":500,"y":300}
             {"action":"click","x":500,"y":300}
             {"action":"double_click","x":500,"y":300}

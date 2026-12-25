@@ -955,5 +955,68 @@ extension VoiceSessionTests {
         XCTAssertEqual(session.lastActionOutcome?.tag, "Verified")
         session.end()
     }
+        let whatsapp = try XCTUnwrap(AgentStep.parse(#"{"action":"draw_diagram","app":"draw.io","title":"WhatsApp Architecture","nodes":[{"id":"c","name":"Mobile Client","tier":0,"kind":"client"},{"id":"gw","name":"Chat Gateway","tier":1,"kind":"gateway"},{"id":"db","name":"Cassandra","tier":2,"kind":"database"}],"edges":[{"source":"c","target":"gw","text":"WS"},{"source":"gw","target":"db","label":"Write"}]}"#))
+        guard case .drawDiagram(let dTitle, let dNodes, let dEdges, _) = whatsapp.action else {
+            return XCTFail("Expected drawDiagram")
+        }
+        XCTAssertEqual(dTitle, "WhatsApp Architecture")
+        XCTAssertEqual(dNodes.count, 3)
+        XCTAssertEqual(dEdges.count, 2)
+
+        XCTAssertTrue(AgentPromptBuilder.isDiagramGoal("draw architecture diagram for whatsapp application", frontApp: "draw.io"))
+        XCTAssertTrue(AgentPromptBuilder.isDiagramGoal("I clicked it, now draw architecture diagram for whatsapp"))
+        XCTAssertFalse(AgentPromptBuilder.isDiagramGoal("draw a box in draw.io using the mouse"))
+
+        // 5. Blind clicks returned during fastDiagramStep/fastSpreadsheetStep must be rejected and retried
+        final class BlindClickThenDiagramProvider: NSObject, AneesVoiceProvider {
+            var calls = 0
+            func unavailableReason(_ model: String, mode: String) -> String? { nil }
+            func generate(_ text: String, model: String, mode: String, prior: Data,
+                          update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                calls += 1
+                if calls == 1 {
+                    update(#"{"action":"click","x":500,"y":300}"#)
+                } else {
+                    update(#"{"action":"draw_diagram","app":"draw.io","title":"WhatsApp","nodes":[{"id":"c","label":"Client","tier":0,"kind":"client"},{"id":"s","label":"Chat Server","tier":1,"kind":"service"}],"edges":[{"from":"c","to":"s","label":"WS"}]}"#)
+                }
+                done(Data([1]), nil)
+            }
+            func generateAgentText(_ text: String, model: String, mode: String,
+                                   update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                generate(text, model: model, mode: mode, prior: Data(), update: update, done: done)
+            }
+            func cancelGeneration() {}
+        }
+
+        let image = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
+            NSColor.white.setFill(); rect.fill(); return true
+        }
+        let cg = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let provider = BlindClickThenDiagramProvider()
+        let session = VoiceSession(provider: provider, model: "qwen.iq3", mode: "Hybrid", close: {})
+        session.muted = true
+        session.startLiveStream = { desk in
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: cg))
+        }
+        var executed: [AgentAction] = []
+        session.executeAgentAction = { action, _, _ in
+            executed.append(action)
+            return action.title
+        }
+        session.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        try await Task.sleep(for: .milliseconds(60))
+        session.submitDesktopText("draw architecture diagram for whatsapp application")
+        for _ in 0..<40 where session.phase != .idle {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(provider.calls, 2)
+        XCTAssertEqual(executed.count, 1)
+        if case .drawDiagram(let title, _, _, _) = executed[0] {
+            XCTAssertEqual(title, "WhatsApp")
+        } else {
+            XCTFail("Expected drawDiagram after rejecting blind click, got \(executed[0])")
+        }
+        session.end()
+    }
 }
 #endif

@@ -423,12 +423,14 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
                             if(!agentEarlyStop){
                                 if(!jsonStarted && emitted.size()>=220){
                                     agentEarlyStop=true;
-                                }else if(emitted.size()>=96){
-                                    const string tail=emitted.substr(emitted.size()-24);
-                                    size_t hits=0, pos=0;
-                                    while((pos=emitted.find(tail,pos))!=string::npos){
-                                        ++hits; pos+=tail.size();
-                                        if(hits>=3){ agentEarlyStop=true; break; }
+                                }else if(emitted.size()>=144){
+                                    // Only stop on true contiguous degenerate repetition (3 identical
+                                    // back-to-back 48-byte chunks), never on legitimate repeated JSON
+                                    // keys/kinds across distinct diagram nodes or spreadsheet rows.
+                                    const size_t n=emitted.size();
+                                    if(emitted.compare(n-48,48,emitted,n-96,48)==0 &&
+                                       emitted.compare(n-96,48,emitted,n-144,48)==0){
+                                        agentEarlyStop=true;
                                     }
                                 }
                             }
