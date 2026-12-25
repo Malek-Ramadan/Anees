@@ -6,7 +6,7 @@
 namespace q4 {
 struct Options {
     unsigned ctx=32768, limit=0, thinkBudget=ReplyBudget::defaultReasoning, draft=2, batch=8, seed=1, shortlist=65536;
-    bool thinking=false, greedy=false, lookup=true, timings=true, spare=true, adaptive=true;
+    bool thinking=false, forbidThinking=false, keepWarm=false, greedy=false, lookup=true, timings=true, spare=true, adaptive=true;
 };
 
 // Extra proposals cost an expert lookup and a verification row. Stop making
@@ -210,8 +210,9 @@ struct Session : ChatSession {
         struct Release {
             Engine &e;
             bool retain=false;
-            ~Release(){ e.rest(retain); }
-        } release{e};
+            bool keepStreamed=false;
+            ~Release(){ e.rest(retain,keepStreamed); }
+        } release{e,false,o.keepWarm};
         e.hotBudget.adaptive=o.spare;
         if(e.resume(prompt,[&](size_t done){
             if(cancelled()) throw Cancelled();
@@ -231,6 +232,7 @@ struct Session : ChatSession {
         }
         if(cancelled()) throw Cancelled();
         auto choose=[&](float *v,unsigned end){
+            if(o.forbidThinking && !o.thinking) Tokenizer::maskAnswerControls(v,false);
             return budget.choose(v,budget.reasoning && answerNow(),[&]{return sampler.sample(v,tokens,end);});
         };
         auto publish=[&](int id){
@@ -295,6 +297,8 @@ struct Session : ChatSession {
                     }
                     mtp=true; // even a declined first guess has populated KV
                     if(proposal<0 || tok.stop(proposal)) break;
+                    if(o.forbidThinking && !o.thinking &&
+                       (Tokenizer::startsThinking(proposal) || Tokenizer::endsThinking(proposal))) break;
                     tokens.push_back(proposal);
                     ++guesses;
                     if(o.adaptive && (!confident || Tokenizer::endsThinking(proposal))) break;

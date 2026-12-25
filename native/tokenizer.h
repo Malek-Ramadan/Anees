@@ -192,6 +192,8 @@ public:
         return tokens;
     }
 
+    virtual void setSystemNote(const std::string & note) { systemNote = note; }
+
     // A token can contain just part of a UTF-8 sequence. Decode after joining the bytes.
     virtual std::string piece(int id) const { return pieces.at(id); }
 

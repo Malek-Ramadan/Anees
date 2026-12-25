@@ -35,11 +35,11 @@
     }
   },
   "engine": {
-    "chapter": "184ec98d3312fcbeb0a0278348e4c9c100ce34f39fce060e60437db053e6094b",
+    "chapter": "c56a655210da1a5d79ab58b23448ab53afe257876726aa14bbdf42fcd8527f14",
     "sources": {
       "native/attention.metal": "cd85ce04658b7d1f25b6ff6776221ad190b5538e724e20ccbdcc2fe960c7af13",
-      "native/chat.h": "8f7ff43013354948a7a3ac8896ccf41d0cf23c72b54d550ab064d5ec93f73551",
-      "native/engine.h": "e003ca2e14dd4e4909d57c415215a0ecc40bd5bf9302fbb0ed9f7f8412478c71",
+      "native/chat.h": "da3b4c2a86b9d0f75c18c34a971c09eaae1c6a37e7b6c5c865780dc687403e74",
+      "native/engine.h": "6e11a1f8f9c5c98d6a1c132b457240b10a9fd309ca95a279ef4169c341184388",
       "native/eval.h": "546cc196bf460e161e01795260fafa69cd4e929ca19a47dec2757ac759cb9b37",
       "native/experts.h": "92c3ab3c3fbe4443d2fa341ec74f756572ca19faf81a7c8980e48e19fae73661",
       "native/iq-tables.metal": "fe478dc995298e995b26c8021ebd52bed4d2cc52eb904001e71a9c2ad463fc30",
@@ -47,7 +47,7 @@
       "native/moe-iq2.metal": "e6e4926af8e3acd11ea3f8861f0a2f62874773cc9f169eaea94be924bcb2d471",
       "native/moe-q4.metal": "6822e133407d17a6d5a0b75b1e75b23d88400ca458f0c064b392df938c817487",
       "native/moe.metal": "61294228a8fff9388d4eec527c731f59e2b69c5288704351884a9b91c4910b3a",
-      "native/muse.h": "63f385d3ac2fd5fd4a21880689216a3baa44956fe585439e034dd2ffa795cefe",
+      "native/muse.h": "f9b5c2eb9316c142d718e4a945b07b40f06b0673719f494bc779f22b48c0905d",
       "native/ops.metal": "2f9334bd88916dc63a8a125ae654459f4f3ab2ad45502fa0cb9f15ce4355abab",
       "native/pack-q4.py": "8e9d884502d3417c908d613714cf931336db6f68aff7366c6f93958017aae636",
       "native/qsa.metal": "6639198d3409b144aaa5a16c80c7a37787923bac76a6c3b4e4f30f2276616d74",
@@ -64,7 +64,7 @@
       "native/test-resume.mm": "03fcc6bfd113501af566e44e7a2de119f65e243b225e2357e6f5f8b8248beb53",
       "native/test-ring.mm": "6577ff8e8e2c7caaac7185ef94f98fe531d74b33646eab3cf9186062333b1739",
       "native/test-tokenizer.mm": "1234ef3418415191bead39c92833b6fc03bb52ae4fa305c050d62e65aaf5c5fb",
-      "native/tokenizer.h": "425c0a4598073ccadf225f4c1d4d812024b6580db8fac3e0e55d6e8cf25e3311"
+      "native/tokenizer.h": "d0199bfe76882e21fe1f0f8cdfab0ee806f07f90ef2a2691badac1041f7b1980"
     }
   },
   "guide": {

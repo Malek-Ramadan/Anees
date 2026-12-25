@@ -12,9 +12,9 @@ Hybrid maps the file and releases weights and context buffers after the reply. T
 
 ## How Muse shares work between the GPU and CPU
 
-Metal can hold mapped weights in memory even in Hybrid. When loading Muse, Anees subtracts current Metal allocations and a 3 GiB allowance for caches, temporary buffers and other GPU work from the recommended working set. It estimates how many layers fit from the selected GGUF file. The CPU runs any layers that do not fit. The model and quantization stay the same.
+Metal can hold mapped weights in memory even in Hybrid. When loading Muse, Anees subtracts current Metal allocations and a 2.3 GiB allowance for caches, temporary buffers and other GPU work from the recommended working set. It estimates how many layers fit from the selected GGUF file. The CPU runs any layers that do not fit using the Mac’s performance cores, keeping large CPU offloads file-backed while allowing ARM repacking when only a few layers spill to CPU. The model and quantization stay the same.
 
-Muse keeps a 32,768-token context. Its 13 global attention layers cache the full context. The other 39 use a 2,048-token sliding window with extra cache space for processing batches. See `MuseSession::resume` in `native/muse.h`.
+Muse keeps a 32,768-token context with a Q8_0 KV cache and Flash Attention. Its 13 global attention layers cache the full context. The other 39 use a 2,048-token sliding window with extra cache space for processing batches of up to 256 tokens. During generation, Muse also checks for recent n-gram matches in the conversation to verify multiple repeated tokens in one batch and rolls back any mismatched suffix. See `MuseSession::resume` and `MuseSession::generate` in `native/muse.h`.
 
 ## Qwen4 model architecture
 
@@ -121,11 +121,11 @@ The main Qwen4 network scores the full vocabulary. Each proposal survives only i
 
 The app normally starts a session with a random seed. For standard Qwen4 replies, the sampler uses top-k 20, top-p 0.8, temperature 0.7 and a presence penalty of 1.5 for distinct tokens in the last 64 positions. Qwen4 Think mode uses top-k 20, top-p 0.95 and temperature 1.0. Muse uses top-k 64, top-p 0.95 and temperature 1.0 with either setting. Sampling can produce different replies to the same question.
 
-With **Think** enabled, the default reasoning allowance is 2,048 tokens. Anees reserves space to close reasoning and at least as much room for the answer as for reasoning. Qwen4 uses one closing token. Muse uses a message boundary and the assistant’s answer header. **Answer now** ends reasoning early. See `Sampler` in `native/chat.h` and `ReplyBudget` in `native/reply.h`.
+With **Think** enabled, the default reasoning allowance is 2,048 tokens. Anees reserves space to close reasoning and at least as much room for the answer as for reasoning. Qwen4 uses one closing token. Muse uses a message boundary and the assistant’s answer header. **Answer now** ends reasoning early. In low-latency Voice sessions, `Options::forbidThinking` hard-masks Qwen4’s reasoning delimiter tokens so replies start directly without hidden thinking steps. See `Sampler` in `native/chat.h` and `ReplyBudget` in `native/reply.h`.
 
 ## Idle memory and restoring a chat
 
-After a Qwen4 reply, `Engine::rest` in `native/engine.h` marks conversation buffers as reclaimable. Hybrid also releases the active weights. Core and Full keep preloaded weights for follow-ups in the same chat. Changing model settings or chats, stopping generation or quitting releases them. A macOS memory warning can unload idle weights or interrupt preloaded generation. If macOS keeps the required state, the next message can reuse it. If macOS discards key state, Anees processes the accepted tokens again to restore it. Losing a temporary buffer that is always overwritten does not require a replay.
+After a Qwen4 reply, `Engine::rest` in `native/engine.h` marks conversation buffers as reclaimable. Ordinary Hybrid text chats also release the active weights, while active Mac Voice sessions opt into `Options::keepWarm` so Hybrid weights, tokenizer metadata, adaptive expert cache and conversation KV state stay ready between turns and are released when Voice closes or switches models. Core and Full keep preloaded weights for follow-ups in the same chat. Changing model settings or chats, stopping generation or quitting releases them. A macOS memory warning can unload idle weights or interrupt preloaded generation. If macOS keeps the required state, the next message can reuse it. If macOS discards key state, Anees processes the accepted tokens again to restore it. Losing a temporary buffer that is always overwritten does not require a replay.
 
 Reopening a saved chat starts a fresh session. The app can show the stored conversation immediately and rebuild the model state when you send a follow-up. That is why the first reply after reopening a long chat can take longer.
 

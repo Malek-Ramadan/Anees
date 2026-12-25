@@ -92,7 +92,7 @@ struct Engine {
             throw ResourcePause("Too little memory available for preloading. Close other apps or select Hybrid.");
     }
     bool resume(unsigned end,const LoadProgress &onLoad={}) {
-        if(active && !parked) return false;
+        if(active && !parked){ prepareVision(end); return false; }
         checkPressure();
         bool lost=restoreBuffers();
         if(!active){
@@ -128,9 +128,10 @@ struct Engine {
         maxBoundMiB=0;
         return lost;
     }
-    void rest(bool retain=false){
+    void rest(bool retain=false,bool keepStreamed=false){
         adaptiveCache=false;
-        if(!retain || config.streamed()) active.reset();
+        if(!retain || (config.streamed() && !keepStreamed)) active.reset();
+        if(keepStreamed && retain) return;
         if(parked) return;
         // Every command has finished. Permit the kernel to reclaim these
         // buffers at any time, even if this chat sits open in the background.
