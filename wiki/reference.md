@@ -14,7 +14,7 @@ The default model in both apps is Qwen4-35B-A3B. Anees.app 2.9 defaults to `Q4_K
 
 Invoke one flag at a time on the executable inside the app bundle. The live web test makes network requests. Some checks require the local models or extra fixtures.
 
-`--check-chat`, `--check-files`, `--check-history`, `--check-markdown`, `--check-memory`, `--check-models`, `--check-muse`, `--check-speech`, `--check-ui`, `--check-voice`, `--check-voice-live`, `--check-voice-vision`, `--check-web`, `--check-web-live`, `--check-wiki`, `--check-wiki-live`.
+`--check-chat`, `--check-export`, `--check-export-live`, `--check-files`, `--check-history`, `--check-markdown`, `--check-memory`, `--check-models`, `--check-muse`, `--check-speech`, `--check-ui`, `--check-voice`, `--check-voice-live`, `--check-voice-vision`, `--check-web`, `--check-web-live`, `--check-wiki`, `--check-wiki-live`.
 
 ## Command line flags
 
@@ -101,9 +101,11 @@ Review `wiki/inputs.md` when these files change.
 - `native/attachment-ui.h`
 - `native/attachments.h`
 - `native/build-speech.sh`
+- `native/file-export.h`
 - `native/speech-client.h`
 - `native/speech.mm`
 - `native/test-attachments.h`
+- `native/test-export.h`
 - `native/test-speech.sh`
 - `native/test-web-fetch.mm`
 - `native/test-web-plan.mm`

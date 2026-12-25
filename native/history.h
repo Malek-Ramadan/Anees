@@ -152,6 +152,23 @@ static NSDictionary *payload(NSDictionary *record) {
             row[@"sources"]=[checked copy];
             row[@"webInfo"]=info;
         }
+        NSArray *exports=turn[@"exports"];
+        if(exports){
+            if(![exports isKindOfClass:NSArray.class] || exports.count>8) return nil;
+            auto checked=[NSMutableArray new];
+            for(NSDictionary *item in exports){
+                if(![item isKindOfClass:NSDictionary.class]) return nil;
+                NSString *name=item[@"name"],*ext=item[@"ext"];
+                NSNumber *fromTag=item[@"fromTag"],*size=item[@"byteSize"];
+                if(![name isKindOfClass:NSString.class] || !name.length || name.length>140 ||
+                   [name rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location!=NSNotFound ||
+                   [name containsString:@"/"] || [name containsString:@"\\"] ||
+                   ![ext isKindOfClass:NSString.class] || !ext.length || ext.length>12 ||
+                   !number(fromTag,1) || !number(size,64*1024*1024)) return nil;
+                [checked addObject:@{@"name":name,@"ext":ext,@"fromTag":@([fromTag boolValue]),@"byteSize":size}];
+            }
+            row[@"exports"]=[checked copy];
+        }
         [clean addObject:[row copy]];
     }
     NSMutableDictionary *result=[@{@"turns":[clean copy],@"tokens":tokens,@"think":@([record[@"think"] boolValue]),

@@ -30,7 +30,7 @@ To install from Terminal, run `./download-muse.sh iq3` in the project folder. Su
 - Click Voice, choose any Live desktop options and click Start conversation. Speak and pause for a reply. With Live desktop, Start with keyboard opens a floating bar without enabling the mic. Try “Highlight Search”. Use Dictate if you want to edit before sending. End session returns to the text chat and preserves its draft.
 - ⌘ O opens the attachment picker. ⌘ V pastes text, files or a screenshot into the editor.
 - ⌘ N starts a new chat. ⇧⌘ H opens History.
-- ⌘ C copies selected text. ⇧⌘ C copies the latest reply as Markdown.
+- ⌘ C copies selected text. ⇧⌘ C copies the latest reply as Markdown. ⇧⌘ E exports the latest reply to PDF, DOCX, DOC, XLSX, XLS, PPTX, MD, HTML, RTF, CSV or TXT.
 - Open Help → Anees Wiki to search by topic or phrase. Expand a chapter in the sidebar, or use the arrows to move between matches. Follow a topic link below a wiki answer to open the article directly.
 - ⌘ Q quits the app. Save any unsent drafts elsewhere first.
 
@@ -52,7 +52,7 @@ If the message is too large, shorten it or send fewer attachments. Anees keeps o
 
 Anees displays Markdown as the answer arrives. Scroll up to read earlier messages and return to the bottom to follow new text. Expand Thinking… or Show reasoning to inspect the separate reasoning section when available.
 
-Use Copy reply for rich text and plain text, or Edit → Copy Markdown for the underlying answer. Web replies include a list of source URLs when copied. Copy code takes just the contents of one code block. If generation ended during reasoning and there is no final answer, Copy reasoning may appear instead. The renderer displays code as text and does not execute it.
+Use Copy reply for rich text and plain text, or Edit → Copy Markdown for the underlying answer. Use the export button beside Copy reply or File → Export Reply… (⇧⌘ E) to save the reply as a formatted document or spreadsheet. When a reply includes generated files, use the card below the answer to Save As…, Open, Reveal in Finder or toggle a content preview. Web replies include a list of source URLs when copied. Copy code takes just the contents of one code block. If generation ended during reasoning and there is no final answer, Copy reasoning may appear instead. The renderer displays code as text and does not execute it.
 
 ## Why is the first reply or a follow-up slow?
 

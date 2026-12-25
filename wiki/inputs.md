@@ -14,6 +14,14 @@ The web menu disappears while files are attached. Anees processes those files lo
 
 Each document can be up to 32 MiB. Large or encrypted Office archives may fail additional checks.
 
+## Generate and export files
+
+Ask Anees in English or Arabic to create, generate, convert or export a file—for example “Generate a PDF of this tutorial”, “Make an Excel spreadsheet (.xlsx) of my monthly budget” or “اعملي ملف PDF”. Both Qwen4 and Muse Glimmer build real files natively on this Mac without running Python or external scripts.
+
+Supported output formats include `PDF`, `DOCX`, `DOC`, `XLSX`, `XLS`, `PPTX`, `MD`, `CSV`, `TSV`, `HTML`, `RTF`, `TXT`, `JSON`, `XML`, `YAML`, `SVG` and other plain-text or source code extensions. Spreadsheets support multiple sheets (using `##` headings) and standard formulas in `XLSX`. Up to eight files can be generated in one reply. Each generated file appears as a card below the reply with **Save As…**, **Open**, **Reveal in Finder** and **Preview**. Direct **Open** is disabled for script and macOS launcher extensions; use **Save As…** or **Reveal in Finder** instead.
+
+You can also export any finished reply manually at any time using **File → Export Reply…** (⇧⌘E) or the export button beside **Copy reply**. Generated files are stored locally under `~/Library/Application Support/Qwen4 Local/Exports/` with owner-only, non-executable permissions and can be recreated from saved chats.
+
 ## Why does an attachment say text excerpt?
 
 Anees extracts up to 80,000 UTF-16 units per document. The text allowance for documents and speech transcripts is at most 3,072 tokens divided among all files in the message. Less space is available in a nearly full conversation. The app can keep the beginning and end of the extracted text while omitting the middle. A text excerpt label warns that material may be missing.

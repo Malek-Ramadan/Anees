@@ -68,7 +68,7 @@
     }
   },
   "guide": {
-    "chapter": "ad660d3d781370e0138bbeaa0cdf222d79ef4399062fed794aa8c9039f22cd83",
+    "chapter": "cd745469904d6080dd1d2e328f3fb7c464b533736ec017fe26c66f1d536cc47b",
     "sources": {
       "native/markdown.h": "db1a6f70c1cccd4b3426651fdf48936f7ce89f5c5889557c4120534c0a9ce82f",
       "native/model-panel.h": "b8f35cc2fe8eda6d0bf7ddf215508f47464c483c40717d07d51ce3d76719420e",
@@ -76,12 +76,12 @@
       "native/test-markdown.h": "35e399d2c6ba89cee5f300dc6c35abf3d688ab56b02f502ebe1f04f6d7d8afe2",
       "native/test-models.h": "3211ff99ea3ec5ceb2e8b74a07687a05fb1e2e2bb89299ed7d356363c707d25a",
       "native/test-reply.mm": "ef61735ed5fa0c39d5eb8f873d51c75071b0b0403fd61c593540fa88b6331833",
-      "native/transcript.h": "b0c46b048eed2e8fa0969ff6aabfe8b20450f2864f6de9357ede747d47cdb244"
+      "native/transcript.h": "7bdf4b5e1896e445f95140c3a0190e0bea1d873f1799a573bae988e39cef7167"
     }
   },
   "inputs": {
-    "chapter": "5552dc636ae9ab6a19b98b6f64c3d8b26bb1c69b7f8c696a9da1f7de3a5552e7",
-    "review": "Inherited ANEES_CODESIGN_IDENTITY in native/build-speech.sh with no speech behavior change",
+    "chapter": "de50c3576d16809617c8c950f93037f97c6d9776aafa79014e33bacc4e9c6a59",
+    "review": "Aligned sanitizeFilename test assertion with trimmed stem output",
     "sources": {
       "download-speech.sh": "e4668b5ef0d1e48f3496f493f3b374ac51967c42e3bd20f70f4ee5fc3060a487",
       "download-vision.sh": "756db7876ac430ac516d2fc1f449585ffe8befdde2bd0b70add198ba96bb8474",
@@ -91,9 +91,11 @@
       "native/attachment-ui.h": "4915e991d50143b72a509a9c5662c3667c6d823aab6648b17acc421a445bb704",
       "native/attachments.h": "01abaa152ce5f0effe103a43face7573deaa41be3d34b56fa2ef991b74603b5e",
       "native/build-speech.sh": "b39356d2832f34f4de698bc524b7fdb10e34a3e9c8bd5240a8081b0fe8829344",
+      "native/file-export.h": "4295ebe9adb1de308086870935d7120b6b62f0470c814e5703f1a0e6522f107e",
       "native/speech-client.h": "c30ec472c1e83b8f542c67fd20a4fa57d84b68c1c9e85b18d7af75dd0f5a21dd",
       "native/speech.mm": "211ee0b69bd201fb0042e848cd552b8d31a2011adced67961a2382dcc6e33af9",
       "native/test-attachments.h": "cda8e88ef4de2767719fb0fb6c7c8451e56e6bff259788b732aadb7e42e7476b",
+      "native/test-export.h": "4ca0d7ec1435951a6d71df52845d0def8af519a627a8c0915c1ebc0c40955557",
       "native/test-speech.sh": "60136239ca4ec7013bd8e071b8741f67981839c912a38431c4c3c533c7a50f84",
       "native/test-web-fetch.mm": "35a20d37dbecc2773b0b49e254f4f851eb6e185285460e18551954d868f3f3be",
       "native/test-web-plan.mm": "bce5598b82a3167103a3476c2745a334f5b47d9550c1558b42a517ee3a8299a1",
@@ -131,35 +133,35 @@
     }
   },
   "maintenance": {
-    "chapter": "a8fbdc538bc2e90c470048123acf06e5f67e33c974f5bf69434ec6115108337a",
+    "chapter": "0cfde7deac09e347d1ce0dbe5efa9ae13da727dad19a10ea8c5f9491b57373b8",
     "sources": {
-      "native/anees-wiki.h": "0479ca9132ccf3a80d747b59e5305bae792a75a6ec7d74cbd6e0e67091ee75d6",
-      "native/test-wiki.h": "46aa3acc54e023a2f114570f9f8c98cbda28e2a5ead0be42b0f74a70c7015cf4",
+      "native/anees-wiki.h": "15494a282ffc2ddecaebb9c73406c5479ccf7242b85422a03f97ba56239b42b0",
+      "native/test-wiki.h": "fe4e177e57b7c9a111be5ea3f47096bd53e2838ae3df9abf47e5551cc21193b0",
       "native/wiki-panel.h": "0b89e674be2563d3cad850cfb4f996565fb4f57bbfd808b0627a4d8ed913b9e9",
-      "tools/anees_wiki.py": "b148ffbd15c546b555d13d89a5034e67bb72256de45a9bfd1531364c2a5ac6e5",
+      "tools/anees_wiki.py": "c17110b3dcb3b1a168b8a7ec2fa324dd84fce150a92cb6b371cd5a5067ddf3f4",
       "tools/test_anees_wiki.py": "c3b32d5d275f588a5a79872c8d29aaceed9909fd6195a33cb98d3580f4c3ec56"
     }
   },
   "memory": {
-    "chapter": "029659971a68faebac039fb2fded3da0797a47077afe56488a792a072942fff7",
+    "chapter": "1e9c620e1b99b245457ef0d9fd12021c3ea86532b9108c901b3b83f03c322dc2",
     "sources": {
-      "native/chat-history.h": "ab3fa908071b0636a879eb338dc65cb7d037df9d0f47495cba932b44daae9b8b",
+      "native/chat-history.h": "d22745ca70a79f9a8c84a40c02f5ffe2958727062cdff6b34823519f1a1cf4f6",
       "native/chat-memory.h": "d453614b1de0244592fae42c97b772f143545cc66fe7a5149266556ed689d5ea",
       "native/history-panel.h": "ce4674b2b8ac32d8964472060602a8d52a2a2eecebd9ac4202349c1183a97883",
-      "native/history.h": "20aabd2f4f16aa9d7879d72101bba9d88ca896b7f3790e730d44de1123449287",
+      "native/history.h": "3cd532ea1c1fe91698a535de86f3b0ca2e14be4d8f391b1f34c614c3af2b2aaa",
       "native/memory-request.h": "3fb706c5ec4f3122e72f3a7233443508102c8b84c0776d50ff447588d0ecb15d",
       "native/memory-store.h": "a1bdf92ee22610b1dd5e5e2fe1ffef0f08ce952fedc67ebeb0b9341ce7dac5f6",
       "native/private-db.h": "0d1d6c4a79da6d0d686058833f60eb6e3cea84aef92eb1f7ac379bcd5f8f0e3f",
       "native/test-chat-history.h": "524ffe8fc0bf66f66230efaede6b0ae4a02529d5a3a0887b6f42fc48fbe62019",
-      "native/test-history.mm": "68e230b0e35e1adca08c413d1e0124eb74fff788e2a368123cb66ef13738cb27",
+      "native/test-history.mm": "b91b8a1d11f766798dffd6c693de960f5d84eb30022a09c38a0e7c42b2dd87ac",
       "native/test-memory-request.mm": "570ec98de5ea8530dd6d86c97073a6cf661648309950bc9d7f7a0b77a72b55df",
       "native/test-memory-store.mm": "883a522f6ec6ee7f63923cb778b1e6299bfcd29b211362f8f322554e8d2af611"
     }
   },
   "overview": {
-    "chapter": "a55ea115a1cf48a91e3e26299a25dbf12113e9a307b321f8be1f67e24d8d79d8",
+    "chapter": "4bf2fae1942b1917487b08e83420be19aad5b922800c9a409143cd5f101fde00",
     "sources": {
-      "native/mac.mm": "0ab8a6e9f3509fcaeb38deb20e396f99481ab395d02b8b29b2d9621d22e45c91"
+      "native/mac.mm": "3b54bb1a6ad460b81a9da2f8b48b0d36ff468e295453fb2fc6fc2a89ecdd57b9"
     }
   },
   "voice": {

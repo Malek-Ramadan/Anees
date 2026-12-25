@@ -73,7 +73,8 @@ static void test(NSURL *dir) {
     NSString *a=NSUUID.UUID.UUIDString,*b=NSUUID.UUID.UUIDString;
     NSDictionary *turn=@{@"prompt":@"أين؟ 🌍",@"body":@"**Paris** [1]\n",@"thought":@"a\nb",@"notice":@"",
         @"spoken":@"[00:02] مرحباً بالعالم",@"webInfo":@"Web search  ·  1 source",
-        @"sources":@[@{@"title":@"Example",@"url":@"https://example.org/",@"kind":@"Page"}]};
+        @"sources":@[@{@"title":@"Example",@"url":@"https://example.org/",@"kind":@"Page"}],
+        @"exports":@[@{@"name":@"Guide.pdf",@"ext":@"pdf",@"fromTag":@YES,@"byteSize":@4096}]};
     NSDictionary *stopped=@{@"prompt":@"Continue",@"body":@"",@"thought":@"",@"notice":@"Stopped"};
     int ids[]={0,248068,248069,248319,17};
     NSData *tokens=[NSData dataWithBytes:ids length:sizeof(ids)];

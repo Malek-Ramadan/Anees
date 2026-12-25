@@ -111,7 +111,7 @@ static NSButton *button(NSString *title,id target,SEL action){
     dispatch_source_t pressureMonitor;
     NSTextView *chat,*input;
     NSTextField *status,*usage,*memoryHint;
-    NSButton *send,*clear,*copy,*think,*answerNowButton,*historyButton;
+    NSButton *send,*clear,*copy,*exportButton,*think,*answerNowButton,*historyButton;
     NSPopUpButton *reasoningMenu,*webMenu,*memoryButton;
     NSUserDefaults *memorySettings;
     NSTextField *webPreview;
@@ -202,13 +202,17 @@ static NSButton *button(NSString *title,id target,SEL action){
     [self openWikiTopic:nil];
 }
 - (BOOL)useWiki:(NSString *)text {
-    return !pendingFiles.count && qwiki::requested(text,[self webMode],transcript.current.wiki.count>0);
+    if(pendingFiles.count) return NO;
+    NSString *trimmed=[text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if(![trimmed.lowercaseString hasPrefix:@"/wiki"] && qexport::detectRequest(text).active()) return NO;
+    return qwiki::requested(text,[self webMode],transcript.current.wiki.count>0);
 }
 - (void)previewWeb {
     NSString *line=@"",*tip=nil;
     NSColor *ink=NSColor.secondaryLabelColor;
     if(!running && (input.string.length || pendingFiles.count)){
         NSString *fact=q4::memoryRequest(input.string);
+        auto exportReq=fact?qexport::Request{}:qexport::detectRequest(input.string);
         BOOL wiki=!fact && [self useWiki:input.string];
         auto plan=(fact || pendingFiles.count || wiki)?qweb::Plan{}:qweb::plan(input.string,[self webMode]);
         if(fact){
@@ -218,6 +222,7 @@ static NSButton *button(NSString *title,id target,SEL action){
             BOOL movie=NO;
             for(QwenAttachment *f in pendingFiles) if(qfiles::isVideo(f.url.pathExtension)) movie=YES;
             line=movie?@"Local files  ·  Video frames + local speech transcription  ·  Web off":@"Local files  ·  Web off  ·  Extracted content saved in this chat";
+            if(exportReq.active()) line=[line stringByAppendingFormat:@"  ·  %@",qexport::previewLabel(exportReq)];
             if(modelConfig.muse()) for(QwenAttachment *f in pendingFiles){
                 if(f.image || !qfiles::isDocument(f.url.pathExtension.lowercaseString)){
                     line=@"Choose Qwen4 for images and videos, or remove them to use Muse.";
@@ -236,13 +241,19 @@ static NSButton *button(NSString *title,id target,SEL action){
             ink=NSColor.systemOrangeColor;
         }else if(!plan.query.empty()){
             line=[@"Search on send  ·  " stringByAppendingString:qweb::reader::fromBytes(plan.query)];
+            if(exportReq.active()) line=[line stringByAppendingFormat:@"  ·  %@",qexport::previewLabel(exportReq)];
             tip=@"Only the displayed search terms go to search services. Result pages are opened automatically.";
             ink=NSColor.linkColor;
         }else if(!plan.urls.empty()){
             NSMutableArray *urls=[NSMutableArray new];
             for(auto &u:plan.urls) [urls addObject:qweb::reader::fromBytes(u)];
             line=[@"Read on send  ·  " stringByAppendingString:[urls componentsJoinedByString:@"  ·  "]];
+            if(exportReq.active()) line=[line stringByAppendingFormat:@"  ·  %@",qexport::previewLabel(exportReq)];
             tip=@"The app will request these links directly, without a search.";
+            ink=NSColor.linkColor;
+        }else if(exportReq.active()){
+            line=[qexport::previewLabel(exportReq) stringByAppendingString:@"  ·  Local on this Mac"];
+            tip=@"Anees will build the requested file natively on this Mac and attach Save As, Open and Finder actions below the reply.";
             ink=NSColor.linkColor;
         }else line=@"Local answer  ·  No web request";
     }
@@ -377,6 +388,10 @@ static NSButton *button(NSString *title,id target,SEL action){
     NSMenuItem *file=[main addItemWithTitle:@"File" action:nil keyEquivalent:@""];
     file.submenu=[[NSMenu alloc] initWithTitle:@"File"];
     [file.submenu addItemWithTitle:@"Attach Files…" action:@selector(pickFiles:) keyEquivalent:@"o"].target=self;
+    [file.submenu addItem:NSMenuItem.separatorItem];
+    auto expItem=[file.submenu addItemWithTitle:@"Export Reply…" action:@selector(exportReply:) keyEquivalent:@"e"];
+    expItem.keyEquivalentModifierMask=NSEventModifierFlagCommand|NSEventModifierFlagShift;
+    expItem.target=self;
     NSMenuItem *edit=[main addItemWithTitle:@"Edit" action:nil keyEquivalent:@""];
     edit.submenu=[[NSMenu alloc] initWithTitle:@"Edit"];
     for(NSString *action in @[@"Undo",@"Cut",@"Copy",@"Paste",@"Select All"]) {
@@ -425,10 +440,19 @@ static NSButton *button(NSString *title,id target,SEL action){
     copy=button(@"Copy reply",self,@selector(copyReply:));
     copy.enabled=NO;
     copy.toolTip=@"Copy the formatted answer. Use ⇧⌘C for the original Markdown.";
+    exportButton=[NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"square.and.arrow.up" accessibilityDescription:@"Export reply"]
+                                    target:self action:@selector(exportReply:)];
+    exportButton.controlSize=NSControlSizeLarge;
+    exportButton.enabled=NO;
+    exportButton.toolTip=@"Export the latest reply to PDF, DOCX, DOC, XLSX, XLS, PPTX, MD, HTML, RTF, CSV or TXT (⇧⌘E).";
+    exportButton.accessibilityLabel=@"Export reply";
     auto log=area(NO); chat=(NSTextView *)log.documentView;
     transcript=[[Transcript alloc] initWithView:chat];
     __weak LocalChat *owner=self;
     transcript.openTopic=^(NSString *topic){[owner openWikiTopic:topic];};
+    transcript.saveFile=^(AneesGeneratedFile *f){[owner saveGeneratedFile:f];};
+    transcript.openFile=^(AneesGeneratedFile *f){[owner openGeneratedFile:f];};
+    transcript.revealFile=^(AneesGeneratedFile *f){[owner revealGeneratedFile:f];};
     auto field=area(YES); input=(NSTextView *)field.documentView;
     input.delegate=self;
     [self setupFiles];
@@ -490,7 +514,7 @@ static NSButton *button(NSString *title,id target,SEL action){
     spinner.style=NSProgressIndicatorStyleSpinning;
     spinner.controlSize=NSControlSizeSmall;
     spinner.displayedWhenStopped=NO;
-    for(NSView *v in @[title,usage,clear,historyButton,copy,memoryButton,log,fileBar,field,webPreview,status,controls,send,spinner,welcome]){
+    for(NSView *v in @[title,usage,clear,historyButton,copy,exportButton,memoryButton,log,fileBar,field,webPreview,status,controls,send,spinner,welcome]){
         [root addSubview:v];
         v.translatesAutoresizingMaskIntoConstraints=NO;
     }
@@ -503,9 +527,11 @@ static NSButton *button(NSString *title,id target,SEL action){
         [clear.centerYAnchor constraintEqualToAnchor:title.centerYAnchor constant:8],
         [historyButton.trailingAnchor constraintEqualToAnchor:clear.leadingAnchor constant:-8],
         [historyButton.centerYAnchor constraintEqualToAnchor:clear.centerYAnchor],
-        [copy.trailingAnchor constraintEqualToAnchor:historyButton.leadingAnchor constant:-8],
+        [exportButton.trailingAnchor constraintEqualToAnchor:historyButton.leadingAnchor constant:-8],
+        [exportButton.centerYAnchor constraintEqualToAnchor:clear.centerYAnchor],
+        [copy.trailingAnchor constraintEqualToAnchor:exportButton.leadingAnchor constant:-6],
         [copy.centerYAnchor constraintEqualToAnchor:clear.centerYAnchor],
-        [memoryButton.widthAnchor constraintEqualToConstant:126],
+        [memoryButton.widthAnchor constraintEqualToConstant:122],
         [memoryButton.trailingAnchor constraintEqualToAnchor:copy.leadingAnchor constant:-8],
         [memoryButton.centerYAnchor constraintEqualToAnchor:clear.centerYAnchor],
         [usage.trailingAnchor constraintLessThanOrEqualToAnchor:memoryButton.leadingAnchor constant:-8],
@@ -677,13 +703,140 @@ static NSButton *button(NSString *title,id target,SEL action){
         return !running && historyDirectory && !window.attachedSheet &&
                (item.action!=@selector(rememberFact:) || [self memoryEnabled]);
     if(item.action==@selector(pickFiles:)) return attach.enabled;
-    if(item.action==@selector(copyMarkdown:)) return copy.enabled;
+    if(item.action==@selector(copyMarkdown:) || item.action==@selector(exportReply:)) return copy.enabled && !running && !window.attachedSheet;
     return YES;
 }
 - (void)copyMarkdown:(id)sender {
     if(!copy.enabled || !transcript.current.source.length) return;
     [NSPasteboard.generalPasteboard clearContents];
     [NSPasteboard.generalPasteboard setString:transcript.current.source forType:NSPasteboardTypeString];
+}
+- (BOOL)ensureGeneratedFile:(AneesGeneratedFile *)file {
+    if(!file) return NO;
+    if(file.path.length && [NSFileManager.defaultManager isReadableFileAtPath:file.path]) return YES;
+    return qexport::materialize(file,historyDirectory,!file.fromTag);
+}
+- (void)saveGeneratedFile:(AneesGeneratedFile *)file {
+    if(running || window.attachedSheet) return;
+    if(![self ensureGeneratedFile:file]){
+        status.stringValue=@"Could not prepare the generated file.";
+        NSBeep();
+        return;
+    }
+    NSSavePanel *panel=[NSSavePanel savePanel];
+    panel.canCreateDirectories=YES;
+    panel.nameFieldStringValue=file.name;
+    panel.prompt=@"Save";
+    panel.message=[NSString stringWithFormat:@"Save generated %@ file.",file.ext.uppercaseString];
+    NSURL *downloads=[NSFileManager.defaultManager URLsForDirectory:NSDownloadsDirectory inDomains:NSUserDomainMask].firstObject;
+    if(downloads) panel.directoryURL=downloads;
+    [panel beginSheetModalForWindow:window completionHandler:^(NSModalResponse result){
+        if(result!=NSModalResponseOK || !panel.URL) return;
+        NSData *bytes=[NSData dataWithContentsOfFile:file.path];
+        NSError *err=nil;
+        if(bytes.length && [bytes writeToURL:panel.URL options:NSDataWritingAtomic error:&err]){
+            self->status.stringValue=[NSString stringWithFormat:@"Saved %@",panel.URL.lastPathComponent];
+            self->status.toolTip=panel.URL.path;
+        }else{
+            self->status.stringValue=@"Could not save file.";
+            self->status.toolTip=err.localizedDescription;
+            NSBeep();
+        }
+    }];
+}
+- (void)openGeneratedFile:(AneesGeneratedFile *)file {
+    if(!file || !qexport::canOpenDirectly(file.ext)) return;
+    if(![self ensureGeneratedFile:file]){
+        status.stringValue=@"Could not open generated file.";
+        NSBeep();
+        return;
+    }
+    [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:file.path]];
+}
+- (void)revealGeneratedFile:(AneesGeneratedFile *)file {
+    if(![self ensureGeneratedFile:file]){
+        status.stringValue=@"Could not locate generated file.";
+        NSBeep();
+        return;
+    }
+    [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:file.path]]];
+}
+- (void)exportFormatChanged:(NSPopUpButton *)sender {
+    NSSavePanel *panel=(NSSavePanel *)sender.window;
+    if(![panel isKindOfClass:NSSavePanel.class]) return;
+    NSString *ext=sender.selectedItem.representedObject;
+    if(!ext.length) return;
+    NSString *cur=panel.nameFieldStringValue?:@"Anees_Reply";
+    NSString *stem=[cur stringByDeletingPathExtension];
+    if(!stem.length) stem=@"Anees_Reply";
+    panel.nameFieldStringValue=[stem stringByAppendingPathExtension:ext];
+}
+- (void)exportReply:(id)sender {
+    if(running || window.attachedSheet || !transcript.current.source.length) return;
+    NSString *source=[transcript.current.source copy];
+    NSString *prompt=[transcript.current.prompt copy];
+    NSArray<NSArray<NSString *> *> *formats=@[
+        @[@"PDF Document (.pdf)",@"pdf"],
+        @[@"Word Document (.docx)",@"docx"],
+        @[@"Word 97-2004 (.doc)",@"doc"],
+        @[@"Excel Workbook (.xlsx)",@"xlsx"],
+        @[@"Excel 97-2003 (.xls)",@"xls"],
+        @[@"PowerPoint Presentation (.pptx)",@"pptx"],
+        @[@"Markdown (.md)",@"md"],
+        @[@"HTML Document (.html)",@"html"],
+        @[@"Rich Text (.rtf)",@"rtf"],
+        @[@"CSV Spreadsheet (.csv)",@"csv"],
+        @[@"Plain Text (.txt)",@"txt"]
+    ];
+    NSSavePanel *panel=[NSSavePanel savePanel];
+    panel.canCreateDirectories=YES;
+    panel.prompt=@"Export";
+    panel.message=@"Export the latest Anees reply to a local file.";
+    panel.nameFieldStringValue=qexport::deriveFilename(source,prompt,@"pdf");
+    NSURL *downloads=[NSFileManager.defaultManager URLsForDirectory:NSDownloadsDirectory inDomains:NSUserDomainMask].firstObject;
+    if(downloads) panel.directoryURL=downloads;
+    NSView *acc=[[NSView alloc] initWithFrame:NSMakeRect(0,0,340,38)];
+    NSTextField *lbl=label(@"Format:",13,NSFontWeightRegular,NSColor.labelColor);
+    NSPopUpButton *pop=[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    for(NSArray<NSString *> *row in formats){
+        [pop addItemWithTitle:row[0]];
+        pop.lastItem.representedObject=row[1];
+    }
+    pop.target=self;
+    pop.action=@selector(exportFormatChanged:);
+    lbl.translatesAutoresizingMaskIntoConstraints=NO;
+    pop.translatesAutoresizingMaskIntoConstraints=NO;
+    [acc addSubview:lbl]; [acc addSubview:pop];
+    [NSLayoutConstraint activateConstraints:@[
+        [lbl.leadingAnchor constraintEqualToAnchor:acc.leadingAnchor constant:16],
+        [lbl.centerYAnchor constraintEqualToAnchor:acc.centerYAnchor],
+        [pop.leadingAnchor constraintEqualToAnchor:lbl.trailingAnchor constant:8],
+        [pop.trailingAnchor constraintEqualToAnchor:acc.trailingAnchor constant:-16],
+        [pop.centerYAnchor constraintEqualToAnchor:acc.centerYAnchor]
+    ]];
+    panel.accessoryView=acc;
+    [panel beginSheetModalForWindow:window completionHandler:^(NSModalResponse result){
+        if(result!=NSModalResponseOK || !panel.URL) return;
+        NSString *chosenExt=pop.selectedItem.representedObject?:@"pdf";
+        NSString *targetName=panel.URL.lastPathComponent;
+        if(!targetName.pathExtension.length) targetName=[targetName stringByAppendingPathExtension:chosenExt];
+        try {
+            NSData *data=qexport::generateBytes(source,targetName,true);
+            NSError *err=nil;
+            if(data.length && [data writeToURL:panel.URL options:NSDataWritingAtomic error:&err]){
+                self->status.stringValue=[NSString stringWithFormat:@"Exported %@",panel.URL.lastPathComponent];
+                self->status.toolTip=panel.URL.path;
+            }else{
+                self->status.stringValue=@"Could not export reply.";
+                self->status.toolTip=err.localizedDescription;
+                NSBeep();
+            }
+        }catch(const std::exception &e){
+            self->status.stringValue=@"Could not export reply.";
+            self->status.toolTip=[NSString stringWithUTF8String:e.what()];
+            NSBeep();
+        }
+    }];
 }
 - (void)toggleCache:(NSMenuItem *)item {
     if(modelConfig.muse() || !modelConfig.streamed()) return;
@@ -715,6 +868,7 @@ static NSButton *button(NSString *title,id target,SEL action){
     if(!files.count && ![text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length) return;
     BOOL wiki=[self useWiki:text];
     NSArray *wikiContext=wiki?(transcript.current.wiki?:@[]):nil;
+    const auto exportReq=wiki?qexport::Request{}:qexport::detectRequest(text);
     auto mode=(files.count || wiki)?qweb::Mode::Offline:[self webMode];
     const auto plan=qweb::plan(text,mode);
     if(!plan.error.empty()){
@@ -728,7 +882,7 @@ static NSButton *button(NSString *title,id target,SEL action){
     const unsigned requested=unsigned(reasoningMenu.selectedTag);
     BOOL spare=!modelConfig.muse() && modelConfig.streamed() && cacheItem.state==NSControlStateValueOn;
     stopped=false; answerRequested=false;
-    running=YES; voiceButton.enabled=NO; modelButton.enabled=clear.enabled=think.enabled=copy.enabled=historyButton.enabled=memoryButton.enabled=webMenu.enabled=NO;
+    running=YES; voiceButton.enabled=NO; modelButton.enabled=clear.enabled=think.enabled=copy.enabled=exportButton.enabled=historyButton.enabled=memoryButton.enabled=webMenu.enabled=NO;
     [self refreshFiles];
     [historyPopover close];
     [drafts removeObjectForKey:chatID?:@""];
@@ -748,13 +902,14 @@ static NSButton *button(NSString *title,id target,SEL action){
     dispatch_async(queue, ^{
         @autoreleasepool {
             [self generate:text thinking:thinking budget:requested spare:spare prior:prior web:plan mode:mode
-                     files:files visuals:priorVisuals memory:memoryDirectory wiki:wikiContext];
+                     files:files visuals:priorVisuals memory:memoryDirectory wiki:wikiContext exportRequest:exportReq];
         }
     });
 }
 - (void)generate:(NSString *)text thinking:(BOOL)thinking budget:(unsigned)requested spare:(BOOL)spare prior:(NSData *)prior
              web:(const qweb::Plan &)plan mode:(qweb::Mode)mode files:(NSArray<QwenAttachment *> *)files
-         visuals:(NSArray *)priorVisuals memory:(NSURL *)memoryDirectory wiki:(NSArray *)wikiContext {
+         visuals:(NSArray *)priorVisuals memory:(NSURL *)memoryDirectory wiki:(NSArray *)wikiContext
+   exportRequest:(qexport::Request)exportReq {
     NSString *error=nil;
     NSString *memoryNote=nil;
     BOOL cancelled=NO,started=NO,readingFiles=NO;
@@ -881,8 +1036,18 @@ static NSButton *button(NSString *title,id target,SEL action){
                 [self checkpoint:NO];
             });
         };
-        if(files.count) session->turn(content.question,content.prefix,content.visuals);
-        else {
+        auto addExportGuidance=[&](std::vector<int> &targetPrefix,const std::string &promptText){
+            if(!exportReq.active() || wikiContext) return;
+            auto guide=tokenizer->encode(qexport::promptInstruction(exportReq));
+            const size_t projected=session->tokens.size()+targetPrefix.size()+guide.size()+
+                tokenizer->turn(promptText,session->tokens.empty(),thinking).size();
+            if(projected+256<q4::Options{}.ctx)
+                targetPrefix.insert(targetPrefix.end(),guide.begin(),guide.end());
+        };
+        if(files.count){
+            addExportGuidance(content.prefix,content.question);
+            session->turn(content.question,content.prefix,content.visuals);
+        }else {
             std::vector<int> prefix=std::move(docs.prefix);
             if(!wikiContext && memoryDirectory && plan.query.empty() && plan.urls.empty()){
                 try {
@@ -892,6 +1057,7 @@ static NSButton *button(NSString *title,id target,SEL action){
                     memoryNote=[NSString stringWithFormat:@"Saved memories unavailable — %s",e.what()];
                 }
             }
+            addExportGuidance(prefix,result.prompt);
             if(stopped) throw Cancelled();
             session->turn(result.prompt,prefix);
         }
@@ -952,10 +1118,15 @@ static NSButton *button(NSString *title,id target,SEL action){
             }else if(!notice && stats.stopped){
                 notice=@"Stopped.";
             }
+            if(!error && !cancelled && reply.body.length){
+                auto generated=qexport::finalizeReply(reply.body,text,stats.stopped?qexport::Request{}:exportReq,self->historyDirectory);
+                if(generated.count) reply.generatedFiles=generated;
+            }
             [self->transcript finish:notice];
         }
         self->copy.title=reply.onlyReasoning?@"Copy reasoning":@"Copy reply";
         self->copy.enabled=reply.source.length>0;
+        self->exportButton.enabled=self->copy.enabled;
         [self->spinner stopAnimation:nil];
         if(error || cancelled){
             if(!self->input.string.length){self->input.string=text; self->input.needsDisplay=YES;}
@@ -982,6 +1153,12 @@ static NSButton *button(NSString *title,id target,SEL action){
                 self->status.toolTip=self->status.toolTip.length?
                     [memoryNote stringByAppendingFormat:@"\n%@",self->status.toolTip]:memoryNote;
             }
+            if(reply.generatedFiles.count){
+                NSString *note=reply.generatedFiles.count==1?
+                    [NSString stringWithFormat:@"Generated %@",reply.generatedFiles.firstObject.name]:
+                    [NSString stringWithFormat:@"Generated %lu files",(unsigned long)reply.generatedFiles.count];
+                self->status.stringValue=[note stringByAppendingFormat:@"   ·   %@",self->status.stringValue];
+            }
         }
         if(started && self->historyDirectory){
             self->historyDirty=YES;
@@ -1005,6 +1182,7 @@ static NSButton *button(NSString *title,id target,SEL action){
 #include "test-web.h"
 #include "test-attachments.h"
 #include "test-wiki.h"
+#include "test-export.h"
 
 int main(int argc,char **argv){
     @autoreleasepool {
@@ -1047,6 +1225,11 @@ int main(int argc,char **argv){
             [delegate setup];
             try {return [delegate checkWiki:string(argv[1])=="--check-wiki-live"]?0:14;}
             catch(const std::exception &e){std::cerr<<e.what()<<"\n";return 14;}
+        }
+        if(argc==2 && (string(argv[1])=="--check-export" || string(argv[1])=="--check-export-live")){
+            [delegate setup];
+            try {return [delegate checkExport:string(argv[1])=="--check-export-live"]?0:20;}
+            catch(const std::exception &e){std::cerr<<e.what()<<"\n";return 20;}
         }
         if(argc==2 && (string(argv[1])=="--check-web" || string(argv[1])=="--check-web-live")){
             [delegate setup];

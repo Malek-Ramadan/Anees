@@ -39,6 +39,7 @@
         @[@"يا أنيس، إزاي بتشتغل؟",@"How Anees works"],
         @[@"ما هي معماريتك؟",@"Qwen4 model architecture"],
         @[@"What version of Anees is this?",@"Versions and model limits"],
+        @[@"Can Anees generate PDF files?",@"Generate and export files"],
         @[@"/wiki speculative decoding",@"Speculative decoding and the Q8 draft head"]
     ]){
         NSString *query=pair[0];

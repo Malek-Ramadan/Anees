@@ -22,7 +22,7 @@ OWNERS = (
     ("engine", r"native/test-memory\.py$"),
     ("overview", r"native/mac\.mm$"),
     ("memory", r"native/(test-)?(chat-)?(memory|history|private-db)"),
-    ("inputs", r"(native/(test-)?(attachment|speech|vision|web|build-speech)|download-(vision|speech))"),
+    ("inputs", r"(native/(test-)?(attachment|file-export|export|speech|vision|web|build-speech)|download-(vision|speech))"),
     ("guide", r"native/(test-)?(markdown|transcript|reply|model-panel|models)"),
     ("engine", r"native/.*\.(metal|h)$|native/(test-(context|experts|gdn|iq2|loading|paged|q4|resume|ring|tokenizer)|pack-q4|layout)"),
     ("integrations", r"mcp/|native/main\.mm$|(?:server|chat|use-local-model|qwen-|tools/print-api-key)"),

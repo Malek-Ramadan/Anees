@@ -139,6 +139,7 @@ static NSString *historyTitle(NSString *text,NSUInteger limit) {
     welcome.hidden=transcript.current!=nil;
     copy.title=transcript.current.onlyReasoning?@"Copy reasoning":@"Copy reply";
     copy.enabled=transcript.current.source.length>0;
+    exportButton.enabled=copy.enabled;
     status.stringValue=record?[NSString stringWithFormat:@"Saved chat   ·   %@",chatTitle]:@"Chats saved on this Mac";
     status.toolTip=chatTitle;
     input.string=drafts[chatID?:@""]?:@"";

@@ -8,7 +8,9 @@
 namespace qwiki {
 static std::string identity(q4::ModelConfig config){
     return std::string("You are Anees (أنيس), a native macOS assistant powered by ")+config.name()+
-        " running locally. When saved notes from the user are supplied, use those facts to answer relevant questions.";
+        " running locally. When saved notes from the user are supplied, use those facts to answer relevant questions. "
+        "Only when the user asks to create, export or download a file (such as PDF, DOCX, DOC, XLSX, XLS, PPTX, MD, CSV, HTML, RTF, TXT or code/data), "
+        "wrap each file's content inside <anees-file name=\"filename.ext\">...</anees-file> tags and Anees builds the real downloadable file locally.";
 }
 
 static NSArray<NSDictionary *> *sections(){
@@ -60,6 +62,7 @@ static bool requested(NSString *text,qweb::Mode mode,bool wasWiki){
         "features?|capabilities|limits?|limitations|settings?|shortcuts?|documentation|wiki|offline|locally|privacy|private|data|internet|cloud|"
         "memories|memory|history|database|sqlite|save|store|storage|encrypt\\w*|recall|forget|learn|trained|thinking|reasoning|"
         "voice mode|live desktop|desktop control|outlook commands|microphone|spoken replies|attachments?|transcri\\w*|screenshots?|vision|codex|mcp|speed|slow|generate (?:an? )?(?:answers?|replies|responses?)|"
+        "export\\w*|pdf|docx?|xlsx?|pptx?|file (?:formats?|generation|export)|"
         "search the web|access the (?:web|internet)|read (?:my )?files|process (?:images|videos|files)|see (?:images|videos))\\b|"
         "معماري|بني[ةت]|هيكل|تصميم|مكونات|نموذج|موديل|ذاكر|تخز|بتحفظ|بتفتكر|خصوصي|المحادثات|انترنت|اوفلاين|محلي|طبقات|معالج|قدرات|اصدار|مميزات|مبني|مكتوب|ملفات|صور|فيديو");
     if(about && topic){
@@ -126,6 +129,7 @@ static NSArray<NSDictionary *> *rank(NSString *question,NSArray<NSString *> *pre
     hint(@"outlook commands|open outlook|unread messages", @"Open Outlook and filter unread mail");
     hint(@"voice mode|voice session|microphone|spoken repl|تسجيل الصوت|الميكروفون|وضع الصوت", @"Start a private voice session");
     hint(@"microphone|record (?:my|a|your)|spoken repl|الميكروفون|تسجيل الصوت", @"Record and speak on the Mac");
+    hint(@"\\b(?:generate|create|export|download|save)\\s+(?:a\\s+|an\\s+)?(?:file|files|pdf|docx?|xlsx?|pptx?|csv|md|markdown|word|excel|powerpoint|spreadsheet|document)|file\\s+(?:export|generation)|ملف|تصدير", @"Generate and export files");
     hint(@"\\b(?:features|capabilities|limitations|can you do|what can)\\b|قدرات|ايه|مميزات|ان تفعل", @"Capabilities and limits");
     hint(@"\\b(?:video|videos)\\b|فيديو", @"How much of a video can Anees see?");
     hint(@"\\b(?:images?|screenshots?|vision)\\b|صور", @"How does Anees see images and read screenshots?");

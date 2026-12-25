@@ -38,7 +38,7 @@ A normal launch restores that app’s model and loading preferences and its last
 
 History restores the original model family because Qwen4 and Muse use different token IDs. Existing chats without a Muse marker open with Qwen4. A family change through History selects Hybrid with the edition’s Qwen4 default or the saved Muse format. If that Muse file is missing, Anees looks for another installed Muse format. An older Qwen-only app cannot open Muse records.
 
-History loads summaries first. Opening a conversation restores messages, Markdown, reasoning, notices, Think mode and its last budget. The next request rebuilds the model state from the committed token IDs and any saved visual features. Transcripts and source details remain available when saved with the chat. Reopening a chat does not repeat the original web lookup.
+History loads summaries first. Opening a conversation restores messages, Markdown, reasoning, notices, Think mode and its last budget. The next request rebuilds the model state from the committed token IDs and any saved visual features. Transcripts, source details and generated file cards remain available when saved with the chat; saved exports are recreated on demand without embedding large binary files in SQLite. Reopening a chat does not repeat the original web lookup.
 
 ## Interrupted replies, autosave and conflicting edits
 
@@ -48,7 +48,7 @@ If two windows edit the same conversation, a revision check prevents a stale sav
 
 ## Where are chats and memories stored? Are they encrypted?
 
-Both Mac builds keep SQLite files in `~/Library/Application Support/Qwen4 Local/`. The original folder name preserves access to data from before the rename. `history.sqlite3` contains saved chats, including content the model received from files, websites and recalled notes. `memories.sqlite3` holds saved facts, categories and timestamps. These files are separate from the model downloads.
+Both Mac builds keep SQLite files in `~/Library/Application Support/Qwen4 Local/`. The original folder name preserves access to data from before the rename. `history.sqlite3` contains saved chats, including content the model received from files, websites and recalled notes. `memories.sqlite3` holds saved facts, categories and timestamps. Generated files are materialized under `Exports/` inside that folder with owner-only, non-executable permissions. These files are separate from the model downloads.
 
 The app checks ownership, sets owner-only file and directory permissions and enables SQLite secure deletion. It adds no separate database encryption. Anyone with access through your account or a backup may still see the data. Clearing a database entry cannot erase independent copies.
 

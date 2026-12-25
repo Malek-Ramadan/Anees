@@ -2,7 +2,7 @@
 
 ## How Anees knows about itself
 
-The system message in a new Mac chat identifies Anees and its selected language model. It explains how to use any saved facts the app supplies. For a question about Anees, including Voice mode, the app looks up relevant sections in the bundled wiki and supplies the current app version, model, quantization and loading mode. It refreshes these details on each wiki turn. The visible prompt stays as typed. The links beneath the reply identify the sections supplied. Opening a link or searching Help does not call the model.
+The system message in a new Mac chat identifies Anees and its selected language model. It explains how to use any saved facts the app supplies and how to wrap requested downloadable files for local generation. For a question about Anees, including Voice mode, the app looks up relevant sections in the bundled wiki and supplies the current app version, model, quantization and loading mode. It refreshes these details on each wiki turn. The visible prompt stays as typed. The links beneath the reply identify the sections supplied. Opening a link or searching Help does not call the model.
 
 The documentation is independent of personal memories and works with Memory Off. A wiki turn skips new saved-memory retrieval and web requests. Previous chat tokens still provide conversation context. The CLI and MCP tools use their own prompts.
 

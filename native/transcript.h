@@ -1,6 +1,7 @@
 #pragma once
 #include "markdown.h"
 #include "web-citations.h"
+#include "file-export.h"
 
 // Each answer owns just its range in the transcript. Earlier replies stay
 // selectable while a new one streams or a disclosure changes height.
@@ -10,6 +11,7 @@
 @property(nonatomic,copy) NSString *webInfo;
 @property(nonatomic,copy) NSArray<NSDictionary *> *sources;
 @property(nonatomic,copy) NSArray<NSString *> *wiki;
+@property(nonatomic,copy) NSArray<AneesGeneratedFile *> *generatedFiles;
 @property(nonatomic) NSRange range;
 @property(nonatomic) BOOL thinking,expanded,showSpeech;
 @property(nonatomic,readonly) BOOL onlyReasoning;
@@ -28,8 +30,10 @@
     return _thought.length && ![_body stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length;
 }
 - (NSString *)source {
-    if(self.onlyReasoning || !_sources.count || !_body.length) return self.onlyReasoning?_thought:_body;
-    NSMutableString *result=[_body mutableCopy];
+    if(self.onlyReasoning) return _thought;
+    NSString *clean=qexport::cleanSourceForCopy(_body);
+    if(!_sources.count || !clean.length) return clean;
+    NSMutableString *result=[clean mutableCopy];
     [result appendFormat:@"\n\n### Sources  ·  %@\n\n",_webInfo];
     NSUInteger n=0;
     for(NSDictionary *row in _sources)
@@ -65,7 +69,66 @@
             if(_body.length) [out appendAttributedString:markdown::label(@"Answer",NSColor.systemBlueColor,9)];
         }
     }
-    if(_body.length) [out appendAttributedString:citations::answer(_body,_sources)];
+    if(_body.length){
+        auto parsed=qexport::parseReply(_body,YES);
+        if(parsed.files.count){
+            if(parsed.prose.length) [out appendAttributedString:citations::answer(parsed.prose,_sources)];
+            // While streaming (before generatedFiles are finalized), show clean progress cards
+            // instead of exposing raw <anees-file> tags in the transcript.
+            if(!_generatedFiles.count){
+                for(AneesGeneratedFile *f in parsed.files){
+                    auto style=panel([NSColor.controlAccentColor colorWithAlphaComponent:.07],10);
+                    NSString *line=[NSString stringWithFormat:@"%@ %@  ·  %@\n",
+                        f.inProgress?@"Generating":@"Prepared",f.name,f.ext.uppercaseString];
+                    [out appendAttributedString:text(line,[NSFont systemFontOfSize:13 weight:NSFontWeightMedium],
+                                                     NSColor.secondaryLabelColor,style)];
+                }
+            }
+        }else{
+            [out appendAttributedString:citations::answer(_body,_sources)];
+        }
+    }
+    if(_generatedFiles.count && !_thinking){
+        NSUInteger idx=0;
+        for(AneesGeneratedFile *f in _generatedFiles){
+            auto style=panel([NSColor.controlAccentColor colorWithAlphaComponent:.085],11);
+            [style.textBlocks.firstObject setWidth:.6 type:NSTextBlockValueTypeAbsolute forLayer:NSTextBlockLayerBorder];
+            [style.textBlocks.firstObject setBorderColor:[NSColor.controlAccentColor colorWithAlphaComponent:.32]];
+            NSString *meta=f.byteSize?[NSString stringWithFormat:@"%@  ·  %@",f.ext.uppercaseString,qexport::formatSize(f.byteSize)]:f.ext.uppercaseString;
+            NSString *header=[NSString stringWithFormat:@"%@   ·   %@\n",f.name,meta];
+            [out appendAttributedString:text(header,[NSFont systemFontOfSize:13.5 weight:NSFontWeightSemibold],
+                                             NSColor.labelColor,style)];
+            BOOL openable=qexport::canOpenDirectly(f.ext);
+            NSString *previewLabel=f.expanded?@"▾ Hide preview":@"▸ Preview";
+            NSMutableString *actions=[NSMutableString stringWithString:@"Save As…"];
+            if(openable) [actions appendString:@"     Open"];
+            [actions appendString:@"     Reveal in Finder"];
+            if(f.content.length) [actions appendFormat:@"     %@",previewLabel];
+            [actions appendString:@"\n"];
+            Rich *bar=[text(actions,[NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium],
+                            NSColor.linkColor,style) mutableCopy];
+            auto bindAction=[&](NSString *labelText,NSString *scheme){
+                NSRange r=[actions rangeOfString:labelText];
+                if(r.location!=NSNotFound)
+                    [bar addAttributes:@{NSLinkAttributeName:scheme,@"AneesFileIndex":@(idx)} range:r];
+            };
+            bindAction(@"Save As…",@"anees:file-save");
+            if(openable) bindAction(@"Open",@"anees:file-open");
+            bindAction(@"Reveal in Finder",@"anees:file-reveal");
+            if(f.content.length) bindAction(previewLabel,@"anees:file-preview");
+            [out appendAttributedString:bar];
+            if(f.expanded && f.content.length){
+                BOOL isDoc=[@[@"pdf",@"docx",@"doc",@"rtf",@"md",@"markdown",@"html",@"htm",@"pptx"] containsObject:f.ext];
+                if(isDoc) [out appendAttributedString:markdown::render(f.content,YES)];
+                else {
+                    Rich *code=[Rich new];
+                    markdown::codeBlock(code,f.content,f.ext,YES);
+                    [out appendAttributedString:code];
+                }
+            }
+            ++idx;
+        }
+    }
     if(_sources.count && !_thinking) [out appendAttributedString:citations::list(_webInfo,_sources)];
     if(_wiki.count && _body.length && !_thinking){
         [out appendAttributedString:markdown::label(@"Anees Wiki",NSColor.secondaryLabelColor,8)];
@@ -89,6 +152,9 @@
 }
 @property(nonatomic,readonly) QwenReply *current;
 @property(nonatomic,copy) void (^openTopic)(NSString *);
+@property(nonatomic,copy) void (^saveFile)(AneesGeneratedFile *);
+@property(nonatomic,copy) void (^openFile)(AneesGeneratedFile *);
+@property(nonatomic,copy) void (^revealFile)(AneesGeneratedFile *);
 - (instancetype)initWithView:(NSTextView *)target;
 - (void)begin:(NSString *)prompt thinking:(BOOL)thinking;
 - (void)push:(NSString *)piece endsThinking:(BOOL)boundary;
@@ -148,6 +214,13 @@
         if(t.spoken.length) row[@"spoken"]=t.spoken;
         if(t.wiki.count) row[@"wiki"]=t.wiki;
         if(t.sources.count){row[@"sources"]=t.sources;row[@"webInfo"]=t.webInfo;}
+        if(t.generatedFiles.count){
+            NSMutableArray *exports=[NSMutableArray arrayWithCapacity:t.generatedFiles.count];
+            for(AneesGeneratedFile *f in t.generatedFiles){
+                [exports addObject:@{@"name":f.name,@"ext":f.ext,@"fromTag":@(f.fromTag),@"byteSize":@(f.byteSize)}];
+            }
+            row[@"exports"]=[exports copy];
+        }
         [records addObject:[row copy]];
     }
     return records;
@@ -165,6 +238,23 @@
         t.wiki=record[@"wiki"];
         t.sources=record[@"sources"];
         t.webInfo=record[@"webInfo"];
+        NSArray *exports=record[@"exports"];
+        if(exports.count){
+            auto parsed=qexport::parseReply(t.body,NO);
+            NSMutableArray<AneesGeneratedFile *> *restored=[NSMutableArray arrayWithCapacity:exports.count];
+            NSUInteger tagIdx=0;
+            for(NSDictionary *item in exports){
+                AneesGeneratedFile *f=[AneesGeneratedFile new];
+                f.name=item[@"name"];
+                f.ext=item[@"ext"];
+                f.fromTag=[item[@"fromTag"] boolValue];
+                f.byteSize=[item[@"byteSize"] unsignedIntegerValue];
+                if(f.fromTag && tagIdx<parsed.files.count) f.content=parsed.files[tagIdx++].content;
+                else f.content=[t.body stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                [restored addObject:f];
+            }
+            t.generatedFiles=[restored copy];
+        }
         NSAttributedString *rendered=[t display];
         t.range=NSMakeRange(storage.length,rendered.length);
         [storage appendAttributedString:rendered];
@@ -223,6 +313,21 @@
     if([target isEqual:@"anees:wiki"]){
         NSString *title=[textView.textStorage attribute:@"AneesTopic" atIndex:index effectiveRange:nil];
         if(title && self.openTopic) self.openTopic(title);
+        return YES;
+    }
+    if([target hasPrefix:@"anees:file-"]){
+        NSNumber *fileIdx=[textView.textStorage attribute:@"AneesFileIndex" atIndex:index effectiveRange:nil];
+        for(QwenReply *t in turns) if(NSLocationInRange(index,t.range)){
+            if(!fileIdx || fileIdx.unsignedIntegerValue>=t.generatedFiles.count) break;
+            AneesGeneratedFile *f=t.generatedFiles[fileIdx.unsignedIntegerValue];
+            if([target isEqual:@"anees:file-preview"]){
+                f.expanded=!f.expanded;
+                [self refresh:t follow:NO];
+            }else if([target isEqual:@"anees:file-save"] && self.saveFile) self.saveFile(f);
+            else if([target isEqual:@"anees:file-open"] && self.openFile) self.openFile(f);
+            else if([target isEqual:@"anees:file-reveal"] && self.revealFile) self.revealFile(f);
+            break;
+        }
         return YES;
     }
     if([target isEqual:@"qwen:speech"]){
