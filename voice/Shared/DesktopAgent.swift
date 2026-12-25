@@ -829,7 +829,7 @@ struct AgentStep: Equatable {
     static func validAgentText(_ text: String) -> Bool {
         guard !text.isEmpty, text.utf16.count <= 500 else { return false }
         return text.unicodeScalars.allSatisfy { scalar in
-            if scalar == "\n" { return true }
+            if scalar == "\n" || scalar == "\t" { return true }
             switch scalar.properties.generalCategory {
             case .control, .format, .surrogate, .privateUse, .unassigned, .lineSeparator, .paragraphSeparator: return false
             case .spaceSeparator: return scalar == " "
@@ -1563,6 +1563,63 @@ enum AgentExecutor {
         }
     }
 
+    /// Maps printable ASCII characters to real macOS hardware virtual keycodes
+    /// so apps like Microsoft Excel and draw.io reliably enter edit mode and
+    /// receive typed text (avoiding dropped multi-char keyCode-0 batches).
+    nonisolated static func asciiKeyMapping(for ch: Character) -> (code: Int, shift: Bool)? {
+        switch ch {
+        case "a": return (kVK_ANSI_A, false); case "A": return (kVK_ANSI_A, true)
+        case "b": return (kVK_ANSI_B, false); case "B": return (kVK_ANSI_B, true)
+        case "c": return (kVK_ANSI_C, false); case "C": return (kVK_ANSI_C, true)
+        case "d": return (kVK_ANSI_D, false); case "D": return (kVK_ANSI_D, true)
+        case "e": return (kVK_ANSI_E, false); case "E": return (kVK_ANSI_E, true)
+        case "f": return (kVK_ANSI_F, false); case "F": return (kVK_ANSI_F, true)
+        case "g": return (kVK_ANSI_G, false); case "G": return (kVK_ANSI_G, true)
+        case "h": return (kVK_ANSI_H, false); case "H": return (kVK_ANSI_H, true)
+        case "i": return (kVK_ANSI_I, false); case "I": return (kVK_ANSI_I, true)
+        case "j": return (kVK_ANSI_J, false); case "J": return (kVK_ANSI_J, true)
+        case "k": return (kVK_ANSI_K, false); case "K": return (kVK_ANSI_K, true)
+        case "l": return (kVK_ANSI_L, false); case "L": return (kVK_ANSI_L, true)
+        case "m": return (kVK_ANSI_M, false); case "M": return (kVK_ANSI_M, true)
+        case "n": return (kVK_ANSI_N, false); case "N": return (kVK_ANSI_N, true)
+        case "o": return (kVK_ANSI_O, false); case "O": return (kVK_ANSI_O, true)
+        case "p": return (kVK_ANSI_P, false); case "P": return (kVK_ANSI_P, true)
+        case "q": return (kVK_ANSI_Q, false); case "Q": return (kVK_ANSI_Q, true)
+        case "r": return (kVK_ANSI_R, false); case "R": return (kVK_ANSI_R, true)
+        case "s": return (kVK_ANSI_S, false); case "S": return (kVK_ANSI_S, true)
+        case "t": return (kVK_ANSI_T, false); case "T": return (kVK_ANSI_T, true)
+        case "u": return (kVK_ANSI_U, false); case "U": return (kVK_ANSI_U, true)
+        case "v": return (kVK_ANSI_V, false); case "V": return (kVK_ANSI_V, true)
+        case "w": return (kVK_ANSI_W, false); case "W": return (kVK_ANSI_W, true)
+        case "x": return (kVK_ANSI_X, false); case "X": return (kVK_ANSI_X, true)
+        case "y": return (kVK_ANSI_Y, false); case "Y": return (kVK_ANSI_Y, true)
+        case "z": return (kVK_ANSI_Z, false); case "Z": return (kVK_ANSI_Z, true)
+        case "0": return (kVK_ANSI_0, false); case ")": return (kVK_ANSI_0, true)
+        case "1": return (kVK_ANSI_1, false); case "!": return (kVK_ANSI_1, true)
+        case "2": return (kVK_ANSI_2, false); case "@": return (kVK_ANSI_2, true)
+        case "3": return (kVK_ANSI_3, false); case "#": return (kVK_ANSI_3, true)
+        case "4": return (kVK_ANSI_4, false); case "$": return (kVK_ANSI_4, true)
+        case "5": return (kVK_ANSI_5, false); case "%": return (kVK_ANSI_5, true)
+        case "6": return (kVK_ANSI_6, false); case "^": return (kVK_ANSI_6, true)
+        case "7": return (kVK_ANSI_7, false); case "&": return (kVK_ANSI_7, true)
+        case "8": return (kVK_ANSI_8, false); case "*": return (kVK_ANSI_8, true)
+        case "9": return (kVK_ANSI_9, false); case "(": return (kVK_ANSI_9, true)
+        case " ": return (kVK_Space, false)
+        case "-": return (kVK_ANSI_Minus, false); case "_": return (kVK_ANSI_Minus, true)
+        case "=": return (kVK_ANSI_Equal, false); case "+": return (kVK_ANSI_Equal, true)
+        case "[": return (kVK_ANSI_LeftBracket, false); case "{": return (kVK_ANSI_LeftBracket, true)
+        case "]": return (kVK_ANSI_RightBracket, false); case "}": return (kVK_ANSI_RightBracket, true)
+        case "\\": return (kVK_ANSI_Backslash, false); case "|": return (kVK_ANSI_Backslash, true)
+        case ";": return (kVK_ANSI_Semicolon, false); case ":": return (kVK_ANSI_Semicolon, true)
+        case "'": return (kVK_ANSI_Quote, false); case "\"": return (kVK_ANSI_Quote, true)
+        case ",": return (kVK_ANSI_Comma, false); case "<": return (kVK_ANSI_Comma, true)
+        case ".": return (kVK_ANSI_Period, false); case ">": return (kVK_ANSI_Period, true)
+        case "/": return (kVK_ANSI_Slash, false); case "?": return (kVK_ANSI_Slash, true)
+        case "`": return (kVK_ANSI_Grave, false); case "~": return (kVK_ANSI_Grave, true)
+        default: return nil
+        }
+    }
+
     private static func postInput(_ action: AgentAction, display: CGDirectDisplayID, overlay: DesktopOverlay) async throws {
         try await ensureTargetForeground(display: display, action: action)
         let (_, area) = try validateForeground(display: display)
@@ -1641,22 +1698,24 @@ enum AgentExecutor {
         case .type(let text, let submit):
             let cursor = CGEvent(source: nil)?.location ?? CGPoint(x: area.usable.midX, y: area.usable.midY)
             overlay.showLiveCursor(display: display, quartzPoint: cursor, clicking: false, label: "Anees · Typing")
-            var units = [UInt16]()
             for ch in text {
+                try Task.checkCancellation()
                 if ch == "\n" {
-                    if !units.isEmpty { try sendKey(0, unicode: units); units.removeAll(keepingCapacity: true) }
                     try sendKey(kVK_Return)
-                    try await Task.sleep(for: .milliseconds(25))
-                    continue
-                }
-                if units.count + ch.utf16.count > 4 {
+                    try await Task.sleep(for: .milliseconds(28))
+                } else if ch == "\t" {
+                    try sendKey(kVK_Tab)
+                    try await Task.sleep(for: .milliseconds(28))
+                } else if let mapped = asciiKeyMapping(for: ch) {
+                    let units = Array(ch.utf16)
+                    try sendKey(mapped.code, flags: mapped.shift ? [.maskShift] : [], unicode: units)
+                    try await Task.sleep(for: .milliseconds(16))
+                } else {
+                    let units = Array(ch.utf16)
                     try sendKey(0, unicode: units)
-                    units.removeAll(keepingCapacity: true)
-                    try await Task.sleep(for: .milliseconds(18))
+                    try await Task.sleep(for: .milliseconds(16))
                 }
-                units.append(contentsOf: ch.utf16)
             }
-            if !units.isEmpty { try sendKey(0, unicode: units) }
             if submit {
                 try await Task.sleep(for: .milliseconds(35))
                 try sendKey(kVK_Return)

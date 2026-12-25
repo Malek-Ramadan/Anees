@@ -1011,6 +1011,13 @@ extension VoiceSessionTests {
         XCTAssertFalse(AgentPromptBuilder.isDiagramGoal("draw a box in draw.io using the mouse"))
         XCTAssertNil(AgentFastPath.parse("Open Excel and draw the payroll template"))
 
+        // 4. Hardware virtual keycode mapper covers Excel/draw.io ASCII typing
+        XCTAssertEqual(AgentExecutor.asciiKeyMapping(for: "A")?.shift, true)
+        XCTAssertEqual(AgentExecutor.asciiKeyMapping(for: "a")?.shift, false)
+        XCTAssertEqual(AgentExecutor.asciiKeyMapping(for: "=")?.shift, false)
+        XCTAssertEqual(AgentExecutor.asciiKeyMapping(for: "(")?.shift, true)
+        XCTAssertNil(AgentExecutor.asciiKeyMapping(for: "م"))
+
         // 5. Blind clicks returned during fastDiagramStep/fastSpreadsheetStep must be rejected and retried
         final class BlindClickThenDiagramProvider: NSObject, AneesVoiceProvider {
             var calls = 0
