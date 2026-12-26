@@ -935,7 +935,9 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 ])
                 let preferOfflineDrawIO = AgentExecutor.findInstalledApp(named: "draw.io") != nil
                 let needsAccurateOCR = goal.unicodeScalars.contains { (0x0600...0x06FF).contains($0.value) }
+                let simpleOpenApp = AgentPromptBuilder.isSimpleOpenAppGoal(goal)
                 var openedURLHosts: Set<String> = []
+                var openedApps: Set<String> = []
                 var recentActionKeys: [String] = []
                 for stepNum in (history.count + 1)...maxSteps {
                     try Task.checkCancellation()
@@ -1115,8 +1117,24 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         break
                     }
 
-                    // Anti-loop guard: prevent opening duplicate search/browser tabs or
-                    // repeating the exact same action endlessly when a page is already open.
+                    // Anti-loop guard: prevent opening duplicate search/browser tabs,
+                    // reopening already-opened apps, or repeating the same action endlessly.
+                    if case .openApp(let appName) = step.action {
+                        let normApp = AgentExecutor.normalizeAppName(appName).lowercased()
+                        if openedApps.contains(normApp) {
+                            VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
+                                                         turnId: metrics.turnId, step: stepNum,
+                                                         meta: ["reason": "duplicate_app", "app": normApp])
+                            self.overlay.clearHighlight()
+                            self.overlay.clearLiveCursor()
+                            let summary = "Already opened \(appName)."
+                            self.recordAgentContext(goal: goal, outcome: summary)
+                            self.agentProgress = nil
+                            self.pausedGoal = nil
+                            self.finishOutcome(.verified(summary), turn: turn)
+                            return
+                        }
+                    }
                     if case .openURL(let url, _) = step.action {
                         let host = (url.host ?? url.absoluteString).lowercased()
                         if openedURLHosts.contains(host) {
@@ -1265,11 +1283,25 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     }
                     switch step.action {
                     case .drawDiagram, .drawShapes, .createSpreadsheet:
+                        logStepSummary()
                         self.recordAgentContext(goal: goal, outcome: result)
                         self.agentProgress = nil
                         self.pausedGoal = nil
                         self.finishOutcome(.verified(result), turn: turn)
                         return
+                    case .openApp(let appName):
+                        openedApps.insert(AgentExecutor.normalizeAppName(appName).lowercased())
+                        if simpleOpenApp {
+                            logStepSummary()
+                            VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "ok",
+                                                         turnId: metrics.turnId, step: stepNum,
+                                                         meta: ["reason": "open_app_completed", "app": appName])
+                            self.recordAgentContext(goal: goal, outcome: result)
+                            self.agentProgress = nil
+                            self.pausedGoal = nil
+                            self.finishOutcome(.verified(result), turn: turn)
+                            return
+                        }
                     case .openURL(let url, _):
                         let host = (url.host ?? url.absoluteString).lowercased()
                         openedURLHosts.insert(host)

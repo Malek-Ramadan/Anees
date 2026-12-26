@@ -1029,6 +1029,26 @@ enum AgentFastPath {
         (["خرائط جوجل", "جوجل مابس", "maps"], "https://www.google.com/maps/search/%@", "Google Maps")
     ]
 
+    private static let arabicDirectApps: [String: String] = [
+        "اكسل": "Microsoft Excel",
+        "مايكروسوفت اكسل": "Microsoft Excel",
+        "الاكسيل": "Microsoft Excel",
+        "اكسيل": "Microsoft Excel",
+        "وورد": "Microsoft Word",
+        "مايكروسوفت وورد": "Microsoft Word",
+        "باوربوينت": "Microsoft PowerPoint",
+        "اوتلوك": "Microsoft Outlook",
+        "اوت لوك": "Microsoft Outlook",
+        "الملاحظات": "Notes",
+        "نوتس": "Notes",
+        "الحاسبه": "Calculator",
+        "الكالكوليتر": "Calculator",
+        "فايندر": "Finder",
+        "المعاينه": "Preview",
+        "التقويم": "Calendar",
+        "درو اي او": "draw.io"
+    ]
+
     private static let arabicDirectSites: [String: (url: String, display: String)] = [
         "يوتيوب": ("https://www.youtube.com", "YouTube"),
         "اليوتيوب": ("https://www.youtube.com", "YouTube"),
@@ -1185,12 +1205,15 @@ enum AgentFastPath {
             }
         }
 
-        // 3. Direct Arabic open site: "افتح يوتيوب", "افتح جوجل", "افتح جيميل"
-        let openOnlyPat = #"^(?:افتح|تفتح|افتحلي|تفتحلي|افتح لي|تفتح لي|شغل|تشغل|روح علي|ادخل علي)\s+(?:موقع\s+)?(.+)$"#
+        // 3. Direct Arabic open app or site: "افتح اكسل", "افتح يوتيوب", "افتح جوجل"
+        let openOnlyPat = #"^(?:افتح|تفتح|افتحلي|تفتحلي|افتح لي|تفتح لي|شغل|تشغل|روح علي|ادخل علي)\s+(?:موقع\s+|تطبيق\s+|برنامج\s+)?(.+)$"#
         if let regex = try? NSRegularExpression(pattern: openOnlyPat),
            let match = regex.firstMatch(in: workingNorm, range: NSRange(workingNorm.startIndex..., in: workingNorm)),
            let targetRange = Range(match.range(at: 1), in: workingNorm) {
             let target = String(workingNorm[targetRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            for (k, appName) in arabicDirectApps where normalizeArabicForMatch(k) == target {
+                return AgentStep(thought: "Opening \(appName)", action: .openApp(name: appName))
+            }
             for (k, site) in arabicDirectSites where normalizeArabicForMatch(k) == target {
                 if let url = URL(string: site.url) {
                     return AgentStep(thought: "Opening \(site.display)", action: .openURL(url: url, browser: browser))
@@ -1214,8 +1237,8 @@ enum AgentFastPath {
         if let arabicStep = parseArabicFastPath(text, preferredBrowser: preferredBrowser) {
             return arabicStep
         }
-        // Strip natural conversational lead-ins ("Hey Anees, I need you to ...").
-        let leadIn = #"(?i)^(?:(?:hey\s+anees|anees|okay|ok|now)[,\s]+)*(?:(?:please|police)[,\s]+)*(?:(?:i\s+(?:need|want)\s+you\s+to|can\s+you|could\s+you|would\s+you)\s+)*(?:(?:please|police)\s+)*"#
+        // Strip natural conversational lead-ins (including clipped Whisper fragments like "to open excel").
+        let leadIn = #"(?i)^(?:(?:hey\s+anees|anees|okay|ok|now|so|just|well)[,\s]+)*(?:(?:please|police)[,\s]+)*(?:(?:i\s+(?:need|want|would\s+like)\s+(?:you\s+)?to|can\s+you|could\s+you|would\s+you|help\s+me(?:\s+to)?|go\s+ahead\s+and|let(?:'s|\s+us)|try\s+to|to)\s+)*(?:(?:please|police|just)\s+)*"#
         if let range = text.range(of: leadIn, options: .regularExpression), !range.isEmpty {
             text = String(text[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -1480,6 +1503,21 @@ enum AgentPromptBuilder {
         return AgentStep.browserBundleIDs.keys.contains { lower.contains("in \($0)") || lower.contains("on \($0)") || lower.contains("using \($0)") }
     }
 
+    static func isSimpleOpenAppGoal(_ goal: String) -> Bool {
+        let lower = goal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty, lower.count <= 90 else { return false }
+        let hasOpenVerb = lower.range(of: #"\b(open|launch|start|switch to|bring up|focus)\b"#, options: .regularExpression) != nil ||
+            lower.contains("افتح") || lower.contains("تفتح") || lower.contains("شغل")
+        guard hasOpenVerb else { return false }
+        // If there is a follow-up verb or task after opening, do NOT auto-finish after open_app.
+        let secondaryPattern = #"\b(and|then|search|find|type|write|click|drag|draw|create|make|build|edit|send|filter|scroll|highlight|circle|template|diagram|spreadsheet|budget|payroll|email|message)\b"#
+        if lower.range(of: secondaryPattern, options: .regularExpression) != nil { return false }
+        if ["ابحث", "دور", "ارسم", "اكتب", "اعمل", "اضغط", "وسيرش", "وابحث", "ودور"].contains(where: { lower.contains($0) }) {
+            return false
+        }
+        return true
+    }
+
     static func isQuestionGoal(_ goal: String) -> Bool {
         let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
@@ -1540,31 +1578,8 @@ enum AgentPromptBuilder {
             return lines.joined(separator: "\n")
         }
         lines.append("""
-            Return ONLY ONE compact JSON object starting with { and ending with } (0-1000 top-left grid). No prose or explanations.
-            CRITICAL: Once the requested search, URL, or task is already open or completed in Done, IMMEDIATELY return {"action":"done","summary":"..."}. NEVER call open_url twice for the same website/search or open duplicate tabs.
-            If the requested app is not active yet, call open_app first. Prefer direct search URLs in open_url:
-            {"action":"open_app","app":"draw.io"}
-            {"action":"open_url","url":"https://...","app":"chrome"}
-            {"action":"draw_diagram","app":"draw.io","title":"...","nodes":[{"id":"a","label":"Client","tier":0,"kind":"client"}],"edges":[]}
-            {"action":"create_spreadsheet","title":"...","sheet":"Template","headers":["Col1","Col2"],"rows":[["Row1",100]]}
-            {"action":"mouse_move","x":500,"y":300}
-            {"action":"click","x":500,"y":300,"button":"left","clicks":1}
-            {"action":"double_click","x":500,"y":300}
-            {"action":"right_click","x":500,"y":300}
-            {"action":"drag","from_x":100,"from_y":220,"to_x":420,"to_y":280}
-            {"action":"type_text","text":"...","submit":false}
-            {"action":"key","key":"return"}
-            {"action":"hotkey","keys":["command","l"]}
-            {"action":"scroll","x":500,"y":500,"dy":-4}
-            {"action":"draw_circle","x":500,"y":300,"radius":36,"label":"Click here"}
-            {"action":"draw_box","x":200,"y":200,"width":160,"height":60,"label":"Menu"}
-            {"action":"draw_arrow","from_x":350,"from_y":200,"to_x":500,"to_y":300,"label":"Step 1"}
-            {"action":"draw_spotlight","x":200,"y":200,"width":220,"height":90,"label":"Focus here"}
-            {"action":"show_text","text":"Concise tip or answer","x":500,"y":140}
-            {"action":"clear_overlay"}
-            {"action":"wait","ms":800}
-            {"action":"ask_user","question":"..."}
-            {"action":"done","summary":"..."}
+            Reply with ONLY ONE compact JSON object ({...}, 0-1000 grid).
+            If Goal is already satisfied in Done or on screen, immediately return {"action":"done","summary":"..."}. Never open duplicate tabs or reopen an already-open app.
             """)
         return lines.joined(separator: "\n")
     }

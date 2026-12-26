@@ -1425,6 +1425,66 @@ extension VoiceSessionTests {
         session.end()
     }
 
+    func testOpenExcelFastPathAndSingleStepAppOpenCompletion() async throws {
+        // 1. Clipped Whisper lead-ins ("to open excel", "I want to open Excel") & Arabic ("افتح اكسل") hit fast-path
+        XCTAssertEqual(AgentFastPath.parse("to open excel", hasInstalledApp: { _ in true })?.action, .openApp(name: "excel"))
+        XCTAssertEqual(AgentFastPath.parse("I want to open Microsoft Excel", hasInstalledApp: { _ in true })?.action, .openApp(name: "Microsoft Excel"))
+        XCTAssertEqual(AgentFastPath.parse("افتح اكسل")?.action, .openApp(name: "Microsoft Excel"))
+        XCTAssertTrue(AgentPromptBuilder.isSimpleOpenAppGoal("to open excel"))
+        XCTAssertFalse(AgentPromptBuilder.isSimpleOpenAppGoal("open excel and create a budget template"))
+
+        // 2. Even if a phrasing bypasses fast-path, once open_app succeeds on a simple open-app goal,
+        // the agent stops after Step 1 instead of looping 16 steps clicking inside the app.
+        final class OpenThenClickLoopProvider: NSObject, AneesVoiceProvider {
+            var calls = 0
+            func unavailableReason(_ model: String, mode: String) -> String? { nil }
+            func generate(_ text: String, model: String, mode: String, prior: Data,
+                          update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                calls += 1
+                if calls == 1 {
+                    update(#"{"action":"open_app","app":"Microsoft Excel","thought":"Opening Excel"}"#)
+                } else {
+                    update(#"{"action":"click","x":400,"y":300,"thought":"Clicking inside Excel"}"#)
+                }
+                done(Data([1]), nil)
+            }
+            func generateLiveAgent(_ text: String, model: String, mode: String, stamp: String, ocr: String,
+                                   update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                generate(text, model: model, mode: mode, prior: Data(), update: update, done: done)
+            }
+            func cancelGeneration() {}
+        }
+
+        VoiceTelemetry.shared.clear()
+        let image = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
+            NSColor.white.setFill(); rect.fill(); return true
+        }
+        let cg = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let provider = OpenThenClickLoopProvider()
+        let session = VoiceSession(provider: provider, model: "qwen.iq3", mode: "Hybrid", close: {})
+        session.muted = true
+        session.startLiveStream = { desk in
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: cg))
+        }
+        var executed: [AgentAction] = []
+        session.executeAgentAction = { action, _, _ in
+            executed.append(action)
+            return "Opened Microsoft Excel."
+        }
+        session.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        try await Task.sleep(for: .milliseconds(50))
+        // Phrasing that bypasses fast-path but is still a simple open-app goal
+        session.submitDesktopText("My goal right now is open Excel")
+        for _ in 0..<40 where session.phase != .idle {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertEqual(executed, [.openApp(name: "Microsoft Excel")])
+        XCTAssertEqual(provider.calls, 1)
+        XCTAssertEqual(session.lastActionOutcome, .verified("Opened Microsoft Excel."))
+        let logged = try XCTUnwrap(VoiceTelemetry.shared.commandHistory.last)
+        XCTAssertEqual(logged.command, "My goal right now is open Excel")
+        XCTAssertEqual(logged.steps.count, 1)
+        XCTAssertEqual(logged.steps[0].action, "Open Microsoft Excel")
         session.end()
     }
 }
