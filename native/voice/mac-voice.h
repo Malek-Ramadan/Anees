@@ -366,7 +366,7 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
                         }
                         if(ocr.length){
                             auto recognized=self->warmTokenizer->encode(string("\nOCR: ")+ocr.UTF8String+"\n");
-                            const size_t ocrLimit = agent ? 360 : 512;
+                            const size_t ocrLimit = agent ? 140 : 512;
                             if(stamp && recognized.size()>ocrLimit) recognized.resize(ocrLimit);
                             prefix.insert(prefix.end(),recognized.begin(),recognized.end());
                         }

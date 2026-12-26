@@ -135,9 +135,9 @@ struct DesktopEvidence {
     }
 
     var compactText: String {
-        let shortLabels = labels.filter { $0.text.count <= 60 }.prefix(36)
-        let visible = shortLabels.map { "[\($0.x),\($0.y)] \($0.text)" }.joined(separator: "\n").prefix(900)
-        return "Grid 0-1000:\n" + visible
+        let shortLabels = labels.filter { $0.text.count <= 48 }.prefix(20)
+        let visible = shortLabels.map { "[\($0.x),\($0.y)] \($0.text)" }.joined(separator: "\n").prefix(420)
+        return "Grid:\n" + visible
     }
 }
 
@@ -323,7 +323,7 @@ final class LiveDesktop: ObservableObject {
         let visual = self.visual
         let isAgent = self.agentMode
         let useFastOCR = isAgent && !accurateOCR
-        let maxArea: Double = isAgent ? 65536.0 : 147456.0
+        let maxArea: Double = isAgent ? 49152.0 : 147456.0
         let imgW = frame.image.width
         let imgH = frame.image.height
 
