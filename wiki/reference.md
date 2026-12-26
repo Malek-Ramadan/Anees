@@ -148,6 +148,7 @@ Review `wiki/voice.md` when these files change.
 - `voice/Shared/VoiceCloud.swift`
 - `voice/Shared/VoiceScreen.swift`
 - `voice/Shared/VoiceSession.swift`
+- `voice/Shared/VoiceTelemetry.swift`
 - `voice/Shared/VoiceView.swift`
 - `voice/Tests/VoicePadUITests.swift`
 - `voice/Tests/VoiceSessionTests.swift`

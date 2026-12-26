@@ -191,13 +191,20 @@ final class LiveDesktop: ObservableObject {
         liveFrameCount += 1
     }
 
-    func waitForFreshFrame(after previousStamp: String?, timeoutMs: Int = 1500) async {
+    @discardableResult
+    func waitForFreshFrame(after previousStamp: String?, timeoutMs: Int = 1500) async -> Double {
+        let span = VoiceTelemetry.shared.begin("evidence.wait_fresh_frame")
         let ticks = max(1, timeoutMs / 100)
+        var arrived = false
         for _ in 0..<ticks {
-            if Task.isCancelled || !running { return }
-            if let current = newest, current.stamp != previousStamp { return }
-            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            if Task.isCancelled || !running { break }
+            if let current = newest, current.stamp != previousStamp { arrived = true; break }
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { break }
         }
+        return VoiceTelemetry.shared.end(span, status: arrived ? "ok" : "miss", meta: [
+            "arrived": arrived ? "true" : "false",
+            "timeout_ms": "\(timeoutMs)"
+        ])
     }
 
     func start() async throws {
@@ -298,7 +305,14 @@ final class LiveDesktop: ObservableObject {
         try await process(frame)
     }
 
-    private func process(_ source: DesktopFrame) async throws {
+    struct ProcessTimings {
+        var ocrMs: Double = 0
+        var resizeMs: Double = 0
+        var visionProjectMs: Double = 0
+    }
+    private(set) var lastProcessTimings = ProcessTimings()
+
+    private func process(_ source: DesktopFrame, accurateOCR: Bool = false) async throws {
         let frame: DesktopFrame
         if source.stamp == latest?.frame.stamp {
             frame = DesktopFrame(display: source.display, image: source.image)
@@ -308,48 +322,104 @@ final class LiveDesktop: ObservableObject {
         defer { processing = false }
         let visual = self.visual
         let isAgent = self.agentMode
+        let useFastOCR = isAgent && !accurateOCR
         let maxArea: Double = isAgent ? 65536.0 : 147456.0
-        let (labels, pixels) = try await Task.detached(priority: .userInitiated) {
-            (DesktopLabel.read(frame.image, fast: isAgent), visual ? try VoiceScreen.pixels(frame.image, maxArea: maxArea) : nil)
+        let imgW = frame.image.width
+        let imgH = frame.image.height
+
+        let (labels, ocrMs, pixels, resizeMs) = try await Task.detached(priority: .userInitiated) {
+            let ocrStart = ContinuousClock.now
+            let foundLabels = DesktopLabel.read(frame.image, fast: useFastOCR)
+            let ocrDur = ocrStart.duration(to: .now)
+            let ocrElapsed = Double(ocrDur.components.seconds) * 1000.0 + Double(ocrDur.components.attoseconds) / 1e15
+
+            var pixelData: VoiceScreenPixels?
+            var resizeElapsed: Double = 0
+            if visual {
+                let resizeStart = ContinuousClock.now
+                pixelData = try VoiceScreen.pixels(frame.image, maxArea: maxArea)
+                let rDur = resizeStart.duration(to: .now)
+                resizeElapsed = Double(rDur.components.seconds) * 1000.0 + Double(rDur.components.attoseconds) / 1e15
+            }
+            return (foundLabels, ocrElapsed, pixelData, resizeElapsed)
         }.value
         guard running, !Task.isCancelled else { throw CancellationError() }
+
+        VoiceTelemetry.shared.record(stage: "evidence.ocr", durationMs: ocrMs, meta: [
+            "level": useFastOCR ? "fast" : "accurate",
+            "labels": "\(labels.count)",
+            "src": "\(imgW)x\(imgH)"
+        ])
+        var visionMs: Double = 0
         if let pixels {
+            VoiceTelemetry.shared.record(stage: "evidence.pixel_resize", durationMs: resizeMs, meta: [
+                "dst": "\(pixels.width)x\(pixels.height)",
+                "bytes": "\(pixels.rgb.count)"
+            ])
             guard let project = provider.projectLiveFrame, provider.generateLive != nil else {
                 throw ScreenFailure(message: "This build lacks the local live vision provider.")
             }
+            let visionSpan = VoiceTelemetry.shared.begin("evidence.vision_project")
             let failure: String? = await withCheckedContinuation { continuation in
                 project(pixels.rgb, pixels.width, pixels.height, frame.stamp) { continuation.resume(returning: $0) }
             }
             guard running, !Task.isCancelled else { throw CancellationError() }
+            visionMs = VoiceTelemetry.shared.end(visionSpan, status: failure == nil ? "ok" : "error", meta: [
+                "grid": "\(pixels.width / 32)x\(pixels.height / 32)",
+                "visual_tokens": "\((pixels.width / 32) * (pixels.height / 32))",
+                "error": failure ?? ""
+            ].filter { !$0.value.isEmpty })
             if let failure { throw ScreenFailure(message: failure) }
         }
+        lastProcessTimings = ProcessTimings(ocrMs: ocrMs, resizeMs: resizeMs, visionProjectMs: visionMs)
         latest = DesktopEvidence(frame: frame, labels: labels, processed: .now, audio: "")
         preview = frame.image
         projectionCount += 1
     }
 
     func labels(for frame: DesktopFrame) async -> [DesktopLabel] {
-        if let latest, latest.frame.stamp == frame.stamp { return latest.labels }
-        return await Task.detached(priority: .userInitiated) { DesktopLabel.read(frame.image) }.value
+        if let latest, latest.frame.stamp == frame.stamp {
+            VoiceTelemetry.shared.record(stage: "evidence.ocr_cache", durationMs: 0, status: "hit",
+                                         meta: ["labels": "\(latest.labels.count)"])
+            return latest.labels
+        }
+        let span = VoiceTelemetry.shared.begin("evidence.ocr")
+        let result = await Task.detached(priority: .userInitiated) { DesktopLabel.read(frame.image) }.value
+        VoiceTelemetry.shared.end(span, meta: [
+            "level": "accurate",
+            "labels": "\(result.count)",
+            "src": "\(frame.image.width)x\(frame.image.height)"
+        ])
+        return result
     }
 
     /// Pin exactly the frame at the request boundary. Later frames remain
     /// available for validation, but cannot displace this generation's input.
-    func reserve() async throws -> DesktopEvidence {
+    func reserve(accurateOCR: Bool = false) async throws -> DesktopEvidence {
+        let span = VoiceTelemetry.shared.begin("evidence.reserve")
         guard !reserved, running, let frame = newest else {
+            VoiceTelemetry.shared.end(span, status: "error", meta: ["error": "no_frame"])
             throw ScreenFailure(message: "Waiting for the live desktop. Ask again once the preview appears.")
         }
         reserved = true
         do {
             while processing && running { try await Task.sleep(for: .milliseconds(20)) }
             guard running, !Task.isCancelled else { throw CancellationError() }
-            if latest?.frame.stamp != frame.stamp || (latest?.processed.duration(to: .now) ?? .seconds(60)) > .seconds(15) {
-                try await process(frame)
+            let cacheHit = latest?.frame.stamp == frame.stamp && (latest?.processed.duration(to: .now) ?? .seconds(60)) <= .seconds(15)
+            if !cacheHit {
+                try await process(frame, accurateOCR: accurateOCR)
+            } else {
+                lastProcessTimings = ProcessTimings()
             }
             guard let latest else { throw ScreenFailure(message: "No desktop context is available.") }
+            VoiceTelemetry.shared.end(span, status: cacheHit ? "hit" : "miss", meta: [
+                "labels": "\(latest.labels.count)",
+                "accurate_ocr": accurateOCR ? "true" : "false"
+            ])
             return DesktopEvidence(frame: latest.frame, labels: latest.labels, processed: latest.processed, audio: sound.evidence)
         } catch {
             reserved = false
+            VoiceTelemetry.shared.end(span, status: "error", meta: ["error": error.localizedDescription])
             throw error
         }
     }

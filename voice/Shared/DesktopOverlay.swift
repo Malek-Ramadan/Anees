@@ -539,6 +539,7 @@ final class DesktopOverlay: NSObject, NSTextFieldDelegate {
     /// customizable background & text colors for faster iteration than voice playback.
     func showTextCard(display: CGDirectDisplayID, text: String, at normalizedPoint: CGPoint = CGPoint(x: 0.5, y: 0.14),
                       backgroundHex: String? = nil, textHex: String? = nil, durationSeconds: Double = 10) {
+        let span = VoiceTelemetry.shared.begin("overlay.render")
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let (panel, canvas, scr) = ensureAnnotationCanvas(display: display),
               let screenPt = DesktopOverlayLayout.anchor(normalizedPoint, in: scr.frame) else { return }
@@ -553,6 +554,7 @@ final class DesktopOverlay: NSObject, NSTextFieldDelegate {
         canvas.graphics = graphics
         canvas.needsDisplay = true
         scheduleAnnotationExpiry(display: display, seconds: durationSeconds, invalidateOnAppSwitch: false)
+        VoiceTelemetry.shared.end(span, meta: ["kind": "text_card", "chars": "\(trimmed.count)"])
     }
 
     func highlight(display: CGDirectDisplayID, point: CGPoint, bounds: CGRect? = nil,
@@ -902,6 +904,7 @@ private final class LiveCursorView: NSView {
 struct CopilotPillSettingsView: View {
     @ObservedObject var settings: CopilotSettings
     @State private var permissions = CopilotPermissionState.current()
+    @State private var showTelemetry = false
 
     private let bgSwatches: [(name: String, hex: String)] = [
         ("Dark", "#141824"), ("Navy", "#0F1E3D"), ("Green", "#14532D"),
@@ -992,6 +995,19 @@ struct CopilotPillSettingsView: View {
                 CopilotPermissionChecklistView(state: permissions, onRefresh: {
                     permissions = CopilotPermissionState.current()
                 })
+                Divider()
+                HStack {
+                    Button {
+                        showTelemetry.toggle()
+                    } label: {
+                        Label("Pipeline Timing & Debug Log", systemImage: "gauge.with.dots.needle.67percent")
+                    }
+                    .controlSize(.small)
+                    .popover(isPresented: $showTelemetry) {
+                        VoiceTelemetryInspectorView(telemetry: .shared)
+                    }
+                    Spacer()
+                }
             }
             .padding(14)
         }

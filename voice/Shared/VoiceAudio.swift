@@ -281,6 +281,9 @@ final class VoiceAudio: VoiceRecorder {
     private var timer: Task<Void, Never>?
     private var token = UUID()
     private var workerID = UUID()
+    private var recordingStartedAt: ContinuousClock.Instant?
+    private var endpointAt: ContinuousClock.Instant?
+    private var loggedFirstPartial = false
     var language = "auto"
     var onCaption: ((String) -> Void)?
 
@@ -290,25 +293,37 @@ final class VoiceAudio: VoiceRecorder {
         self.onEndpoint = onEndpoint
         token = UUID()
         let id = token
+        let startSpan = VoiceTelemetry.shared.begin("audio.start")
+        recordingStartedAt = nil
+        endpointAt = nil
+        loggedFirstPartial = false
         Task { [self] in
             let allowed = await AVCaptureDevice.requestAccess(for: .audio)
             guard token == id else { return }
-            guard allowed else { resolve(.failure(AudioFailure(message: "Microphone access was denied."))); return }
+            guard allowed else {
+                VoiceTelemetry.shared.end(startSpan, status: "error", meta: ["error": "mic_denied"])
+                resolve(.failure(AudioFailure(message: "Microphone access was denied.")))
+                return
+            }
             let engine = AVAudioEngine()
             let input = engine.inputNode
             let format = input.outputFormat(forBus: 0)
             guard let capture = CaptureBuffer(format: format) else {
+                VoiceTelemetry.shared.end(startSpan, status: "error", meta: ["error": "invalid_format"])
                 resolve(.failure(AudioFailure(message: "Microphone input format is unavailable.")))
                 return
             }
             do {
-                if worker?.running != true {
+                let wasWarm = worker?.running == true
+                if !wasWarm {
+                    let workerSpan = VoiceTelemetry.shared.begin("audio.worker_spawn")
                     workerID = UUID()
                     let generation = workerID
                     worker = try SpeechWorker { [weak self] result in
                         guard let self, self.workerID == generation else { return }
                         self.receive(result)
                     }
+                    VoiceTelemetry.shared.end(workerSpan, meta: ["cold": "true"])
                 }
                 guard let worker else { throw AudioFailure(message: "Could not start the speech worker.") }
                 stream = try SpeechStream(worker: worker, capture: capture, id: id,
@@ -319,6 +334,13 @@ final class VoiceAudio: VoiceRecorder {
                     capture.append(buffer)
                 }
                 try engine.start()
+                recordingStartedAt = .now
+                VoiceTelemetry.shared.end(startSpan, meta: [
+                    "automatic": automatic ? "true" : "false",
+                    "lang": automatic ? language : "auto",
+                    "worker_warm": wasWarm ? "true" : "false",
+                    "sample_rate": "\(Int(format.sampleRate))"
+                ])
                 timer = Task { [weak self] in
                     for _ in 0..<1160 {
                         do { try await Task.sleep(nanoseconds: 25_000_000) } catch { return }
@@ -339,19 +361,54 @@ final class VoiceAudio: VoiceRecorder {
 
     private func receive(_ result: Result<SpeechEvent, Error>) {
         switch result {
-        case .failure(let error): resolve(.failure(error))
+        case .failure(let error):
+            VoiceTelemetry.shared.record(stage: "audio.error", status: "error",
+                                         meta: ["error": error.localizedDescription])
+            resolve(.failure(error))
         case .success(let event):
             guard completion != nil, event.id == token.uuidString || event.id == nil else { return }
             switch event.type {
             case "endpoint" where capture != nil:
+                let speechMs = recordingStartedAt.map { msSince($0) }
+                VoiceTelemetry.shared.record(stage: "audio.endpoint", durationMs: speechMs,
+                                             meta: ["trigger": "vad"])
                 onEndpoint?()
                 finish()
-            case "partial": onCaption?(event.text ?? "")
-            case "final" where capture == nil: resolve(.success(event.text ?? ""))
-            case "error": resolve(.failure(AudioFailure(message: event.error ?? "Speech worker failed.")))
+            case "partial":
+                let text = event.text ?? ""
+                if !loggedFirstPartial && !text.isEmpty {
+                    loggedFirstPartial = true
+                    VoiceTelemetry.shared.record(stage: "audio.first_partial",
+                                                 durationMs: recordingStartedAt.map { msSince($0) },
+                                                 meta: ["chars": "\(text.count)"])
+                }
+                onCaption?(text)
+            case "final" where capture == nil:
+                let text = event.text ?? ""
+                let asrMs = endpointAt.map { msSince($0) }
+                let totalMs = recordingStartedAt.map { msSince($0) }
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                var meta: [String: String] = [
+                    "chars": "\(trimmed.count)",
+                    "words": "\(trimmed.split(whereSeparator: \.isWhitespace).count)",
+                    "empty": trimmed.isEmpty ? "true" : "false"
+                ]
+                if let totalMs { meta["total_utterance_ms"] = VoiceTelemetry.formatMs(totalMs) }
+                VoiceTelemetry.shared.record(stage: "audio.final_transcript", durationMs: asrMs,
+                                             status: trimmed.isEmpty ? "miss" : "ok", meta: meta)
+                resolve(.success(text))
+            case "error":
+                let msg = event.error ?? "Speech worker failed."
+                VoiceTelemetry.shared.record(stage: "audio.error", status: "error", meta: ["error": msg])
+                resolve(.failure(AudioFailure(message: msg)))
             default: break
             }
         }
+    }
+
+    private func msSince(_ instant: ContinuousClock.Instant) -> Double {
+        let d = instant.duration(to: .now)
+        return Double(d.components.seconds) * 1000.0 + Double(d.components.attoseconds) / 1_000_000_000_000_000.0
     }
 
     func finish() {
@@ -359,6 +416,7 @@ final class VoiceAudio: VoiceRecorder {
             resolve(.failure(AudioFailure(message: "Recording has not started yet.")))
             return
         }
+        if endpointAt == nil { endpointAt = .now }
         timer?.cancel()
         stopCapture()
         guard capture.freeze() else {

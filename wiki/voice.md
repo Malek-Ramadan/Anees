@@ -108,6 +108,12 @@ Configure the HTTPS gateway and choose OpenAI in Connect remote mode. Sending a 
 
 Voice conversations stay in memory and are cleared at session end. The app ends Voice on Mac sleep or user-session changes and when the iPad scene becomes inactive. Only one updated Mac edition can hold the voice lock. Voice never reads or writes the shared history or saved-memory store. Local audio, desktop frames and OCR are buffered in memory. Stop closes capture and clears the live frame and audio buffers. Spoken questions and answers remain visible until End session. Remote modes transmit only the approved text conversation. Stop cancels local playback and discards stale responses. A request already sent to a remote gateway may keep running until its server timeout.
 
+## Measure Voice and Co-Pilot latency
+
+Anees instruments every stage of the Voice and Co-Pilot pipeline with monotonic millisecond timings, including microphone startup and VAD endpointing (`audio.*`), ScreenCaptureKit capture and adaptive FPS switches (`stream.*`), Vision OCR and Metal frame projection (`evidence.*`, `native.vision_project`), fast-path routing (`fast_path.parse`, `route.dispatch`), native model warm-up, TTFT and tokens/sec (`native.model_warm`, `native.ttft`, `native.inference`, `model.ttft`, `model.generate`), safety checks and human review waits (`safety.check`, `review.wait`), action execution (`action.execute`), overlay rendering (`overlay.render`), TTS playback (`tts.*`), and end-to-end turn breakdowns (`turn.summary`).
+
+On Mac, click the gauge icon in the Voice header or **Pipeline Timing & Debug Log** inside the floating pill Settings popover to view live per-stage `p50`/`p95`/`last` latencies, copy a formatted diagnostic report, or toggle rotating owner-only JSONL logging at `~/Library/Logs/Anees/voice-pipeline.jsonl` (5 MiB max, `0600` permissions). Events are also streamed to Apple Unified Logging under subsystem `local.anees.voice`. No raw screenshots, desktop frames or microphone PCM audio are ever written to logs.
+
 ## Voice speech worker test
 
 Run `python3 native/voice/test-stream-speech.py` after building the Mac app and installing speech assets. Specify an alternate executable path as an argument if testing a staged build. The test uses silence, cancellation and a public JFK sample. It needs FFmpeg and does not access the microphone.

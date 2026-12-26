@@ -14,6 +14,7 @@ public struct VoiceView: View {
     @State private var cloudSettings = false
     #if os(macOS)
     @State private var showCopilotSettings = false
+    @State private var showTelemetry = false
     @State private var permissions = CopilotPermissionState.current()
     #endif
     public init(session: VoiceSession) { self.session = session }
@@ -44,6 +45,17 @@ public struct VoiceView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
+                #if os(macOS)
+                Button {
+                    showTelemetry.toggle()
+                } label: {
+                    Image(systemName: "gauge.with.dots.needle.67percent")
+                }
+                .help("Pipeline timing metrics and debug log")
+                .popover(isPresented: $showTelemetry) {
+                    VoiceTelemetryInspectorView(telemetry: .shared)
+                }
+                #endif
                 if !session.isEnded {
                     Button("End session") { session.end() }
                         .accessibilityIdentifier("voice.end")

@@ -551,6 +551,35 @@ enum AgentAction: Equatable {
         default: return false
         }
     }
+
+    var kindName: String {
+        switch self {
+        case .openURL: return "open_url"
+        case .openApp: return "open_app"
+        case .drawDiagram: return "draw_diagram"
+        case .drawShapes: return "draw_shapes"
+        case .createSpreadsheet: return "create_spreadsheet"
+        case .click(_, _, let btn, let clicks):
+            return btn == .right ? "right_click" : (clicks == 2 ? "double_click" : "click")
+        case .move: return "mouse_move"
+        case .drag: return "drag"
+        case .type: return "type_text"
+        case .key: return "key"
+        case .hotkey: return "hotkey"
+        case .scroll: return "scroll"
+        case .wait: return "wait"
+        case .annotate: return "annotate"
+        case .drawCircle: return "draw_circle"
+        case .drawBox: return "draw_box"
+        case .drawArrow: return "draw_arrow"
+        case .drawSpotlight: return "draw_spotlight"
+        case .showText: return "show_text"
+        case .clearOverlay: return "clear_overlay"
+        case .setOverlayStyle: return "set_overlay_style"
+        case .askUser: return "ask_user"
+        case .done: return "done"
+        }
+    }
 }
 
 struct AgentStep: Equatable {
@@ -1345,6 +1374,26 @@ enum AgentExecutor {
     static func execute(_ action: AgentAction, display: CGDirectDisplayID, overlay: DesktopOverlay,
                         speed: CopilotActionSpeed) async throws -> String {
         try Task.checkCancellation()
+        let span = VoiceTelemetry.shared.begin("action.execute")
+        do {
+            let result = try await executeInner(action, display: display, overlay: overlay, speed: speed)
+            VoiceTelemetry.shared.end(span, status: "ok", meta: [
+                "kind": action.kindName,
+                "speed": speed.rawValue
+            ])
+            return result
+        } catch {
+            VoiceTelemetry.shared.end(span, status: error is CancellationError ? "cancelled" : "error", meta: [
+                "kind": action.kindName,
+                "speed": speed.rawValue,
+                "error": error.localizedDescription
+            ])
+            throw error
+        }
+    }
+
+    private static func executeInner(_ action: AgentAction, display: CGDirectDisplayID, overlay: DesktopOverlay,
+                                     speed: CopilotActionSpeed) async throws -> String {
         switch action {
         case .openURL(let url, let browser):
             try await openURL(url, browser: browser)

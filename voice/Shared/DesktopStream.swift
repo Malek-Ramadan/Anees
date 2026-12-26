@@ -55,6 +55,8 @@ final class DesktopStream: NSObject {
         }
         report = onError
         observeChanges()
+        let startSpan = VoiceTelemetry.shared.begin("stream.start")
+        var firstFrameSpan: VoiceSpan? = VoiceTelemetry.shared.begin("stream.first_frame")
         do {
             try await withTaskCancellationHandler {
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
@@ -85,6 +87,13 @@ final class DesktopStream: NSObject {
                     if let image = batch.image {
                         self.firstFrame?.cancel()
                         self.firstFrame = nil
+                        if let span = firstFrameSpan {
+                            firstFrameSpan = nil
+                            VoiceTelemetry.shared.end(span, meta: [
+                                "width": "\(image.width)",
+                                "height": "\(image.height)"
+                            ])
+                        }
                         onFrame(image, id)
                     }
                     for buffer in batch.buffers {
@@ -104,6 +113,12 @@ final class DesktopStream: NSObject {
                 activeConfig = config
                 currentCadence = .idle
                 try await capture.startCapture()
+                VoiceTelemetry.shared.end(startSpan, meta: [
+                    "width": "\(config.width)",
+                    "height": "\(config.height)",
+                    "fps": "\(currentCadence.targetFPS)",
+                    "system_audio": systemAudio ? "true" : "false"
+                ])
                 // A stop requested during startCapture may have arrived too early.
                 guard token == generation, !Task.isCancelled else {
                     try? await capture.stopCapture()
@@ -138,8 +153,14 @@ final class DesktopStream: NSObject {
     /// and active transition / action mode (6 FPS) without restarting capture.
     func setCadence(_ cadence: AdaptiveCaptureCadence) {
         guard cadence != currentCadence, let stream, let config = activeConfig else { return }
+        let previous = currentCadence
         currentCadence = cadence
         config.minimumFrameInterval = cadence.frameInterval
+        VoiceTelemetry.shared.record(stage: "stream.cadence", meta: [
+            "from_fps": "\(previous.targetFPS)",
+            "to_fps": "\(cadence.targetFPS)",
+            "mode": cadence == .active ? "active" : "idle"
+        ])
         Task {
             try? await stream.updateConfiguration(config)
         }

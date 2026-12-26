@@ -1268,5 +1268,72 @@ extension VoiceSessionTests {
                                                step: 1, maxSteps: 25, history: [])
         XCTAssertTrue(prompt.contains("Use Safari as my default browser"))
     }
+
+    func testVoiceTelemetryMetricsJSONLPersistenceAndEndToEndTurnCorrelation() async throws {
+        // 1. Isolated JSONL file sink + p50/p95 stats + metadata sanitization
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("anees-telemetry-\(UUID().uuidString)", isDirectory: true)
+        let logFile = tempDir.appendingPathComponent("voice-pipeline.jsonl")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let telemetry = VoiceTelemetry(logFileURL: logFile, fileLoggingEnabled: true)
+        telemetry.activeTurnId = "t1234567"
+        telemetry.activeStep = 2
+        for ms in [10.0, 20.0, 30.0, 40.0, 100.0] {
+            telemetry.record(stage: "evidence.ocr", durationMs: ms, meta: [
+                "note": "line1\nline2",
+                "labels": "14"
+            ])
+        }
+        telemetry.flushFile()
+
+        let stats = try XCTUnwrap(telemetry.stats(for: "evidence.ocr"))
+        XCTAssertEqual(stats.count, 5)
+        XCTAssertEqual(stats.p50Ms, 30.0)
+        XCTAssertEqual(stats.maxMs, 100.0)
+        XCTAssertEqual(stats.lastMs, 100.0)
+        XCTAssertEqual(stats.avgMs, 40.0)
+
+        let rawLines = try String(contentsOf: logFile, encoding: .utf8)
+            .split(separator: "\n")
+            .map(String.init)
+        XCTAssertEqual(rawLines.count, 5)
+        let decoded = try JSONDecoder().decode(VoiceMetricEvent.self, from: Data(rawLines[0].utf8))
+        XCTAssertEqual(decoded.turnId, "t1234567")
+        XCTAssertEqual(decoded.step, 2)
+        XCTAssertEqual(decoded.stage, "evidence.ocr")
+        XCTAssertEqual(decoded.meta["note"], "line1 line2")
+        XCTAssertTrue(telemetry.diagnosticReport().contains("evidence.ocr"))
+
+        // 2. End-to-end VoiceSession run emits correlated fast-path & turn.summary events
+        VoiceTelemetry.shared.clear()
+        let image = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
+            NSColor.white.setFill(); rect.fill(); return true
+        }
+        let cg = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let session = VoiceSession(provider: MockActionProvider(), model: "qwen.q4", mode: "Hybrid", close: {})
+        session.muted = true
+        session.startLiveStream = { desk in
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: cg))
+        }
+        session.executeAgentAction = { action, _, _ in action.title }
+        session.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        try await Task.sleep(for: .milliseconds(50))
+
+        session.submitDesktopText("افتح كروم وابحث عن اغاني لعمرو دياب")
+        for _ in 0..<40 where session.phase != .idle {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+
+        let stages = Set(VoiceTelemetry.shared.recentEvents.map(\.stage))
+        XCTAssertTrue(stages.contains("fast_path.parse"))
+        XCTAssertTrue(stages.contains("route.dispatch"))
+        XCTAssertTrue(stages.contains("safety.check"))
+        XCTAssertTrue(stages.contains("turn.summary"))
+        let summary = try XCTUnwrap(VoiceTelemetry.shared.recentEvents.last { $0.stage == "turn.summary" })
+        XCTAssertEqual(summary.meta["route"], "fast_path")
+        XCTAssertEqual(summary.meta["outcome"], "Verified")
+        XCTAssertNotNil(summary.durationMs)
+        session.end()
+    }
 }
 #endif

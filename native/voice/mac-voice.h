@@ -98,6 +98,7 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
     dispatch_async(worker,^{
         @autoreleasepool {
             if(self->cancelled.load()) return;
+            const double t0=now();
             try {
                 auto c=voiceConfig(modelID,loadMode);
                 const bool sameConfig=self->hasWarmConfig &&
@@ -105,8 +106,12 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
                     self->warmConfig.quant==c.quant &&
                     self->warmConfig.mode==c.mode;
                 if(sameConfig && ((c.muse() && self->warmMuseSession && self->warmMuseSession->loaded()) ||
-                                  (!c.muse() && self->warmEngine && self->warmEngine->active && !self->warmEngine->parked)))
+                                  (!c.muse() && self->warmEngine && self->warmEngine->active && !self->warmEngine->parked))){
+                    [AneesVoiceTelemetryBridge recordStage:@"native.model_warm"
+                        durationMs:(now()-t0)*1000.0 status:@"hit"
+                        meta:@{@"model":modelID,@"mode":loadMode,@"cache":@"warm"}];
                     return;
+                }
                 c.verifyFiles();
                 Engine::checkPreload(c,true);
                 if(self->cancelled.load()) return;
@@ -131,8 +136,14 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
                 }
                 self->warmConfig=c;
                 self->hasWarmConfig=YES;
+                [AneesVoiceTelemetryBridge recordStage:@"native.model_warm"
+                    durationMs:(now()-t0)*1000.0 status:@"ok"
+                    meta:@{@"model":modelID,@"mode":loadMode,@"cache":@"cold"}];
             }catch(...){
                 [self resetWarmStateOnWorker];
+                [AneesVoiceTelemetryBridge recordStage:@"native.model_warm"
+                    durationMs:(now()-t0)*1000.0 status:@"error"
+                    meta:@{@"model":modelID,@"mode":loadMode}];
             }
         }
     });
@@ -186,7 +197,13 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
                 for(const auto &frame:frames)
                     if([frame.stamp isEqualToString:key]) throw runtime_error("Repeated shared screen stamp.");
                 if(!self->liveEncoder) self->liveEncoder=std::make_unique<VisionEncoder>();
+                const double tProj=now();
                 auto visual=voiceProject(*self->liveEncoder,rgb,width,height,stopped);
+                const double projMs=(now()-tProj)*1000.0;
+                [AneesVoiceTelemetryBridge recordStage:@"native.vision_project"
+                    durationMs:projMs status:@"ok"
+                    meta:@{@"size":[NSString stringWithFormat:@"%ldx%ld",(long)width,(long)height],
+                           @"visual_tokens":[NSString stringWithFormat:@"%u",visual.count()]}];
                 if(now()-captured>voiceFrameLifetime) throw runtime_error("The shared screen frame expired.");
                 if(frames.size()==2) frames.erase(frames.begin());
                 frames.push_back({key,captured,visual});
@@ -245,6 +262,7 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
         @autoreleasepool {
             NSData *accepted=nil;
             NSString *failure=nil;
+            const double tWorkerStart=now();
             try {
                 auto stopped=[self,epoch,stamp]{
                     return self->cancelled.load() || (stamp && epoch!=self->liveEpoch.load());
@@ -378,6 +396,16 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
                 bool agentEarlyStop=false;
                 bool jsonStarted=false, jsonInString=false, jsonEscaped=false;
                 int jsonDepth=0;
+                const double tTurnStart=now();
+                const double setupMs=(tTurnStart-tWorkerStart)*1000.0;
+                double firstTokenMs=-1.0;
+                size_t emittedTokens=0;
+                [AneesVoiceTelemetryBridge recordStage:@"native.model_setup"
+                    durationMs:setupMs status:@"ok"
+                    meta:@{@"model":identifier,@"mode":mode,
+                           @"visuals":[NSString stringWithFormat:@"%zu",images.size()],
+                           @"prefix_tokens":[NSString stringWithFormat:@"%zu",prefix.size()],
+                           @"agent":agent?@"true":@"false"}];
                 session->cancelled=[&]{ return stopped() || agentEarlyStop; };
                 session->emit=[&](int id,const string &piece){
                     if(stopped() || agentEarlyStop) return;
@@ -388,6 +416,13 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
                     }
                     if(!c.muse() && Tokenizer::endsThinking(id)){reasoning=false;return;}
                     if(reasoning || (c.muse() && id>=MuseTokenizer::bos)) return;
+                    if(firstTokenMs<0.0){
+                        firstTokenMs=(now()-tTurnStart)*1000.0;
+                        [AneesVoiceTelemetryBridge recordStage:@"native.ttft"
+                            durationMs:firstTokenMs status:@"ok"
+                            meta:@{@"model":identifier,@"mode":mode,@"agent":agent?@"true":@"false"}];
+                    }
+                    ++emittedTokens;
                     pending+=piece;
                     NSString *chunk=[[NSString alloc] initWithBytes:pending.data() length:pending.size() encoding:NSUTF8StringEncoding];
                     if(chunk){
@@ -441,6 +476,19 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
                     }else if(pending.size()>8) throw runtime_error("Invalid UTF-8 in model answer.");
                 };
                 session->turn(text.UTF8String,prefix,images);
+                const double inferMs=(now()-tTurnStart)*1000.0;
+                const double decodeMs=(firstTokenMs>=0.0)?std::max(0.0,inferMs-firstTokenMs):0.0;
+                const double tokPerSec=(decodeMs>1.0 && emittedTokens>1)?((emittedTokens-1)*1000.0/decodeMs):0.0;
+                [AneesVoiceTelemetryBridge recordStage:@"native.inference"
+                    durationMs:inferMs status:(stopped()?@"cancelled":@"ok")
+                    meta:@{@"model":identifier,@"mode":mode,
+                           @"tokens":[NSString stringWithFormat:@"%zu",emittedTokens],
+                           @"ttft_ms":[NSString stringWithFormat:@"%.1f",firstTokenMs>=0?firstTokenMs:0.0],
+                           @"decode_ms":[NSString stringWithFormat:@"%.1f",decodeMs],
+                           @"tok_s":[NSString stringWithFormat:@"%.1f",tokPerSec],
+                           @"early_stop":agentEarlyStop?@"true":@"false",
+                           @"truncated":session->stats.truncated?@"true":@"false",
+                           @"agent":agent?@"true":@"false"}];
                 if(stopped()) throw Cancelled();
                 if(session->stats.stopped && !(agent && agentEarlyStop)) throw Cancelled();
                 if(!agent && (reasoning || !pending.empty())) throw runtime_error("Incomplete model answer.");

@@ -170,13 +170,13 @@
     }
   },
   "voice": {
-    "chapter": "b0d3ff31ad560991be62c225b6e43d8d08e03046fbe55a3956e0bb39a1000302",
-    "review": "Fixed DoubleEscapeDetector post-trigger reset and voice overlay color regex in DesktopCopilot.swift",
+    "chapter": "581b53b157583c07c4dc8ffdf4a70e12a5414bef3df165ff980a0214835bb826",
+    "review": "Moved ttsStartAt out of macOS guard so iOS AneesVoicePad tracks TTS timings cleanly",
     "sources": {
-      "AneesVoice.xcodeproj/project.pbxproj": "77512f54d384f00c5c45d8d43607ec5185ba2e175f7dcad3f005d8b9fc0a0444",
+      "AneesVoice.xcodeproj/project.pbxproj": "dc77c64510146fe011bddbeba0cb99b4cb78288b93ab4567fdb466974bed4a17",
       "AneesVoice.xcodeproj/xcshareddata/xcschemes/AneesVoiceKit.xcscheme": "68f97bf5b6ef54a5b0ba8b09d9b2aee6faa985a7b7c84b3b7b2ec832a53b3dc1",
       "AneesVoice.xcodeproj/xcshareddata/xcschemes/AneesVoicePad.xcscheme": "d2760554f03f083c1f09b59c04420de5726afd46566be90ff1b85f6e8ad40877",
-      "native/voice/mac-voice.h": "6295279acc56b753ca09052fa7ff71c1b88f852825d5d725a505fe4ab4f9d442",
+      "native/voice/mac-voice.h": "1cb890daa7f31ef75fae425fee2732cf5315d347406a5465483b714a97877bf9",
       "native/voice/outlook.swift": "914d15b8c3a9881d79abaffb81e7ccad61fdc838073e2f17b0fd25dbfd06908f",
       "native/voice/stream-speech.h": "6cb109931781b7df71b82519fcd04d4a62938ecb9352635a26df19f9445277e5",
       "native/voice/test-stream-speech.py": "1b224aab3a3610600f72ded53f234edb9864e0ecc3fa6507d6217b4adf564af5",
