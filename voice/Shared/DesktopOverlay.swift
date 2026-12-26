@@ -1,5 +1,7 @@
 #if os(macOS)
 import AppKit
+import AVFoundation
+import SwiftUI
 
 /// ScreenCaptureKit uses a top-left origin. AppKit uses bottom-left points.
 enum DesktopOverlayLayout {
@@ -28,6 +30,24 @@ enum DesktopOverlayLayout {
     }
 }
 
+enum CopilotPillState: String, Equatable {
+    case idle = "Idle"
+    case listening = "Listening"
+    case acting = "Acting"
+    case paused = "Paused"
+    case reviewing = "Reviewing"
+
+    var badgeColor: NSColor {
+        switch self {
+        case .idle: return .systemGreen
+        case .listening: return .systemBlue
+        case .acting: return .systemOrange
+        case .paused: return .systemYellow
+        case .reviewing: return .systemPurple
+        }
+    }
+}
+
 struct DesktopBarControls {
     let ready: Bool
     let pending: Bool
@@ -37,6 +57,15 @@ struct DesktopBarControls {
     func canSend(_ draft: String) -> Bool {
         canEdit && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
+}
+
+/// Vector primitives rendered on the transparent click-through full-screen overlay.
+enum OverlayGraphic: Equatable {
+    case circle(center: CGPoint, radius: CGFloat, colorHex: String, label: String)
+    case box(rect: CGRect, colorHex: String, label: String)
+    case arrow(from: CGPoint, to: CGPoint, colorHex: String, label: String)
+    case spotlight(rect: CGRect, label: String)
+    case textCard(text: String, anchor: CGPoint, backgroundHex: String, textHex: String, opacity: CGFloat)
 }
 
 private final class CommandPanel: NSPanel {
@@ -53,26 +82,48 @@ private final class CommandField: NSTextField {
 @MainActor
 final class DesktopOverlay: NSObject, NSTextFieldDelegate {
     var onMic: (() -> Void)? { didSet { refreshControls() } }
+    var onPushToTalk: (() -> Void)? { didSet { refreshControls() } }
+    var onResume: (() -> Void)? { didSet { refreshControls() } }
+    var onTypingBegan: (() -> Void)?
     var micEnabled = false { didSet { refreshControls() } }
+    var voiceMode: CopilotVoiceMode = .continuous { didSet { refreshControls() } }
+    var pillState: CopilotPillState = .idle { didSet { refreshStatusAppearance() } }
     var allowAnyFrontApp = false
+    var settings: CopilotSettings = .shared
+
     private var submit: ((String) -> Void)?
     private var stop: (() -> Void)?
     private var bar: NSPanel?
+    private var barMinimized = false
+    private var settingsPopover: NSPopover?
     private var annotation: NSPanel?
+    private weak var annotationCanvas: DesktopAnnotationCanvas?
+    private var graphics: [OverlayGraphic] = []
     private var cursorOverlay: NSPanel?
     private weak var cursorView: LiveCursorView?
     private var cursorExpiry: Task<Void, Never>?
+
+    private weak var statusDot: NSView?
+    private weak var stateBadge: NSTextField?
     private weak var field: CommandField?
     private weak var statusLabel: NSTextField?
     private weak var sendButton: NSButton?
     private weak var micButton: NSButton?
+    private weak var pttButton: NSButton?
+    private weak var resumeButton: NSButton?
+    private weak var settingsButton: NSButton?
+
     private var draftApp: NSRunningApplication?
     private var ready = true
     private var pending: Task<Void, Never>?
     private var expiry: Task<Void, Never>?
+
     private var controls: DesktopBarControls {
         DesktopBarControls(ready: ready, pending: pending != nil, micEnabled: micEnabled)
     }
+
+    var isBarVisible: Bool { bar?.isVisible == true && !barMinimized }
+    var activeGraphicsCount: Int { graphics.count }
 
     private func screen(_ display: CGDirectDisplayID) -> NSScreen? {
         guard display == CGMainDisplayID() else { return nil }
@@ -84,18 +135,20 @@ final class DesktopOverlay: NSObject, NSTextFieldDelegate {
     func showBar(onSubmit: @escaping (String) -> Void, onStop: @escaping () -> Void) {
         pending?.cancel()
         pending = nil
+        settingsPopover?.performClose(nil)
         bar?.orderOut(nil)
         draftApp = nil
+        barMinimized = false
         guard let visible = screen(CGMainDisplayID())?.visibleFrame,
-              visible.width >= 320, visible.height >= 120 else { close(); onStop(); return }
+              visible.width >= 360, visible.height >= 120 else { close(); onStop(); return }
         submit = onSubmit
         stop = onStop
         ready = true
-        let size = CGSize(width: min(490, visible.width - 32), height: 86)
-        let rect = CGRect(origin: CGPoint(x: visible.midX - size.width / 2, y: visible.minY + 16), size: size)
+        let size = CGSize(width: min(560, visible.width - 32), height: 90)
+        let rect = CGRect(origin: CGPoint(x: visible.midX - size.width / 2, y: visible.minY + 18), size: size)
         let panel = CommandPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
                                  backing: .buffered, defer: false)
-        panel.title = "Anees desktop commands"
+        panel.title = "Anees Co-Pilot"
         panel.level = .floating
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
@@ -109,92 +162,187 @@ final class DesktopOverlay: NSObject, NSTextFieldDelegate {
         panel.animationBehavior = .none
 
         let background = NSVisualEffectView(frame: CGRect(origin: .zero, size: size))
-        background.material = .popover
+        background.material = .hudWindow
         background.state = .active
         background.wantsLayer = true
-        background.layer?.cornerRadius = 16
+        background.layer?.cornerRadius = 20
         background.layer?.masksToBounds = true
+        background.layer?.borderWidth = 1
+        background.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
         panel.contentView = background
-        let liveDot = NSView()
-        liveDot.wantsLayer = true
-        liveDot.layer?.backgroundColor = NSColor.systemRed.cgColor
-        liveDot.layer?.cornerRadius = 4
-        liveDot.translatesAutoresizingMaskIntoConstraints = false
-        liveDot.widthAnchor.constraint(equalToConstant: 8).isActive = true
-        liveDot.heightAnchor.constraint(equalToConstant: 8).isActive = true
-        let brand = NSTextField(labelWithString: "Anees LIVE")
-        brand.font = .systemFont(ofSize: 13, weight: .semibold)
-        let status = NSTextField(labelWithString: "Ready")
+
+        let dot = NSView()
+        dot.wantsLayer = true
+        dot.layer?.backgroundColor = pillState.badgeColor.cgColor
+        dot.layer?.cornerRadius = 4.5
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        dot.widthAnchor.constraint(equalToConstant: 9).isActive = true
+        dot.heightAnchor.constraint(equalToConstant: 9).isActive = true
+
+        let badge = NSTextField(labelWithString: pillState.rawValue)
+        badge.font = .systemFont(ofSize: 11, weight: .bold)
+        badge.textColor = pillState.badgeColor
+
+        let status = NSTextField(labelWithString: "Ready · \(settings.hotkey.display)")
         status.font = .systemFont(ofSize: 12)
         status.textColor = .secondaryLabelColor
         status.lineBreakMode = .byTruncatingTail
         status.setAccessibilityLabel("Desktop status")
         status.setContentHuggingPriority(.defaultLow, for: .horizontal)
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let microphone = NSButton(title: "Mic off", target: self, action: #selector(toggleMic))
+
+        let resume = NSButton(title: "Resume", target: self, action: #selector(resumeClicked))
+        resume.controlSize = .small
+        resume.bezelColor = .systemGreen
+        resume.isHidden = true
+        resume.setAccessibilityLabel("Resume paused task")
+
+        let ptt = NSButton(title: "PTT", target: self, action: #selector(pttClicked))
+        ptt.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: nil)
+        ptt.imagePosition = .imageLeading
+        ptt.controlSize = .small
+        ptt.toolTip = "Push-to-Talk: click once to speak, click again to finish"
+        ptt.setAccessibilityLabel("Push to talk")
+
+        let microphone = NSButton(title: "Voice", target: self, action: #selector(toggleMic))
         microphone.imagePosition = .imageLeading
         microphone.keyEquivalent = ""
+        microphone.controlSize = .small
+        microphone.toolTip = "Toggle continuous live microphone"
+
+        let gear = NSButton(image: NSImage(systemSymbolName: "gearshape.fill", accessibilityDescription: "Settings")!,
+                            target: self, action: #selector(toggleSettingsPopover))
+        gear.bezelStyle = .recessed
+        gear.isBordered = false
+        gear.controlSize = .small
+        gear.toolTip = "Co-Pilot settings (speed, instructions, hotkey, overlay colors)"
+        gear.setAccessibilityLabel("Co-Pilot settings")
+
         let end = NSButton(title: "Stop", target: self, action: #selector(endSharing))
-        end.contentTintColor = .systemRed
+        end.bezelColor = .systemRed
+        end.contentTintColor = .white
+        end.controlSize = .small
+        end.toolTip = "Instant kill switch (also double-tap Esc within 500ms or press \(settings.hotkey.display))"
         end.setAccessibilityLabel("Stop desktop sharing")
-        for button in [microphone, end] { button.controlSize = .small }
-        let header = NSStackView(views: [liveDot, brand, status, microphone, end])
+
+        let header = NSStackView(views: [dot, badge, status, resume, ptt, microphone, gear, end])
+
         let input = CommandField()
         input.controlSize = .large
         input.bezelStyle = .roundedBezel
         input.usesSingleLineMode = true
-        input.placeholderString = "Ask about this screen or give a command"
+        input.placeholderString = "Speak or type an instruction (mid-task redirect supported)…"
         input.setAccessibilityLabel("Desktop question or command")
         input.delegate = self
         input.setContentHuggingPriority(.defaultLow, for: .horizontal)
         input.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
         let send = NSButton(title: "Send", target: self, action: #selector(sendCommand))
         send.controlSize = .large
         send.bezelColor = .controlAccentColor
         send.setAccessibilityLabel("Send desktop command")
+
         let entry = NSStackView(views: [input, send])
         for row in [header, entry] {
             row.orientation = .horizontal
             row.alignment = .centerY
-            row.spacing = 8
+            row.spacing = 7
             row.translatesAutoresizingMaskIntoConstraints = false
             background.addSubview(row)
             row.leadingAnchor.constraint(equalTo: background.leadingAnchor, constant: 14).isActive = true
             row.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -14).isActive = true
         }
-        header.centerYAnchor.constraint(equalTo: background.topAnchor, constant: 21).isActive = true
+        header.centerYAnchor.constraint(equalTo: background.topAnchor, constant: 22).isActive = true
         entry.centerYAnchor.constraint(equalTo: background.bottomAnchor, constant: -28).isActive = true
+
         bar = panel
+        statusDot = dot
+        stateBadge = badge
         field = input
         statusLabel = status
         sendButton = send
         micButton = microphone
+        pttButton = ptt
+        resumeButton = resume
+        settingsButton = gear
+        refreshStatusAppearance()
         refreshControls()
         panel.orderFrontRegardless()
     }
 
-    func updateBar(status: String, ready: Bool) {
+    func toggleBarVisibility() {
+        guard let bar else { return }
+        if barMinimized || !bar.isVisible {
+            barMinimized = false
+            bar.orderFrontRegardless()
+        } else {
+            barMinimized = true
+            settingsPopover?.performClose(nil)
+            bar.orderOut(nil)
+        }
+    }
+
+    func updateBar(status: String, ready: Bool, state: CopilotPillState? = nil) {
         self.ready = ready
+        if let state { self.pillState = state }
         statusLabel?.stringValue = status
         statusLabel?.toolTip = status
-        if !ready, bar?.isKeyWindow == true { releaseKeyboard() }
+        if !ready && pillState == .reviewing, bar?.isKeyWindow == true { releaseKeyboard() }
+        refreshStatusAppearance()
         refreshControls()
     }
 
+    private func refreshStatusAppearance() {
+        statusDot?.layer?.backgroundColor = pillState.badgeColor.cgColor
+        stateBadge?.stringValue = pillState.rawValue
+        stateBadge?.textColor = pillState.badgeColor
+        resumeButton?.isHidden = (pillState != .paused || onResume == nil)
+    }
+
     private func refreshControls() {
-        field?.isEnabled = controls.canEdit
-        sendButton?.isEnabled = controls.canSend(field?.stringValue ?? "")
+        // Keep the text input enabled in Idle, Listening, Acting, and Paused so
+        // the user can switch seamlessly to text or redirect mid-task.
+        let editable = (ready || pillState == .acting || pillState == .paused) && pending == nil
+        field?.isEnabled = editable
+        let hasText = !(field?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        sendButton?.isEnabled = editable && hasText
         micButton?.isHidden = onMic == nil
         micButton?.isEnabled = controls.canToggleMic
         micButton?.image = NSImage(systemSymbolName: micEnabled ? "mic.fill" : "mic.slash", accessibilityDescription: nil)
-        micButton?.title = micEnabled ? "Mic on" : "Mic off"
-        micButton?.setAccessibilityLabel(micEnabled ? "Turn microphone off" : "Turn microphone on")
+        micButton?.title = micEnabled ? "Live" : "Mic"
+        micButton?.setAccessibilityLabel(micEnabled ? "Turn continuous microphone off" : "Turn continuous microphone on")
+        pttButton?.isHidden = onPushToTalk == nil
+        pttButton?.isEnabled = pending == nil
+        pttButton?.contentTintColor = (pillState == .listening && voiceMode == .pushToTalk) ? .systemBlue : nil
     }
 
     @objc private func toggleMic() {
         guard controls.canToggleMic else { return }
         if bar?.isKeyWindow == true { releaseKeyboard() }
         onMic?()
+    }
+
+    @objc private func pttClicked() {
+        if bar?.isKeyWindow == true { releaseKeyboard() }
+        onPushToTalk?()
+    }
+
+    @objc private func resumeClicked() {
+        onResume?()
+    }
+
+    @objc private func toggleSettingsPopover() {
+        if let popover = settingsPopover, popover.isShown {
+            popover.performClose(nil)
+            return
+        }
+        guard let anchorButton = settingsButton else { return }
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentSize = NSSize(width: 340, height: 390)
+        popover.contentViewController = NSHostingController(rootView: CopilotPillSettingsView(settings: settings))
+        popover.show(relativeTo: anchorButton.bounds, of: anchorButton, preferredEdge: .maxY)
+        settingsPopover = popover
     }
 
     @objc private func endSharing() {
@@ -205,6 +353,7 @@ final class DesktopOverlay: NSObject, NSTextFieldDelegate {
 
     func controlTextDidBeginEditing(_ notification: Notification) {
         draftApp = NSWorkspace.shared.frontmostApplication
+        onTypingBegan?()
         guard let editor = field?.currentEditor() as? NSTextView else { return }
         editor.isAutomaticTextReplacementEnabled = false
         editor.isAutomaticQuoteSubstitutionEnabled = false
@@ -214,7 +363,7 @@ final class DesktopOverlay: NSObject, NSTextFieldDelegate {
 
     func controlTextDidChange(_ notification: Notification) { refreshControls() }
 
-    // Only the panel's field editor receives these commands. No event monitor.
+    // Only the panel's field editor receives these commands.
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         guard control === field, !textView.hasMarkedText() else { return false }
         switch selector {
@@ -226,16 +375,14 @@ final class DesktopOverlay: NSObject, NSTextFieldDelegate {
     }
 
     @objc private func sendCommand() {
-        guard let field, controls.canSend(field.stringValue),
+        guard let field,
               (field.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
         let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
         guard text.utf8.count <= 16_384 else { updateBar(status: "Please shorten the command.", ready: true); return }
         releaseKeyboard(command: text)
     }
 
-    /// A nonactivating panel can borrow keyboard focus without changing the
-    /// frontmost application. Ordering it out gives the keyboard back. Never
-    /// activate another app or guess which target the user meant.
     private func releaseKeyboard(command: String? = nil) {
         guard let bar, pending == nil else { return }
         let target = draftApp
@@ -245,9 +392,9 @@ final class DesktopOverlay: NSObject, NSTextFieldDelegate {
             await Task.yield()
             guard !Task.isCancelled, let self, let bar, self.bar === bar else { return }
             self.pending = nil
-            bar.orderFrontRegardless()
-            guard let command, self.ready else { self.refreshControls(); return }
-            if !self.allowAnyFrontApp {
+            if !self.barMinimized { bar.orderFrontRegardless() }
+            guard let command else { self.refreshControls(); return }
+            if !self.allowAnyFrontApp && self.ready {
                 guard let target, !target.isTerminated, NSWorkspace.shared.frontmostApplication == target,
                       !bar.isKeyWindow else {
                     self.draftApp = NSWorkspace.shared.frontmostApplication
@@ -269,57 +416,15 @@ final class DesktopOverlay: NSObject, NSTextFieldDelegate {
         if frame != bar.frame { bar.setFrame(frame, display: true, animate: false) }
     }
 
-    func highlight(display: CGDirectDisplayID, point: CGPoint, bounds: CGRect? = nil,
-                   style: AnnotationStyle = .highlight, label: String,
-                   shouldInvalidate: (() -> Bool)? = nil) throws {
-        clearHighlight()
-        guard let screen = screen(display), let anchor = DesktopOverlayLayout.anchor(point, in: screen.frame) else {
-            throw NSError(domain: "Anees.DesktopOverlay", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "That point is outside the shared main display."])
-        }
-        let initialFrame = screen.frame
-        let screenTarget = bounds.flatMap { DesktopOverlayLayout.rect($0, in: initialFrame) }
-        avoid(display: display, point: point)
-        let panel = NSPanel(contentRect: initialFrame, styleMask: [.borderless, .nonactivatingPanel],
-                            backing: .buffered, defer: false)
-        panel.isReleasedWhenClosed = false
-        panel.hidesOnDeactivate = false
-        panel.ignoresMouseEvents = true
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = false
-        panel.level = .floating
-        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
-        panel.animationBehavior = .none
-        let marker = DesktopMarker(frame: CGRect(origin: .zero, size: initialFrame.size))
-        marker.anchor = panel.convertPoint(fromScreen: anchor)
-        marker.targetRect = screenTarget.map { panel.convertFromScreen($0) }
-        marker.style = style
-        marker.visible = panel.convertFromScreen(screen.visibleFrame)
-        marker.label = String(label.prefix(80))
-        marker.setAccessibilityElement(false)
-        panel.contentView = marker
-        annotation = panel
-        panel.orderFrontRegardless()
-        let app = NSWorkspace.shared.frontmostApplication
-        expiry = Task { [weak self] in
-            for _ in 0..<35 {
-                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
-                guard let self else { return }
-                if app?.isActive != true || app?.isTerminated == true { break }
-                if self.screen(display)?.frame != initialFrame { break }
-                if shouldInvalidate?() == true { break }
-            }
-            self?.clearHighlight()
-        }
-    }
+    // MARK: - Transparent Full-Screen Vector Annotation & Text Card Layer
 
-    func showDragPath(display: CGDirectDisplayID, from: CGPoint, to: CGPoint, label: String) {
-        clearHighlight()
-        guard let screen = screen(display),
-              let start = DesktopOverlayLayout.anchor(from, in: screen.frame),
-              let end = DesktopOverlayLayout.anchor(to, in: screen.frame) else { return }
-        avoid(display: display, point: to)
+    private func ensureAnnotationCanvas(display: CGDirectDisplayID) -> (panel: NSPanel, canvas: DesktopAnnotationCanvas, screen: NSScreen)? {
+        guard let screen = screen(display) else { return nil }
+        if let panel = annotation, let canvas = annotationCanvas, panel.frame == screen.frame {
+            canvas.visible = panel.convertFromScreen(screen.visibleFrame)
+            return (panel, canvas, screen)
+        }
+        annotation?.orderOut(nil)
         let panel = NSPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
@@ -331,20 +436,165 @@ final class DesktopOverlay: NSObject, NSTextFieldDelegate {
         panel.level = .floating
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
         panel.animationBehavior = .none
-        let marker = DesktopMarker(frame: CGRect(origin: .zero, size: screen.frame.size))
-        marker.anchor = panel.convertPoint(fromScreen: end)
-        marker.dragStart = panel.convertPoint(fromScreen: start)
-        marker.style = .arrow
-        marker.visible = panel.convertFromScreen(screen.visibleFrame)
-        marker.label = String(label.prefix(80))
-        marker.setAccessibilityElement(false)
-        panel.contentView = marker
+        let canvas = DesktopAnnotationCanvas(frame: CGRect(origin: .zero, size: screen.frame.size))
+        canvas.visible = panel.convertFromScreen(screen.visibleFrame)
+        canvas.setAccessibilityElement(false)
+        panel.contentView = canvas
         annotation = panel
+        annotationCanvas = canvas
         panel.orderFrontRegardless()
+        return (panel, canvas, screen)
+    }
+
+    private func scheduleAnnotationExpiry(display: CGDirectDisplayID, seconds: Double,
+                                          invalidateOnAppSwitch: Bool,
+                                          shouldInvalidate: (() -> Bool)? = nil) {
+        expiry?.cancel()
+        let initialFrame = screen(display)?.frame
+        let app = NSWorkspace.shared.frontmostApplication
+        let ticks = max(1, Int((seconds * 5).rounded()))
         expiry = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(4)) } catch { return }
-            self?.clearHighlight()
+            for _ in 0..<ticks {
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                guard let self else { return }
+                if invalidateOnAppSwitch && (app?.isActive != true || app?.isTerminated == true) { break }
+                if let initialFrame, self.screen(display)?.frame != initialFrame { break }
+                if shouldInvalidate?() == true { break }
+            }
+            self?.clearOverlay()
         }
+    }
+
+    func drawCircle(display: CGDirectDisplayID, center: CGPoint, radius: CGFloat = 36,
+                    colorHex: String? = nil, label: String = "", append: Bool = true) throws {
+        guard let (panel, canvas, scr) = ensureAnnotationCanvas(display: display),
+              let screenPt = DesktopOverlayLayout.anchor(center, in: scr.frame) else {
+            throw NSError(domain: "Anees.DesktopOverlay", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "That circle is outside the shared main display."])
+        }
+        avoid(display: display, point: center)
+        if !append { graphics.removeAll() }
+        let localPt = panel.convertPoint(fromScreen: screenPt)
+        let color = OverlayStyleSettings.sanitizeHex(colorHex) ?? settings.overlayStyle.accentHex
+        graphics.append(.circle(center: localPt, radius: max(14, min(240, radius)),
+                                colorHex: color, label: String(label.prefix(80))))
+        canvas.graphics = graphics
+        canvas.needsDisplay = true
+        scheduleAnnotationExpiry(display: display, seconds: 10, invalidateOnAppSwitch: false)
+    }
+
+    func drawBox(display: CGDirectDisplayID, normalizedRect: CGRect,
+                 colorHex: String? = nil, label: String = "", append: Bool = true) throws {
+        guard let (panel, canvas, scr) = ensureAnnotationCanvas(display: display),
+              let screenRect = DesktopOverlayLayout.rect(normalizedRect, in: scr.frame) else {
+            throw NSError(domain: "Anees.DesktopOverlay", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "That box is outside the shared main display."])
+        }
+        avoid(display: display, point: CGPoint(x: normalizedRect.midX, y: normalizedRect.midY))
+        if !append { graphics.removeAll() }
+        let localRect = panel.convertFromScreen(screenRect)
+        let color = OverlayStyleSettings.sanitizeHex(colorHex) ?? settings.overlayStyle.accentHex
+        graphics.append(.box(rect: localRect, colorHex: color, label: String(label.prefix(80))))
+        canvas.graphics = graphics
+        canvas.needsDisplay = true
+        scheduleAnnotationExpiry(display: display, seconds: 10, invalidateOnAppSwitch: false)
+    }
+
+    func drawArrow(display: CGDirectDisplayID, from: CGPoint, to: CGPoint,
+                   colorHex: String? = nil, label: String = "", append: Bool = true) throws {
+        guard let (panel, canvas, scr) = ensureAnnotationCanvas(display: display),
+              let startScreen = DesktopOverlayLayout.anchor(from, in: scr.frame),
+              let endScreen = DesktopOverlayLayout.anchor(to, in: scr.frame) else {
+            throw NSError(domain: "Anees.DesktopOverlay", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "That arrow is outside the shared main display."])
+        }
+        avoid(display: display, point: to)
+        if !append { graphics.removeAll() }
+        let startLocal = panel.convertPoint(fromScreen: startScreen)
+        let endLocal = panel.convertPoint(fromScreen: endScreen)
+        let color = OverlayStyleSettings.sanitizeHex(colorHex) ?? settings.overlayStyle.accentHex
+        graphics.append(.arrow(from: startLocal, to: endLocal, colorHex: color, label: String(label.prefix(80))))
+        canvas.graphics = graphics
+        canvas.needsDisplay = true
+        scheduleAnnotationExpiry(display: display, seconds: 10, invalidateOnAppSwitch: false)
+    }
+
+    func drawSpotlight(display: CGDirectDisplayID, normalizedRect: CGRect, label: String = "") throws {
+        guard let (panel, canvas, scr) = ensureAnnotationCanvas(display: display),
+              let screenRect = DesktopOverlayLayout.rect(normalizedRect, in: scr.frame) else {
+            throw NSError(domain: "Anees.DesktopOverlay", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "That spotlight region is outside the shared main display."])
+        }
+        avoid(display: display, point: CGPoint(x: normalizedRect.midX, y: normalizedRect.midY))
+        // Replace previous spotlight so dim layers never stack.
+        graphics.removeAll { if case .spotlight = $0 { return true }; return false }
+        let localRect = panel.convertFromScreen(screenRect)
+        graphics.insert(.spotlight(rect: localRect, label: String(label.prefix(100))), at: 0)
+        canvas.graphics = graphics
+        canvas.needsDisplay = true
+        scheduleAnnotationExpiry(display: display, seconds: 10, invalidateOnAppSwitch: false)
+    }
+
+    /// Renders a concise On-Screen Text Card directly on the overlay using
+    /// customizable background & text colors for faster iteration than voice playback.
+    func showTextCard(display: CGDirectDisplayID, text: String, at normalizedPoint: CGPoint = CGPoint(x: 0.5, y: 0.14),
+                      backgroundHex: String? = nil, textHex: String? = nil, durationSeconds: Double = 10) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let (panel, canvas, scr) = ensureAnnotationCanvas(display: display),
+              let screenPt = DesktopOverlayLayout.anchor(normalizedPoint, in: scr.frame) else { return }
+        let localPt = panel.convertPoint(fromScreen: screenPt)
+        let bg = OverlayStyleSettings.sanitizeHex(backgroundHex) ?? settings.overlayStyle.cardBackgroundHex
+        let fg = OverlayStyleSettings.sanitizeHex(textHex) ?? settings.overlayStyle.cardTextHex
+        let opacity = CGFloat(max(0.45, min(1.0, settings.overlayStyle.cardOpacity)))
+        // Keep only the latest text card to avoid visual clutter.
+        graphics.removeAll { if case .textCard = $0 { return true }; return false }
+        graphics.append(.textCard(text: String(trimmed.prefix(360)), anchor: localPt,
+                                  backgroundHex: bg, textHex: fg, opacity: opacity))
+        canvas.graphics = graphics
+        canvas.needsDisplay = true
+        scheduleAnnotationExpiry(display: display, seconds: durationSeconds, invalidateOnAppSwitch: false)
+    }
+
+    func highlight(display: CGDirectDisplayID, point: CGPoint, bounds: CGRect? = nil,
+                   style: AnnotationStyle = .highlight, label: String,
+                   shouldInvalidate: (() -> Bool)? = nil) throws {
+        clearOverlay()
+        guard let (panel, canvas, scr) = ensureAnnotationCanvas(display: display),
+              let anchor = DesktopOverlayLayout.anchor(point, in: scr.frame) else {
+            throw NSError(domain: "Anees.DesktopOverlay", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "That point is outside the shared main display."])
+        }
+        avoid(display: display, point: point)
+        let localAnchor = panel.convertPoint(fromScreen: anchor)
+        let localTarget = bounds.flatMap { DesktopOverlayLayout.rect($0, in: scr.frame) }.map { panel.convertFromScreen($0) }
+        let accent = settings.overlayStyle.accentHex
+        let safeLabel = String(label.prefix(80))
+
+        switch style {
+        case .highlight:
+            let box = localTarget?.insetBy(dx: -8, dy: -6) ?? CGRect(x: localAnchor.x - 32, y: localAnchor.y - 22, width: 64, height: 44)
+            graphics = [.box(rect: box, colorHex: accent, label: safeLabel)]
+        case .circle:
+            let radius = localTarget.map { max($0.width, $0.height) * 0.55 + 10 } ?? 28
+            let center = localTarget.map { CGPoint(x: $0.midX, y: $0.midY) } ?? localAnchor
+            graphics = [.circle(center: center, radius: radius, colorHex: "#FF9F0A", label: safeLabel)]
+        case .arrow:
+            let visible = panel.convertFromScreen(scr.visibleFrame)
+            let dx: CGFloat = localAnchor.x - 90 >= visible.minX + 12 ? -68 : 68
+            let dy: CGFloat = localAnchor.y + 84 <= visible.maxY - 12 ? 58 : -58
+            let tail = CGPoint(x: localAnchor.x + dx, y: localAnchor.y + dy)
+            graphics = [.arrow(from: tail, to: localAnchor, colorHex: accent, label: safeLabel)]
+        }
+
+        canvas.graphics = graphics
+        canvas.needsDisplay = true
+        scheduleAnnotationExpiry(display: display, seconds: 7, invalidateOnAppSwitch: true,
+                                 shouldInvalidate: shouldInvalidate)
+    }
+
+    func showDragPath(display: CGDirectDisplayID, from: CGPoint, to: CGPoint, label: String) {
+        try? drawArrow(display: display, from: from, to: to, colorHex: "#22D3EE", label: label, append: false)
+        scheduleAnnotationExpiry(display: display, seconds: 4, invalidateOnAppSwitch: false)
     }
 
     /// Shows a lightweight click-through visual halo following the real macOS
@@ -400,23 +650,36 @@ final class DesktopOverlay: NSObject, NSTextFieldDelegate {
         cursorView = nil
     }
 
-    func clearHighlight() {
+    func clearOverlay() {
         expiry?.cancel()
         expiry = nil
+        graphics.removeAll()
+        annotationCanvas?.graphics = []
         annotation?.orderOut(nil)
         annotation = nil
+        annotationCanvas = nil
+    }
+
+    func clearHighlight() {
+        clearOverlay()
     }
 
     func close() {
         pending?.cancel()
         pending = nil
-        clearHighlight()
+        settingsPopover?.performClose(nil)
+        settingsPopover = nil
+        clearOverlay()
         clearLiveCursor()
         draftApp = nil
         submit = nil
         stop = nil
         onMic = nil
+        onPushToTalk = nil
+        onResume = nil
+        onTypingBegan = nil
         micEnabled = false
+        barMinimized = false
         field?.delegate = nil
         field?.abortEditing()
         field?.stringValue = ""
@@ -427,135 +690,172 @@ final class DesktopOverlay: NSObject, NSTextFieldDelegate {
     isolated deinit { close() }
 }
 
-private final class DesktopMarker: NSView {
-    var anchor = CGPoint.zero
-    var dragStart: CGPoint?
-    var targetRect: CGRect?
-    var style: AnnotationStyle = .highlight
+// MARK: - Full-Screen Transparent Vector Canvas
+
+private final class DesktopAnnotationCanvas: NSView {
+    var graphics: [OverlayGraphic] = []
     var visible = CGRect.zero
-    var label = ""
 
     override func draw(_ dirtyRect: NSRect) {
-        if let start = dragStart {
-            let angle = atan2(anchor.y - start.y, anchor.x - start.x)
-            let headLength: CGFloat = 18
-            let wing1 = CGPoint(x: anchor.x - headLength * cos(angle - .pi / 6),
-                                y: anchor.y - headLength * sin(angle - .pi / 6))
-            let wing2 = CGPoint(x: anchor.x - headLength * cos(angle + .pi / 6),
-                                y: anchor.y - headLength * sin(angle + .pi / 6))
-            let path = NSBezierPath()
-            path.lineCapStyle = .round
-            path.lineJoinStyle = .round
-            path.move(to: start)
-            path.line(to: anchor)
-            path.move(to: wing1)
-            path.line(to: anchor)
-            path.line(to: wing2)
-            NSColor.black.withAlphaComponent(0.82).setStroke()
-            path.lineWidth = 8
-            path.stroke()
-            NSColor.systemCyan.setStroke()
-            path.lineWidth = 4
-            path.stroke()
-            let originDot = NSBezierPath(ovalIn: CGRect(x: start.x - 8, y: start.y - 8, width: 16, height: 16))
-            NSColor.systemCyan.setFill()
-            originDot.fill()
-            if !label.isEmpty {
-                let styleParagraph = NSMutableParagraphStyle()
-                styleParagraph.lineBreakMode = .byTruncatingTail
-                styleParagraph.alignment = .center
-                let text = NSAttributedString(string: label, attributes: [
-                    .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-                    .foregroundColor: NSColor.white,
-                    .paragraphStyle: styleParagraph
-                ])
-                let width = min(320, visible.width - 16, ceil(text.size().width) + 24)
-                let mid = CGPoint(x: (start.x + anchor.x) / 2, y: (start.y + anchor.y) / 2)
-                let x = min(max(visible.minX + 8, mid.x - width / 2), visible.maxX - width - 8)
-                let y = min(max(visible.minY + 8, mid.y + 12), visible.maxY - 40)
-                let box = CGRect(x: x, y: y, width: width, height: 30)
-                NSColor.black.withAlphaComponent(0.90).setFill()
-                NSBezierPath(roundedRect: box, xRadius: 10, yRadius: 10).fill()
-                text.draw(in: box.insetBy(dx: 10, dy: 6))
+        for graphic in graphics {
+            switch graphic {
+            case .spotlight(let rect, let label):
+                drawSpotlight(rect: rect, label: label)
+            case .box(let rect, let colorHex, let label):
+                drawBox(rect: rect, color: NSColor.fromHex(colorHex), label: label)
+            case .circle(let center, let radius, let colorHex, let label):
+                drawCircle(center: center, radius: radius, color: NSColor.fromHex(colorHex), label: label)
+            case .arrow(let from, let to, let colorHex, let label):
+                drawArrow(from: from, to: to, color: NSColor.fromHex(colorHex), label: label)
+            case .textCard(let text, let anchor, let bgHex, let fgHex, let opacity):
+                drawTextCard(text: text, anchor: anchor, bg: NSColor.fromHex(bgHex, alpha: opacity),
+                             fg: NSColor.fromHex(fgHex))
             }
-            return
         }
-        let baseBox = targetRect?.insetBy(dx: -8, dy: -6) ?? CGRect(x: anchor.x - 28, y: anchor.y - 20, width: 56, height: 40)
-        let clampedBox = baseBox.intersection(visible.insetBy(dx: 4, dy: 4))
-        let focusBox = clampedBox.isEmpty ? baseBox : clampedBox
-        var pillOriginAnchor = CGPoint(x: focusBox.midX, y: focusBox.maxY)
+    }
 
-        switch style {
-        case .highlight:
-            let path = NSBezierPath(roundedRect: focusBox, xRadius: 10, yRadius: 10)
-            NSColor.systemYellow.withAlphaComponent(0.24).setFill()
-            path.fill()
-            NSColor.black.withAlphaComponent(0.75).setStroke()
-            path.lineWidth = 7
-            path.stroke()
-            NSColor.systemYellow.setStroke()
-            path.lineWidth = 3.5
-            path.stroke()
-        case .circle:
-            let circleBox = targetRect?.insetBy(dx: -14, dy: -10) ?? CGRect(x: anchor.x - 24, y: anchor.y - 24, width: 48, height: 48)
-            let ring = NSBezierPath(ovalIn: circleBox)
-            NSColor.black.withAlphaComponent(0.8).setStroke()
-            ring.lineWidth = 7
-            ring.stroke()
-            NSColor.systemOrange.setStroke()
-            ring.lineWidth = 4
-            ring.stroke()
-            pillOriginAnchor = CGPoint(x: circleBox.midX, y: circleBox.maxY)
-        case .arrow:
-            let dx: CGFloat = anchor.x - 90 >= visible.minX + 12 ? -64 : 64
-            let dy: CGFloat = anchor.y + 84 <= visible.maxY - 12 ? 56 : -56
-            let tail = CGPoint(x: anchor.x + dx, y: anchor.y + dy)
-            let tip = CGPoint(x: anchor.x + (dx > 0 ? 10 : -10), y: anchor.y + (dy > 0 ? 10 : -10))
-            let angle = atan2(tip.y - tail.y, tip.x - tail.x)
-            let headLength: CGFloat = 18
-            let wing1 = CGPoint(x: tip.x - headLength * cos(angle - .pi / 6),
-                                y: tip.y - headLength * sin(angle - .pi / 6))
-            let wing2 = CGPoint(x: tip.x - headLength * cos(angle + .pi / 6),
-                                y: tip.y - headLength * sin(angle + .pi / 6))
-            let shaft = NSBezierPath()
-            shaft.lineCapStyle = .round
-            shaft.lineJoinStyle = .round
-            shaft.move(to: tail)
-            shaft.line(to: tip)
-            shaft.move(to: wing1)
-            shaft.line(to: tip)
-            shaft.line(to: wing2)
-            NSColor.black.withAlphaComponent(0.82).setStroke()
-            shaft.lineWidth = 9
-            shaft.stroke()
-            NSColor.systemYellow.setStroke()
-            shaft.lineWidth = 4.5
-            shaft.stroke()
-            let dot = NSBezierPath(ovalIn: CGRect(x: anchor.x - 5, y: anchor.y - 5, width: 10, height: 10))
-            NSColor.systemYellow.setFill()
-            dot.fill()
-            pillOriginAnchor = CGPoint(x: tail.x, y: dy > 0 ? tail.y + 8 : tail.y - 40)
+    private func drawSpotlight(rect: CGRect, label: String) {
+        let cutout = rect.insetBy(dx: -8, dy: -8)
+        let scrim = NSBezierPath(rect: bounds)
+        scrim.append(NSBezierPath(roundedRect: cutout, xRadius: 14, yRadius: 14))
+        scrim.windingRule = .evenOdd
+        NSColor.black.withAlphaComponent(0.52).setFill()
+        scrim.fill()
+
+        let ring = NSBezierPath(roundedRect: cutout, xRadius: 14, yRadius: 14)
+        NSColor.white.withAlphaComponent(0.95).setStroke()
+        ring.lineWidth = 3.5
+        ring.stroke()
+
+        if !label.isEmpty {
+            drawLabelPill(label, anchor: CGPoint(x: cutout.midX, y: cutout.maxY + 10))
         }
+    }
 
-        guard !label.isEmpty else { return }
-        let styleParagraph = NSMutableParagraphStyle()
-        styleParagraph.lineBreakMode = .byTruncatingTail
-        styleParagraph.alignment = .center
+    private func drawBox(rect: CGRect, color: NSColor, label: String) {
+        let clamped = rect.intersection(visible.insetBy(dx: 4, dy: 4))
+        let focus = clamped.isEmpty ? rect : clamped
+        let path = NSBezierPath(roundedRect: focus, xRadius: 10, yRadius: 10)
+        color.withAlphaComponent(0.20).setFill()
+        path.fill()
+        NSColor.black.withAlphaComponent(0.75).setStroke()
+        path.lineWidth = 7
+        path.stroke()
+        color.setStroke()
+        path.lineWidth = 3.5
+        path.stroke()
+        if !label.isEmpty {
+            let y = focus.maxY + 42 < visible.maxY ? focus.maxY + 10 : focus.minY - 42
+            drawLabelPill(label, anchor: CGPoint(x: focus.midX, y: y))
+        }
+    }
+
+    private func drawCircle(center: CGPoint, radius: CGFloat, color: NSColor, label: String) {
+        let box = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
+        let ring = NSBezierPath(ovalIn: box)
+        color.withAlphaComponent(0.14).setFill()
+        ring.fill()
+        NSColor.black.withAlphaComponent(0.80).setStroke()
+        ring.lineWidth = 7
+        ring.stroke()
+        color.setStroke()
+        ring.lineWidth = 4
+        ring.stroke()
+        if !label.isEmpty {
+            drawLabelPill(label, anchor: CGPoint(x: box.midX, y: box.maxY + 10))
+        }
+    }
+
+    private func drawArrow(from: CGPoint, to: CGPoint, color: NSColor, label: String) {
+        let angle = atan2(to.y - from.y, to.x - from.x)
+        let headLength: CGFloat = 18
+        let wing1 = CGPoint(x: to.x - headLength * cos(angle - .pi / 6),
+                            y: to.y - headLength * sin(angle - .pi / 6))
+        let wing2 = CGPoint(x: to.x - headLength * cos(angle + .pi / 6),
+                            y: to.y - headLength * sin(angle + .pi / 6))
+        let path = NSBezierPath()
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+        path.move(to: from)
+        path.line(to: to)
+        path.move(to: wing1)
+        path.line(to: to)
+        path.line(to: wing2)
+        NSColor.black.withAlphaComponent(0.82).setStroke()
+        path.lineWidth = 9
+        path.stroke()
+        color.setStroke()
+        path.lineWidth = 4.5
+        path.stroke()
+
+        let tipDot = NSBezierPath(ovalIn: CGRect(x: to.x - 5, y: to.y - 5, width: 10, height: 10))
+        color.setFill()
+        tipDot.fill()
+
+        if !label.isEmpty {
+            let mid = CGPoint(x: (from.x + to.x) / 2, y: max(from.y, to.y) + 12)
+            drawLabelPill(label, anchor: mid)
+        }
+    }
+
+    private func drawLabelPill(_ label: String, anchor: CGPoint) {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        paragraph.alignment = .center
         let text = NSAttributedString(string: label, attributes: [
-            .font: NSFont.systemFont(ofSize: 14, weight: .semibold),
+            .font: NSFont.systemFont(ofSize: 13.5, weight: .semibold),
             .foregroundColor: NSColor.white,
-            .paragraphStyle: styleParagraph
+            .paragraphStyle: paragraph
         ])
-        let width = min(300, visible.width - 16, ceil(text.size().width) + 24)
-        let x = min(max(visible.minX + 8, pillOriginAnchor.x - width / 2), visible.maxX - width - 8)
-        let defaultY = focusBox.maxY + 42 < visible.maxY ? focusBox.maxY + 10 : focusBox.minY - 42
-        let desiredY = style == .arrow ? pillOriginAnchor.y : defaultY
-        let box = CGRect(x: x, y: min(max(desiredY, visible.minY + 8), visible.maxY - 40), width: width, height: 32)
+        let width = min(320, max(60, visible.width - 16), ceil(text.size().width) + 24)
+        let x = min(max(visible.minX + 8, anchor.x - width / 2), visible.maxX - width - 8)
+        let y = min(max(visible.minY + 8, anchor.y), visible.maxY - 40)
+        let box = CGRect(x: x, y: y, width: width, height: 32)
         NSColor.black.withAlphaComponent(0.90).setFill()
         NSBezierPath(roundedRect: box, xRadius: 10, yRadius: 10).fill()
         text.draw(in: box.insetBy(dx: 10, dy: 7))
     }
+
+    private func drawTextCard(text: String, anchor: CGPoint, bg: NSColor, fg: NSColor) {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byWordWrapping
+        paragraph.lineSpacing = 3
+        let attributed = NSAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: 14, weight: .medium),
+            .foregroundColor: fg,
+            .paragraphStyle: paragraph
+        ])
+        let maxCardWidth = min(460, visible.width - 36)
+        let measured = attributed.boundingRect(
+            with: CGSize(width: maxCardWidth - 32, height: 260),
+            options: [.usesLineFragmentOrigin, .usesFontLeading]
+        )
+        let width = min(maxCardWidth, max(180, ceil(measured.width) + 32))
+        let height = min(280, max(44, ceil(measured.height) + 24))
+        let x = min(max(visible.minX + 16, anchor.x - width / 2), visible.maxX - width - 16)
+        let y = min(max(visible.minY + 120, anchor.y - height / 2), visible.maxY - height - 16)
+        let cardRect = CGRect(x: x, y: y, width: width, height: height)
+
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.38)
+        shadow.shadowBlurRadius = 16
+        shadow.shadowOffset = NSSize(width: 0, height: -4)
+        shadow.set()
+        let cardPath = NSBezierPath(roundedRect: cardRect, xRadius: 14, yRadius: 14)
+        bg.setFill()
+        cardPath.fill()
+        NSGraphicsContext.restoreGraphicsState()
+
+        fg.withAlphaComponent(0.22).setStroke()
+        cardPath.lineWidth = 1.2
+        cardPath.stroke()
+
+        attributed.draw(in: cardRect.insetBy(dx: 16, dy: 12))
+    }
 }
+
+// MARK: - Live Cursor Halo
 
 private final class LiveCursorView: NSView {
     var clicking = false
@@ -593,6 +893,160 @@ private final class LiveCursorView: NSView {
         NSColor.black.withAlphaComponent(0.84).setFill()
         NSBezierPath(roundedRect: pill, xRadius: 8, yRadius: 8).fill()
         text.draw(in: pill.insetBy(dx: 6, dy: 4))
+    }
+}
+
+// MARK: - Floating Pill Settings Popover
+
+@MainActor
+struct CopilotPillSettingsView: View {
+    @ObservedObject var settings: CopilotSettings
+    @State private var permissions = CopilotPermissionState.current()
+
+    private let bgSwatches: [(name: String, hex: String)] = [
+        ("Dark", "#141824"), ("Navy", "#0F1E3D"), ("Green", "#14532D"),
+        ("Purple", "#4C1D95"), ("Light", "#F6F7FB")
+    ]
+    private let textSwatches: [(name: String, hex: String)] = [
+        ("White", "#FFFFFF"), ("Gold", "#FACC15"), ("Cyan", "#67E8F9"), ("Black", "#11131A")
+    ]
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Co-Pilot Settings").font(.headline)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Action speed").font(.caption.bold()).foregroundStyle(.secondary)
+                    Picker("Action speed", selection: $settings.actionSpeed) {
+                        ForEach(CopilotActionSpeed.allCases) { speed in
+                            Text(speed.label).tag(speed)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    Text(settings.actionSpeed.summary).font(.caption2).foregroundStyle(.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Global hotkey").font(.caption.bold()).foregroundStyle(.secondary)
+                    Picker("Global hotkey", selection: $settings.hotkey) {
+                        ForEach(CopilotHotkey.presets, id: \.display) { key in
+                            Text(key.display).tag(key)
+                        }
+                    }
+                    .labelsHidden()
+                    Text("Also double-tap Esc within 500ms for instant emergency stop.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Show on-screen response cards", isOn: $settings.showOnScreenCards)
+                        .font(.caption)
+                    Toggle("Pre-action safety interceptor", isOn: $settings.safetyInterceptorEnabled)
+                        .font(.caption)
+                    Text("Card background").font(.caption2).foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        ForEach(bgSwatches, id: \.hex) { swatch in
+                            Button(swatch.name) {
+                                settings.overlayStyle.cardBackgroundHex = swatch.hex
+                                if swatch.hex == "#F6F7FB" {
+                                    settings.overlayStyle.cardTextHex = "#11131A"
+                                } else if settings.overlayStyle.cardTextHex == "#11131A" {
+                                    settings.overlayStyle.cardTextHex = "#FFFFFF"
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                    Text("Card text").font(.caption2).foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        ForEach(textSwatches, id: \.hex) { swatch in
+                            Button(swatch.name) {
+                                settings.overlayStyle.cardTextHex = swatch.hex
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Custom instructions (persistent)").font(.caption.bold()).foregroundStyle(.secondary)
+                    TextEditor(text: $settings.customInstructions)
+                        .font(.caption)
+                        .frame(height: 64)
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.secondary.opacity(0.3)))
+                    Text("e.g. “Default browser Safari. Keep replies concise.”")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+
+                Divider()
+                HStack {
+                    Text("Permissions").font(.caption.bold()).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Refresh") { permissions = CopilotPermissionState.current() }
+                        .controlSize(.mini)
+                }
+                CopilotPermissionChecklistView(state: permissions, onRefresh: {
+                    permissions = CopilotPermissionState.current()
+                })
+            }
+            .padding(14)
+        }
+        .frame(width: 340)
+    }
+}
+
+@MainActor
+struct CopilotPermissionChecklistView: View {
+    let state: CopilotPermissionState
+    let onRefresh: () -> Void
+
+    private func badge(for status: CopilotPermissionState.Status) -> (String, Color) {
+        switch status {
+        case .granted: return ("Granted", .green)
+        case .missing: return ("Required", .orange)
+        case .restartRequired: return ("Restart App", .yellow)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            permissionRow(title: "Screen Recording", status: state.screenRecording,
+                          url: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                _ = CGRequestScreenCaptureAccess()
+            }
+            permissionRow(title: "Accessibility / Input", status: state.accessibility,
+                          url: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+                _ = AXIsProcessTrustedWithOptions(opts)
+                _ = CGRequestPostEventAccess()
+            }
+            permissionRow(title: "Microphone", status: state.microphone,
+                          url: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                Task { _ = await AVCaptureDevice.requestAccess(for: .audio); onRefresh() }
+            }
+        }
+    }
+
+    private func permissionRow(title: String, status: CopilotPermissionState.Status,
+                               url: String, request: @escaping () -> Void) -> some View {
+        let info = badge(for: status)
+        return HStack(spacing: 6) {
+            Circle().fill(info.1).frame(width: 7, height: 7)
+            Text(title).font(.caption)
+            Spacer()
+            Text(info.0).font(.caption2.bold()).foregroundStyle(info.1)
+            if status != .granted {
+                Button("Grant") {
+                    request()
+                    if let target = URL(string: url) { NSWorkspace.shared.open(target) }
+                }
+                .controlSize(.mini)
+            }
+        }
     }
 }
 #endif

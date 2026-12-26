@@ -475,6 +475,13 @@ enum AgentAction: Equatable {
     case scroll(x: Int, y: Int, dy: Int)
     case wait(ms: Int)
     case annotate(x: Int, y: Int, style: AnnotationStyle, label: String)
+    case drawCircle(x: Int, y: Int, radius: Int, colorHex: String?, label: String)
+    case drawBox(x: Int, y: Int, width: Int, height: Int, colorHex: String?, label: String)
+    case drawArrow(fromX: Int?, fromY: Int?, toX: Int, toY: Int, colorHex: String?, label: String)
+    case drawSpotlight(x: Int, y: Int, width: Int, height: Int, label: String)
+    case showText(text: String, x: Int, y: Int, backgroundHex: String?, textHex: String?)
+    case clearOverlay
+    case setOverlayStyle(backgroundHex: String?, textHex: String?, accentHex: String?)
     case askUser(question: String)
     case done(summary: String)
 
@@ -506,6 +513,13 @@ enum AgentAction: Equatable {
         case .scroll(_, _, let dy): return dy > 0 ? "Scroll up" : "Scroll down"
         case .wait(let ms): return "Wait \(ms) ms"
         case .annotate(_, _, _, let label): return "Annotate “\(label)”"
+        case .drawCircle(_, _, _, _, let label): return label.isEmpty ? "Draw circle overlay" : "Circle “\(label)”"
+        case .drawBox(_, _, _, _, _, let label): return label.isEmpty ? "Draw box overlay" : "Highlight box “\(label)”"
+        case .drawArrow(_, _, _, _, _, let label): return label.isEmpty ? "Draw arrow overlay" : "Point arrow “\(label)”"
+        case .drawSpotlight(_, _, _, _, let label): return label.isEmpty ? "Spotlight region" : "Spotlight “\(label)”"
+        case .showText(let text, _, _, _, _): return "Show card “\(String(text.prefix(40)))”"
+        case .clearOverlay: return "Clear overlay"
+        case .setOverlayStyle: return "Update overlay colors"
         case .askUser(let question): return question
         case .done(let summary): return summary
         }
@@ -513,8 +527,13 @@ enum AgentAction: Equatable {
 
     var primaryPoint: CGPoint? {
         switch self {
-        case .click(let x, let y, _, _), .move(let x, let y), .scroll(let x, let y, _), .annotate(let x, let y, _, _):
+        case .click(let x, let y, _, _), .move(let x, let y), .scroll(let x, let y, _),
+             .annotate(let x, let y, _, _), .drawCircle(let x, let y, _, _, _):
             return CGPoint(x: Double(x) / 1000, y: Double(y) / 1000)
+        case .drawBox(let x, let y, let w, let h, _, _), .drawSpotlight(let x, let y, let w, let h, _):
+            return CGPoint(x: Double(x + w / 2) / 1000, y: Double(y + h / 2) / 1000)
+        case .drawArrow(_, _, let tx, let ty, _, _):
+            return CGPoint(x: Double(tx) / 1000, y: Double(ty) / 1000)
         case .drag(_, _, let tx, let ty):
             return CGPoint(x: Double(tx) / 1000, y: Double(ty) / 1000)
         default: return nil
@@ -796,6 +815,56 @@ struct AgentStep: Equatable {
             let styleName = (object["style"] as? String)?.lowercased() ?? "highlight"
             let style: AnnotationStyle = styleName == "circle" ? .circle : (styleName == "arrow" ? .arrow : .highlight)
             action = .annotate(x: x, y: y, style: style, label: String(label.prefix(80)))
+        case "draw_circle":
+            guard let x = coord("x"), let y = coord("y") else { return nil }
+            let radius = max(12, min(240, intVal("radius") ?? 36))
+            let color = OverlayStyleSettings.sanitizeHex(object["color"] as? String)
+            let label = ((object["label"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            action = .drawCircle(x: x, y: y, radius: radius, colorHex: color, label: String(label.prefix(80)))
+        case "draw_box", "draw_rect":
+            guard let x = coord("x"), let y = coord("y"),
+                  let rawW = intVal("width") ?? intVal("w"),
+                  let rawH = intVal("height") ?? intVal("h"),
+                  rawW >= 10, rawH >= 10 else { return nil }
+            let w = min(1000 - x, rawW)
+            let h = min(1000 - y, rawH)
+            guard w >= 10, h >= 10 else { return nil }
+            let color = OverlayStyleSettings.sanitizeHex(object["color"] as? String)
+            let label = ((object["label"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            action = .drawBox(x: x, y: y, width: w, height: h, colorHex: color, label: String(label.prefix(80)))
+        case "draw_arrow":
+            guard let tx = coord("to_x") ?? coord("x"), let ty = coord("to_y") ?? coord("y") else { return nil }
+            let fx = coord("from_x")
+            let fy = coord("from_y")
+            let color = OverlayStyleSettings.sanitizeHex(object["color"] as? String)
+            let label = ((object["label"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            action = .drawArrow(fromX: fx, fromY: fy, toX: tx, toY: ty, colorHex: color, label: String(label.prefix(80)))
+        case "draw_spotlight", "spotlight":
+            guard let x = coord("x"), let y = coord("y"),
+                  let rawW = intVal("width") ?? intVal("w"),
+                  let rawH = intVal("height") ?? intVal("h"),
+                  rawW >= 20, rawH >= 20 else { return nil }
+            let w = min(1000 - x, rawW)
+            let h = min(1000 - y, rawH)
+            guard w >= 20, h >= 20 else { return nil }
+            let label = ((object["label"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            action = .drawSpotlight(x: x, y: y, width: w, height: h, label: String(label.prefix(100)))
+        case "show_text", "show_card":
+            guard let text = (object["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty else { return nil }
+            let x = coord("x") ?? 500
+            let y = coord("y") ?? 140
+            let bg = OverlayStyleSettings.sanitizeHex(object["background_color"] as? String ?? object["bg"] as? String)
+            let fg = OverlayStyleSettings.sanitizeHex(object["text_color"] as? String ?? object["color"] as? String)
+            action = .showText(text: String(text.prefix(360)), x: x, y: y, backgroundHex: bg, textHex: fg)
+        case "clear_overlay", "clear_annotations":
+            action = .clearOverlay
+        case "set_overlay_style":
+            let bg = OverlayStyleSettings.sanitizeHex(object["background_color"] as? String)
+            let fg = OverlayStyleSettings.sanitizeHex(object["text_color"] as? String)
+            let accent = OverlayStyleSettings.sanitizeHex(object["accent_color"] as? String)
+            guard bg != nil || fg != nil || accent != nil else { return nil }
+            action = .setOverlayStyle(backgroundHex: bg, textHex: fg, accentHex: accent)
         case "ask_user":
             guard let q = (object["question"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !q.isEmpty else { return nil }
@@ -928,6 +997,19 @@ enum AgentFastPath {
             }
         }
         let cleanLower = cleaned.lowercased()
+
+        // 0. Overlay clearing & color styling fast-path
+        if ["clear overlay", "clear annotations", "clear screen", "hide overlay", "hide card"].contains(lower) {
+            return AgentStep(thought: "Clearing screen overlay", action: .clearOverlay)
+        }
+        if let updatedStyle = OverlayStyleSettings.parseVoiceStyleCommand(text, current: .default) {
+            return AgentStep(
+                thought: "Updating overlay colors",
+                action: .setOverlayStyle(backgroundHex: updatedStyle.cardBackgroundHex,
+                                         textHex: updatedStyle.cardTextHex,
+                                         accentHex: updatedStyle.accentHex)
+            )
+        }
 
         // 1. "open <site> and search [for] <query>" / "go to <site> and search [for] <query>"
         for entry in searchTemplates {
@@ -1217,15 +1299,21 @@ enum AgentPromptBuilder {
             {"action":"open_url","url":"https://...","app":"chrome"}
             {"action":"draw_diagram","app":"draw.io","title":"...","nodes":[{"id":"a","label":"Client","tier":0,"kind":"client"}],"edges":[]}
             {"action":"create_spreadsheet","title":"...","sheet":"Template","headers":["Col1","Col2"],"rows":[["Row1",100]]}
-            {"action":"move","x":500,"y":300}
-            {"action":"click","x":500,"y":300}
+            {"action":"mouse_move","x":500,"y":300}
+            {"action":"click","x":500,"y":300,"button":"left","clicks":1}
             {"action":"double_click","x":500,"y":300}
             {"action":"right_click","x":500,"y":300}
             {"action":"drag","from_x":100,"from_y":220,"to_x":420,"to_y":280}
-            {"action":"type","text":"...","submit":false}
+            {"action":"type_text","text":"...","submit":false}
             {"action":"key","key":"return"}
             {"action":"hotkey","keys":["command","l"]}
             {"action":"scroll","x":500,"y":500,"dy":-4}
+            {"action":"draw_circle","x":500,"y":300,"radius":36,"label":"Click here"}
+            {"action":"draw_box","x":200,"y":200,"width":160,"height":60,"label":"Menu"}
+            {"action":"draw_arrow","from_x":350,"from_y":200,"to_x":500,"to_y":300,"label":"Step 1"}
+            {"action":"draw_spotlight","x":200,"y":200,"width":220,"height":90,"label":"Focus here"}
+            {"action":"show_text","text":"Concise tip or answer","x":500,"y":140}
+            {"action":"clear_overlay"}
             {"action":"wait","ms":800}
             {"action":"ask_user","question":"..."}
             {"action":"done","summary":"..."}
@@ -1264,6 +1352,43 @@ enum AgentExecutor {
             let point = CGPoint(x: Double(x) / 1000, y: Double(y) / 1000)
             try overlay.highlight(display: display, point: point, bounds: nil, style: style, label: label)
             return "Annotated \(label)."
+        case .drawCircle(let x, let y, let radius, let colorHex, let label):
+            let center = CGPoint(x: Double(x) / 1000, y: Double(y) / 1000)
+            try overlay.drawCircle(display: display, center: center, radius: CGFloat(radius), colorHex: colorHex, label: label)
+            return label.isEmpty ? "Drew circle overlay." : "Circled \(label)."
+        case .drawBox(let x, let y, let width, let height, let colorHex, let label):
+            let rect = CGRect(x: Double(x) / 1000, y: Double(y) / 1000, width: Double(width) / 1000, height: Double(height) / 1000)
+            try overlay.drawBox(display: display, normalizedRect: rect, colorHex: colorHex, label: label)
+            return label.isEmpty ? "Drew box overlay." : "Highlighted \(label)."
+        case .drawArrow(let fromX, let fromY, let toX, let toY, let colorHex, let label):
+            let to = CGPoint(x: Double(toX) / 1000, y: Double(toY) / 1000)
+            let from: CGPoint
+            if let fx = fromX, let fy = fromY {
+                from = CGPoint(x: Double(fx) / 1000, y: Double(fy) / 1000)
+            } else {
+                let offsetX = to.x > 0.2 ? to.x - 0.08 : to.x + 0.08
+                let offsetY = to.y > 0.2 ? to.y - 0.08 : to.y + 0.08
+                from = CGPoint(x: offsetX, y: offsetY)
+            }
+            try overlay.drawArrow(display: display, from: from, to: to, colorHex: colorHex, label: label)
+            return label.isEmpty ? "Drew arrow overlay." : "Pointed to \(label)."
+        case .drawSpotlight(let x, let y, let width, let height, let label):
+            let rect = CGRect(x: Double(x) / 1000, y: Double(y) / 1000, width: Double(width) / 1000, height: Double(height) / 1000)
+            try overlay.drawSpotlight(display: display, normalizedRect: rect, label: label)
+            return label.isEmpty ? "Spotlighted target area." : "Spotlighted \(label)."
+        case .showText(let text, let x, let y, let backgroundHex, let textHex):
+            let pt = CGPoint(x: Double(x) / 1000, y: Double(y) / 1000)
+            overlay.showTextCard(display: display, text: text, at: pt, backgroundHex: backgroundHex, textHex: textHex)
+            return text
+        case .clearOverlay:
+            overlay.clearOverlay()
+            return "Cleared the overlay."
+        case .setOverlayStyle(let bg, let fg, let accent):
+            if let bg { overlay.settings.overlayStyle.cardBackgroundHex = bg }
+            if let fg { overlay.settings.overlayStyle.cardTextHex = fg }
+            if let accent { overlay.settings.overlayStyle.accentHex = accent }
+            overlay.showTextCard(display: display, text: "Updated overlay card colors.", durationSeconds: 3)
+            return "Updated overlay styling."
         case .askUser(let q): return q
         case .done(let summary): return summary
         case .click, .move, .drag, .type, .key, .hotkey, .scroll:
