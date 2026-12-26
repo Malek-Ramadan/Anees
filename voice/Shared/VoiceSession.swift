@@ -104,12 +104,17 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
     #if os(macOS)
     @Published private(set) var desktop: LiveDesktop?
     @Published private(set) var lastActionOutcome: DesktopActionOutcome?
+    @Published private(set) var lastSafetyVerdict: SafetyVerdict?
     @Published private(set) var agentProgress: String?
+    @Published private(set) var pausedReason: String?
+    public let copilotSettings: CopilotSettings
+    private var pausedGoal: String?
+    private var pausedHistory: [String] = []
     private var recentAgentContext: [String] = []
     private var desktopTask: Task<Void, Never>?
     private var cancelAgentReview: (() -> Void)?
     private let inputReview = DesktopReview()
-    private let overlay = DesktopOverlay()
+    let overlay = DesktopOverlay()
     // Test fixtures can capture approval decisions without opening a system panel.
     var reviewDecision: ((VoiceAction, @escaping (Bool) -> Void) -> Void)?
     var reviewAgentDecision: ((AgentStep, @escaping (Bool) -> Void) -> Void)?
@@ -146,11 +151,14 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
     @Published private(set) var approval: VoiceApproval?
     private var proposal = ""
     private var reviewExpiry: Task<Void, Never>?
-    enum Phase { case idle, listening, transcribing, readingScreen, generating, proposing, reviewing, executing, speaking }
+    enum Phase { case idle, listening, transcribing, readingScreen, generating, proposing, reviewing, executing, paused, speaking }
     @Published private(set) var phase = Phase.idle {
         didSet {
             #if os(macOS)
             if handsFree { updateListeningIndicator(); updateBar() }
+            let isActing = phase == .readingScreen || phase == .proposing || phase == .executing
+            desktop?.setActive(isActing || phase == .listening || phase == .transcribing)
+            GlobalSafetyMonitor.shared.watchUserInput = (phase == .executing)
             #endif
         }
     }
@@ -169,7 +177,30 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
     private var localSelection: String?
     private var localMode: String?
     private var cloudTask: Task<Void, Never>?
-    public override init() { super.init() }
+    public override init() {
+        #if os(macOS)
+        self.copilotSettings = .shared
+        #endif
+        super.init()
+        #if os(macOS)
+        self.overlay.settings = self.copilotSettings
+        #endif
+    }
+
+    #if os(macOS)
+    init(provider: AneesVoiceProvider, model: String, mode: String, settings: CopilotSettings, close: @escaping () -> Void) {
+        self.copilotSettings = settings
+        super.init()
+        self.overlay.settings = settings
+        self.provider = provider
+        isDemo = false
+        recorderAvailable = true
+        localModeLabel = "On this Mac · offline"
+        if VoiceModel.choices.contains(where: { $0.id == model }) { selection = model }
+        self.mode = mode
+        onClose = close
+    }
+    #endif
 
     private var provider: AneesVoiceProvider?
     #if os(macOS)
@@ -204,14 +235,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
     private var windowPicker: VoiceWindowPicker?
     @objc(initWithProvider:model:mode:close:)
     public convenience init(provider: AneesVoiceProvider, model: String, mode: String, close: @escaping () -> Void) {
-        self.init()
-        self.provider = provider
-        isDemo = false
-        recorderAvailable = true
-        localModeLabel = "On this Mac · offline"
-        if VoiceModel.choices.contains(where: { $0.id == model }) { selection = model }
-        self.mode = mode
-        onClose = close
+        self.init(provider: provider, model: model, mode: mode, settings: .shared, close: close)
     }
     @objc public func makeView() -> NSView {
         NSHostingView(rootView: VoiceView(session: self))
@@ -359,7 +383,13 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
             microphone.language = speechLanguage
             microphone.onCaption = { [weak self] text in
                 guard let self, self.epoch == turn, self.phase == .listening || self.phase == .transcribing else { return }
+                let wasEmpty = self.caption.isEmpty
                 self.caption = text
+                if wasEmpty && !text.isEmpty {
+                    // Speculative preparation while user is still speaking: ramp FPS and pre-warm frame/OCR.
+                    self.desktop?.prepareSpeculatively()
+                    self.provider?.warmModel?(self.selection, mode: self.mode)
+                }
                 self.updateBar()
             }
         }
@@ -442,10 +472,27 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 try await start(desk)
                 guard let self, self.desktop === desk, self.handsFree, !Task.isCancelled else { desk.stop(); return }
                 if self.audio is VoiceAudio {
+                    self.overlay.settings = self.copilotSettings
                     self.overlay.allowAnyFrontApp = desk.agentMode
+                    self.overlay.voiceMode = self.copilotSettings.voiceMode
                     self.overlay.onMic = { [weak self] in self?.toggleDesktopMic() }
+                    self.overlay.onPushToTalk = { [weak self] in self?.togglePushToTalk() }
+                    self.overlay.onResume = { [weak self] in self?.resumeAfterPause() }
+                    self.overlay.onTypingBegan = { [weak self] in
+                        self?.desktop?.prepareSpeculatively()
+                        if let self { self.provider?.warmModel?(self.selection, mode: self.mode) }
+                    }
                     self.overlay.showBar(onSubmit: { [weak self] in self?.submitDesktopText($0) },
                                          onStop: { [weak self] in self?.stop() })
+                    GlobalSafetyMonitor.shared.start(
+                        onKillSwitch: { [weak self] in
+                            self?.stop()
+                            self?.status = "Emergency stop triggered (Esc×2)."
+                        },
+                        onUserTakeover: { [weak self] reason in
+                            self?.pauseForUserTakeover(reason: reason)
+                        }
+                    )
                 }
                 self.phase = .idle
                 self.listenAgain()
@@ -457,6 +504,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
     }
 
     private func closeDesktop() {
+        GlobalSafetyMonitor.shared.stop()
         cancelAgentReview?()
         cancelAgentReview = nil
         desktopTask?.cancel()
@@ -466,14 +514,28 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
         desktop?.stop()
         desktop = nil
         lastActionOutcome = nil
+        lastSafetyVerdict = nil
         agentProgress = nil
+        pausedReason = nil
+        pausedGoal = nil
+        pausedHistory.removeAll()
         recentAgentContext.removeAll()
     }
 
     private func updateBar() {
         guard desktop != nil else { return }
         let label: String
-        if let agentProgress, !agentProgress.isEmpty, phase != .idle && phase != .listening {
+        let pillState: CopilotPillState
+        switch phase {
+        case .idle: pillState = .idle
+        case .listening, .transcribing: pillState = .listening
+        case .readingScreen, .generating, .proposing, .executing, .speaking: pillState = .acting
+        case .reviewing: pillState = .reviewing
+        case .paused: pillState = .paused
+        }
+        if phase == .paused {
+            label = pausedReason ?? "Paused — user took control. Type to redirect or click Resume."
+        } else if let agentProgress, !agentProgress.isEmpty, phase != .idle && phase != .listening {
             label = agentProgress
         } else {
             switch phase {
@@ -481,29 +543,103 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 if !caption.isEmpty { label = caption }
                 else if let last = messages.last, !last.isUser, !last.text.isEmpty { label = last.text }
                 else {
-                    let prefix = desktop?.agentMode == true ? "Qwen Agent ready · " : ""
-                    label = phase == .listening ? prefix + "Listening…" : prefix + "Main display shared locally"
+                    let prefix = desktop?.agentMode == true ? "Co-Pilot ready · " : ""
+                    label = phase == .listening ? prefix + "Listening… (\(copilotSettings.hotkey.display))" : prefix + "Watching display · \(copilotSettings.hotkey.display)"
                 }
             case .transcribing: label = "Transcribing…"
             case .readingScreen: label = "Reading the screen…"
             case .generating: label = "Answering…"
-            case .proposing: label = "Planning next desktop step…"
-            case .reviewing: label = "Approve once or cancel"
-            case .executing: label = "Running approved step…"
+            case .proposing: label = "Planning next step…"
+            case .reviewing: label = "Safety check — approve once or cancel"
+            case .executing: label = "Acting (\(copilotSettings.actionSpeed.label))…"
+            case .paused: label = "Paused — user took control"
             case .speaking: label = "Speaking…"
             }
         }
         overlay.micEnabled = microphoneEnabled
-        overlay.updateBar(status: String(label.prefix(300)), ready: phase == .idle || phase == .listening)
+        overlay.voiceMode = copilotSettings.voiceMode
+        overlay.updateBar(status: String(label.prefix(300)),
+                          ready: phase == .idle || phase == .listening || phase == .paused,
+                          state: pillState)
+    }
+
+    /// Global hotkey handler (default Ctrl+Space):
+    /// - If actively acting, listening, reviewing, or speaking → acts as an instant kill switch.
+    /// - If idle with a live desktop bar → toggles/summons the floating pill visibility.
+    @objc public func handleGlobalHotkey() {
+        if phase == .executing || phase == .proposing || phase == .readingScreen ||
+           phase == .generating || phase == .reviewing || phase == .speaking || phase == .listening {
+            stop()
+            status = "Stopped via global shortcut (\(copilotSettings.hotkey.display))."
+            return
+        }
+        if desktop != nil {
+            overlay.toggleBarVisibility()
+        }
+    }
+
+    /// User Input Priority: yields immediately when manual mouse or keyboard input is detected.
+    func pauseForUserTakeover(reason: String = "Manual input detected") {
+        guard handsFree, desktop != nil,
+              phase == .executing || phase == .proposing || phase == .readingScreen else { return }
+        epoch &+= 1
+        GlobalSafetyMonitor.shared.watchUserInput = false
+        desktopTask?.cancel()
+        desktopTask = nil
+        provider?.cancelGeneration()
+        desktop?.release()
+        overlay.clearLiveCursor()
+        pausedReason = "Paused (\(reason)). Take over, type a redirect, or click Resume."
+        agentProgress = nil
+        phase = .paused
+        updateBar()
+    }
+
+    /// Resumes a paused multi-step task using fresh screen state.
+    func resumeAfterPause() {
+        guard handsFree, phase == .paused, let desk = desktop, let goal = pausedGoal else { return }
+        let priorHistory = pausedHistory
+        pausedReason = nil
+        phase = .idle
+        runAgentTask(goal: goal, desk: desk, initialHistory: priorHistory)
+    }
+
+    /// Push-to-Talk toggle: starts a one-shot spoken turn without leaving continuous mic open.
+    func togglePushToTalk() {
+        guard handsFree, desktop != nil, !isEnded, cloud == nil, recorderAvailable else { return }
+        copilotSettings.voiceMode = .pushToTalk
+        if phase == .listening {
+            phase = .transcribing
+            audio?.finish()
+            return
+        }
+        if phase == .paused || phase == .executing || phase == .proposing || phase == .readingScreen {
+            // Seamlessly interrupt/redirect into push-to-talk speech
+            epoch &+= 1
+            desktopTask?.cancel()
+            desktopTask = nil
+            provider?.cancelGeneration()
+            desktop?.release()
+            pausedReason = nil
+            phase = .idle
+        }
+        guard phase == .idle else { return }
+        microphoneEnabled = true
+        record()
+        // Auto-return to non-continuous after this single utterance finishes.
+        microphoneEnabled = false
+        updateBar()
     }
 
     func toggleDesktopMic() {
         guard handsFree, desktop != nil, !isEnded, cloud == nil else { return }
+        copilotSettings.voiceMode = .continuous
         if microphoneEnabled {
             microphoneEnabled = false
             outlookAllowed = false
             if phase == .listening || phase == .transcribing { cancelMicTurn() }
-        } else if phase == .idle && recorderAvailable {
+        } else if (phase == .idle || phase == .paused) && recorderAvailable {
+            if phase == .paused { pausedReason = nil; phase = .idle }
             microphoneEnabled = true
             listenAgain()
         }
@@ -519,9 +655,25 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
 
     func submitDesktopText(_ raw: String) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let desk = desktop, handsFree, !isEnded, cloud == nil, !text.isEmpty,
-              phase == .idle || phase == .listening else { return }
-        if phase == .listening { cancelMicTurn() }
+        guard let desk = desktop, handsFree, !isEnded, cloud == nil, !text.isEmpty else { return }
+        if phase == .listening {
+            cancelMicTurn()
+        } else if phase == .paused || phase == .executing || phase == .proposing || phase == .readingScreen || phase == .speaking {
+            // Seamless mid-task voice/text switching & redirection
+            epoch &+= 1
+            desktopTask?.cancel()
+            desktopTask = nil
+            cancelAgentReview?()
+            cancelAgentReview = nil
+            provider?.cancelGeneration()
+            silence()
+            desk.release()
+            pausedReason = nil
+            pausedGoal = nil
+            pausedHistory.removeAll()
+            phase = .idle
+        }
+        guard phase == .idle else { return }
         routeDesktop(text, desk: desk, speech: false)
     }
 
@@ -577,27 +729,37 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
         }
     }
 
-    private func runAgentTask(goal: String, desk: LiveDesktop) {
+    private func runAgentTask(goal: String, desk: LiveDesktop, initialHistory: [String] = []) {
         guard handsFree, !busy, cloud == nil, desktop === desk, let provider else { return }
         epoch &+= 1
         let turn = epoch
         let maxSteps = 25
-        messages.append(VoiceMessage(isUser: true, text: String(goal.prefix(4096))))
-        messages.append(VoiceMessage(isUser: false, text: ""))
+        if initialHistory.isEmpty {
+            messages.append(VoiceMessage(isUser: true, text: String(goal.prefix(4096))))
+            messages.append(VoiceMessage(isUser: false, text: ""))
+        }
         screenTurn = true
-        agentProgress = "Starting Qwen desktop agent…"
+        pausedGoal = goal
+        pausedHistory = initialHistory
+        lastSafetyVerdict = nil
+        agentProgress = initialHistory.isEmpty ? "Starting co-pilot…" : "Resuming task…"
         phase = .readingScreen
         let executor = executeAgentAction
+        let settings = copilotSettings
 
         desktopTask = Task { [weak self, desk] in
             guard let self, self.epoch == turn, self.desktop === desk else { return }
-            var history = [String]()
+            var history = initialHistory
             do {
-                var instantStep = AgentFastPath.parse(goal)
+                var instantStep = initialHistory.isEmpty
+                    ? AgentFastPath.parse(goal, preferredBrowser: settings.preferredBrowser)
+                    : nil
                 // Instant local OCR click/move resolution (e.g. "Click Search" or "Move to Save")
                 // glides the visible mouse immediately without waiting on model inference.
-                if instantStep == nil, let intent = DesktopIntent.parse(goal), !intent.annotate, let frame = desk.newest {
+                var instantLabels: [DesktopLabel] = []
+                if instantStep == nil, initialHistory.isEmpty, let intent = DesktopIntent.parse(goal), !intent.annotate, let frame = desk.newest {
                     let labels = await desk.labels(for: frame)
+                    instantLabels = labels
                     guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
                     if let match = try? intent.resolveMatch(labels) {
                         switch match.input {
@@ -613,6 +775,11 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 }
                 if let instant = instantStep {
                     let displayID = desk.newest?.display ?? CGMainDisplayID()
+                    let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName
+                    let safetyVerdict: SafetyVerdict = settings.safetyInterceptorEnabled
+                        ? SafetyInterceptor.evaluate(step: instant, frontApp: frontApp, nearbyLabels: instantLabels)
+                        : .allow
+                    self.lastSafetyVerdict = safetyVerdict
                     self.agentProgress = instant.thought
                     self.messages[self.messages.count - 1].text = instant.thought
                     self.updateBar()
@@ -620,7 +787,11 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     if let start = instant.action.dragOrigin, let end = instant.action.primaryPoint {
                         self.overlay.showDragPath(display: displayID, from: start, to: end, label: instant.thought)
                     }
-                    if !desk.agentAutoRun {
+                    let needsApproval = !desk.agentAutoRun || safetyVerdict.requiresConfirmation
+                    if needsApproval {
+                        let warningText: String? = if case .requireConfirmation(let cat, let reason) = safetyVerdict {
+                            "\(cat.rawValue): \(reason)"
+                        } else { nil }
                         self.phase = .reviewing
                         let approved: Bool = await withCheckedContinuation { continuation in
                             var done = false
@@ -634,15 +805,17 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             if let reviewHook = self.reviewAgentDecision {
                                 reviewHook(instant, reply)
                             } else if let frame = desk.newest {
-                                self.inputReview.presentAgentStep(instant, frame: frame, stepNumber: 1, completion: reply)
+                                self.inputReview.presentAgentStep(instant, frame: frame, stepNumber: 1,
+                                                                  safetyWarning: warningText, completion: reply)
                             } else {
-                                reply(true)
+                                reply(!safetyVerdict.requiresConfirmation)
                             }
                         }
                         guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
                         guard approved else {
                             self.overlay.clearHighlight()
                             self.agentProgress = nil
+                            self.pausedGoal = nil
                             self.finishOutcome(.cancelled("Action was not performed."), turn: turn)
                             return
                         }
@@ -650,14 +823,20 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     self.phase = .executing
                     let result = try await executor(instant.action, displayID, self.overlay)
                     guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
-                    self.overlay.clearHighlight()
+                    switch instant.action {
+                    case .drawCircle, .drawBox, .drawArrow, .drawSpotlight, .showText, .setOverlayStyle, .annotate:
+                        break
+                    default:
+                        self.overlay.clearHighlight()
+                    }
                     self.recordAgentContext(goal: goal, outcome: result)
                     self.agentProgress = nil
+                    self.pausedGoal = nil
                     self.finishOutcome(.verified(result), turn: turn)
                     return
                 }
                 let preferOfflineDrawIO = AgentExecutor.findInstalledApp(named: "draw.io") != nil
-                for stepNum in 1...maxSteps {
+                for stepNum in (history.count + 1)...maxSteps {
                     try Task.checkCancellation()
                     guard self.epoch == turn, self.desktop === desk, self.handsFree else { return }
                     let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName ?? "Desktop"
@@ -685,6 +864,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     let prompt = AgentPromptBuilder.prompt(goal: goal, frontApp: frontApp,
                                                            visibleApp: visibleApp, openApps: openApps,
                                                            recentContext: self.recentAgentContext,
+                                                           customInstructions: settings.promptContextBlock,
                                                            step: stepNum, maxSteps: maxSteps,
                                                            history: history,
                                                            preferOfflineDrawIO: preferOfflineDrawIO)
@@ -759,14 +939,24 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     switch step.action {
                     case .done(let summary):
                         self.overlay.clearHighlight()
+                        if settings.showOnScreenCards {
+                            let displayID = evidence?.frame.display ?? desk.newest?.display ?? CGMainDisplayID()
+                            self.overlay.showTextCard(display: displayID, text: summary, durationSeconds: 8)
+                        }
                         self.recordAgentContext(goal: goal, outcome: summary)
                         self.agentProgress = nil
+                        self.pausedGoal = nil
                         self.finishOutcome(.verified(summary), turn: turn)
                         return
                     case .askUser(let question):
                         self.overlay.clearHighlight()
+                        if settings.showOnScreenCards {
+                            let displayID = evidence?.frame.display ?? desk.newest?.display ?? CGMainDisplayID()
+                            self.overlay.showTextCard(display: displayID, text: question, durationSeconds: 10)
+                        }
                         self.recordAgentContext(goal: goal, outcome: question)
                         self.agentProgress = nil
+                        self.pausedGoal = nil
                         self.finishInput(question, turn: turn)
                         return
                     case .click, .move, .drag, .scroll:
@@ -782,6 +972,10 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     }
 
                     let displayID = evidence?.frame.display ?? desk.newest?.display ?? CGMainDisplayID()
+                    let safetyVerdict: SafetyVerdict = settings.safetyInterceptorEnabled
+                        ? SafetyInterceptor.evaluate(step: step, frontApp: frontApp, nearbyLabels: evidence?.labels ?? [])
+                        : .allow
+                    self.lastSafetyVerdict = safetyVerdict
                     self.agentProgress = "Step \(stepNum)/\(maxSteps) · \(step.thought)"
                     self.messages[self.messages.count - 1].text = "Step \(stepNum): \(step.thought)"
                     self.updateBar()
@@ -789,14 +983,21 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
 
                     if let start = step.action.dragOrigin, let end = step.action.primaryPoint {
                         self.overlay.showDragPath(display: displayID, from: start, to: end, label: step.thought)
-                    } else if let pt = step.action.primaryPoint, case .annotate = step.action {
-                        // `.annotate` renders its own persistent marker inside executor
                     } else if let pt = step.action.primaryPoint {
-                        try? self.overlay.highlight(display: displayID, point: pt,
-                                                    bounds: nil, style: .arrow, label: step.thought)
+                        switch step.action {
+                        case .annotate, .drawCircle, .drawBox, .drawArrow, .drawSpotlight, .showText, .clearOverlay, .setOverlayStyle:
+                            break
+                        default:
+                            try? self.overlay.highlight(display: displayID, point: pt,
+                                                        bounds: nil, style: .arrow, label: step.thought)
+                        }
                     }
 
-                    if !desk.agentAutoRun {
+                    let requiresReview = !desk.agentAutoRun || safetyVerdict.requiresConfirmation
+                    if requiresReview {
+                        let warningText: String? = if case .requireConfirmation(let cat, let reason) = safetyVerdict {
+                            "\(cat.rawValue): \(reason)"
+                        } else { nil }
                         self.phase = .reviewing
                         let approved: Bool = await withCheckedContinuation { continuation in
                             var done = false
@@ -811,7 +1012,9 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                 reviewHook(step, reply)
                             } else if let frame = evidence?.frame ?? desk.newest {
                                 self.inputReview.presentAgentStep(step, frame: frame,
-                                                                  stepNumber: stepNum, completion: reply)
+                                                                  stepNumber: stepNum,
+                                                                  safetyWarning: warningText,
+                                                                  completion: reply)
                             } else {
                                 reply(false)
                             }
@@ -820,11 +1023,12 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         guard approved else {
                             self.overlay.clearHighlight()
                             self.agentProgress = nil
+                            self.pausedGoal = nil
                             self.finishOutcome(.cancelled("Stopped at step \(stepNum)."), turn: turn)
                             return
                         }
                     } else {
-                        try await Task.sleep(for: .milliseconds(200))
+                        try await Task.sleep(for: .milliseconds(settings.actionSpeed.interStepPauseMs))
                         guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
                     }
 
@@ -832,17 +1036,24 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     let priorStamp = desk.newest?.stamp
                     let result = try await executor(step.action, displayID, self.overlay)
                     guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
-                    if case .annotate = step.action {} else { self.overlay.clearHighlight() }
+                    switch step.action {
+                    case .annotate, .drawCircle, .drawBox, .drawArrow, .drawSpotlight, .showText, .setOverlayStyle:
+                        break
+                    default:
+                        self.overlay.clearHighlight()
+                    }
                     switch step.action {
                     case .drawDiagram, .drawShapes, .createSpreadsheet:
                         self.recordAgentContext(goal: goal, outcome: result)
                         self.agentProgress = nil
+                        self.pausedGoal = nil
                         self.finishOutcome(.verified(result), turn: turn)
                         return
                     default:
                         break
                     }
                     history.append("Step \(stepNum): \(step.action.title) -> \(result)")
+                    self.pausedHistory = history
                     await desk.waitForFreshFrame(after: priorStamp, timeoutMs: 1200)
                 }
                 self.overlay.clearHighlight()
@@ -1016,9 +1227,11 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 }
                 self.phase = command ? .proposing : .generating
                 self.proposal = ""
+                let prefs = self.copilotSettings.promptContextBlock
+                let requestWithPrefs = prefs.isEmpty ? request : "User preferences: \(prefs)\n\nRequest: \(request)"
                 let prompt = intent.map {
                     "Locate the center of the visible control named \($0.label) in the latest frame. Return just JSON with integer x and y, each 0 to 1000, origin top left. Return {} if uncertain."
-                } ?? request
+                } ?? requestWithPrefs
                 let update: (String) -> Void = { [weak self] chunk in
                     guard let self, self.epoch == turn else { return }
                     if command {
@@ -1390,6 +1603,12 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 speak(handsFree ? spokenReply.pending : last.text)
                 if currentSpeech != nil { phase = .speaking }
             }
+            #if os(macOS)
+            if let desk = desktop, copilotSettings.showOnScreenCards, !last.text.isEmpty {
+                let displayID = desk.newest?.display ?? CGMainDisplayID()
+                overlay.showTextCard(display: displayID, text: last.text, durationSeconds: 9)
+            }
+            #endif
             spokenReply = SpokenReply()
             listenAgain()
         } else {
@@ -1459,6 +1678,10 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
         audio?.cancel()
         caption = ""
         #if os(macOS)
+        GlobalSafetyMonitor.shared.watchUserInput = false
+        pausedReason = nil
+        pausedGoal = nil
+        pausedHistory.removeAll()
         actionTask?.cancel()
         actionTask = nil
         windowPicker?.cancel()

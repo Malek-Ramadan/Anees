@@ -135,6 +135,7 @@ Review `wiki/voice.md` when these files change.
 - `voice-service/server.py`
 - `voice-service/test_server.py`
 - `voice/Shared/DesktopAgent.swift`
+- `voice/Shared/DesktopCopilot.swift`
 - `voice/Shared/DesktopInput.swift`
 - `voice/Shared/DesktopOverlay.swift`
 - `voice/Shared/DesktopReview.swift`

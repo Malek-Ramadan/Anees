@@ -618,9 +618,10 @@ struct AgentStep: Equatable {
         switch rawAction {
         case "finish", "complete", "completed": rawKind = "done"
         case "left_click", "tap": rawKind = "click"
+        case "mouse_move", "move_cursor", "move_mouse": rawKind = "move"
         case "press", "press_key": rawKind = "key"
         case "shortcut", "key_combo", "combo": rawKind = "hotkey"
-        case "input", "write", "enter_text": rawKind = "type"
+        case "type_text", "input", "write", "enter_text": rawKind = "type"
         case "create_excel", "draw_excel", "build_spreadsheet", "make_spreadsheet", "excel_template", "create_table":
             rawKind = "create_spreadsheet"
         case "open": rawKind = object["url"] != nil ? "open_url" : "open_app"
@@ -767,8 +768,8 @@ struct AgentStep: Equatable {
             guard let x = coord("x"), let y = coord("y") else { return nil }
             action = .move(x: x, y: y)
         case "drag":
-            guard let fx = coord("from_x"), let fy = coord("from_y"),
-                  let tx = coord("to_x"), let ty = coord("to_y") else { return nil }
+            guard let fx = coord("from_x") ?? coord("start_x"), let fy = coord("from_y") ?? coord("start_y"),
+                  let tx = coord("to_x") ?? coord("end_x"), let ty = coord("to_y") ?? coord("end_y") else { return nil }
             action = .drag(fromX: fx, fromY: fy, toX: tx, toY: ty)
         case "type":
             guard let text = object["text"] as? String, validAgentText(text) else { return nil }
@@ -967,7 +968,9 @@ enum AgentFastPath {
         "linkedin": ("https://www.linkedin.com", "LinkedIn")
     ]
 
-    static func parse(_ raw: String, hasInstalledApp: (String) -> Bool = { AgentExecutor.findInstalledApp(named: $0) != nil }) -> AgentStep? {
+    static func parse(_ raw: String,
+                      preferredBrowser: String = "chrome",
+                      hasInstalledApp: (String) -> Bool = { AgentExecutor.findInstalledApp(named: $0) != nil }) -> AgentStep? {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.count <= 300, !text.contains(where: \.isNewline) else { return nil }
         while let last = text.last, [".", "!", "?"].contains(last) { text.removeLast() }
@@ -984,7 +987,7 @@ enum AgentFastPath {
         if AgentPromptBuilder.isDiagramGoal(text) || AgentPromptBuilder.isSpreadsheetGoal(text) { return nil }
 
         // Detect optional browser preference ("in chrome", "in safari", etc.).
-        var browser = "chrome"
+        var browser = AgentStep.browserBundleIDs[preferredBrowser.lowercased()] != nil ? preferredBrowser.lowercased() : "chrome"
         var explicitBrowser = false
         var cleaned = text
         for (name, _) in AgentStep.browserBundleIDs {
@@ -1250,9 +1253,14 @@ enum AgentPromptBuilder {
     }
 
     static func prompt(goal: String, frontApp: String, visibleApp: String? = nil, openApps: [String] = [],
-                       recentContext: [String] = [], step: Int, maxSteps: Int, history: [String],
+                       recentContext: [String] = [], customInstructions: String = "",
+                       step: Int, maxSteps: Int, history: [String],
                        preferOfflineDrawIO: Bool = false) -> String {
         var lines = ["Goal: \(goal)"]
+        let trimmedInstructions = customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedInstructions.isEmpty {
+            lines.append("User preferences: \(String(trimmedInstructions.prefix(600)))")
+        }
         if !recentContext.isEmpty {
             lines.append("Recent: " + recentContext.suffix(2).joined(separator: " | "))
         }
@@ -1331,6 +1339,11 @@ private struct AgentIssue: LocalizedError {
 @MainActor
 enum AgentExecutor {
     static func execute(_ action: AgentAction, display: CGDirectDisplayID, overlay: DesktopOverlay) async throws -> String {
+        try await execute(action, display: display, overlay: overlay, speed: CopilotSettings.shared.actionSpeed)
+    }
+
+    static func execute(_ action: AgentAction, display: CGDirectDisplayID, overlay: DesktopOverlay,
+                        speed: CopilotActionSpeed) async throws -> String {
         try Task.checkCancellation()
         switch action {
         case .openURL(let url, let browser):
@@ -1392,7 +1405,7 @@ enum AgentExecutor {
         case .askUser(let q): return q
         case .done(let summary): return summary
         case .click, .move, .drag, .type, .key, .hotkey, .scroll:
-            try await postInput(action, display: display, overlay: overlay)
+            try await postInput(action, display: display, overlay: overlay, speed: speed)
             return action.title
         }
     }
@@ -1658,11 +1671,13 @@ enum AgentExecutor {
         return (app.processIdentifier, area)
     }
 
-    /// Pure smooth cubic ease-in-out trajectory for visible mouse control.
-    nonisolated static func mouseTrajectory(from start: CGPoint, to end: CGPoint) -> [CGPoint] {
+    /// Pure smooth cubic ease-in-out trajectory for visible mouse control,
+    /// parameterized by the user's configured Action Speed profile.
+    nonisolated static func mouseTrajectory(from start: CGPoint, to end: CGPoint,
+                                            speed: CopilotActionSpeed = .balanced) -> [CGPoint] {
         let distance = hypot(end.x - start.x, end.y - start.y)
         guard distance >= 2 else { return [end] }
-        let steps = max(14, min(36, Int((distance / 18).rounded())))
+        let steps = max(speed.minMoveSteps, min(speed.maxMoveSteps, Int((distance / speed.movePixelsPerStep).rounded())))
         return (1...steps).map { i in
             let u = CGFloat(i) / CGFloat(steps)
             let eased = u * u * (3 - 2 * u)
@@ -1673,17 +1688,18 @@ enum AgentExecutor {
 
     private static func smoothMoveMouse(to target: CGPoint, source: CGEventSource,
                                         display: CGDirectDisplayID, overlay: DesktopOverlay,
-                                        label: String) async throws {
+                                        label: String, speed: CopilotActionSpeed) async throws {
         let start = CGEvent(source: nil)?.location ?? target
-        let points = mouseTrajectory(from: start, to: target)
+        let points = mouseTrajectory(from: start, to: target, speed: speed)
         for p in points {
             try Task.checkCancellation()
+            GlobalSafetyMonitor.shared.markSyntheticMouse(at: p)
             CGWarpMouseCursorPosition(p)
             CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?
                 .post(tap: .cghidEventTap)
             overlay.showLiveCursor(display: display, quartzPoint: p, clicking: false, label: label)
             if points.count > 1 {
-                try await Task.sleep(for: .milliseconds(11))
+                try await Task.sleep(for: .milliseconds(speed.moveStepDelayMs))
             }
         }
     }
@@ -1745,7 +1761,8 @@ enum AgentExecutor {
         }
     }
 
-    private static func postInput(_ action: AgentAction, display: CGDirectDisplayID, overlay: DesktopOverlay) async throws {
+    private static func postInput(_ action: AgentAction, display: CGDirectDisplayID, overlay: DesktopOverlay,
+                                  speed: CopilotActionSpeed) async throws {
         try await ensureTargetForeground(display: display, action: action)
         let (_, area) = try validateForeground(display: display)
         guard let source = CGEventSource(stateID: .hidSystemState) else {
@@ -1755,6 +1772,7 @@ enum AgentExecutor {
 
         func sendKey(_ code: Int, flags: CGEventFlags = [], unicode: [UInt16] = []) throws {
             _ = try validateForeground(display: display)
+            GlobalSafetyMonitor.shared.markSyntheticKeyboard()
             guard let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(code), keyDown: true),
                   let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(code), keyDown: false) else {
                 throw AgentIssue("Couldn’t create key event.")
@@ -1769,17 +1787,20 @@ enum AgentExecutor {
         switch action {
         case .move(let x, let y):
             let pt = try area.point(x: x, y: y)
-            try await smoothMoveMouse(to: pt, source: source, display: display, overlay: overlay, label: "Anees · Moving")
+            try await smoothMoveMouse(to: pt, source: source, display: display, overlay: overlay,
+                                      label: "Anees · Moving", speed: speed)
         case .click(let x, let y, let button, let clicks):
             let pt = try area.point(x: x, y: y)
             let clickLabel = button == .right ? "Anees · Right-clicking" : (clicks == 2 ? "Anees · Double-clicking" : "Anees · Clicking")
-            try await smoothMoveMouse(to: pt, source: source, display: display, overlay: overlay, label: clickLabel)
-            try await Task.sleep(for: .milliseconds(40))
+            try await smoothMoveMouse(to: pt, source: source, display: display, overlay: overlay,
+                                      label: clickLabel, speed: speed)
+            try await Task.sleep(for: .milliseconds(speed.clickSettleMs))
             let downType: CGEventType = button == .right ? .rightMouseDown : .leftMouseDown
             let upType: CGEventType = button == .right ? .rightMouseUp : .leftMouseUp
             let mouseButton: CGMouseButton = button == .right ? .right : .left
             for count in 1...clicks {
                 _ = try validateForeground(display: display)
+                GlobalSafetyMonitor.shared.markSyntheticMouse(at: pt)
                 guard let down = CGEvent(mouseEventSource: source, mouseType: downType, mouseCursorPosition: pt, mouseButton: mouseButton),
                       let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: pt, mouseButton: mouseButton) else {
                     throw AgentIssue("Couldn’t create mouse click.")
@@ -1788,16 +1809,18 @@ enum AgentExecutor {
                 up.setIntegerValueField(.mouseEventClickState, value: Int64(count))
                 overlay.showLiveCursor(display: display, quartzPoint: pt, clicking: true, label: clickLabel)
                 down.post(tap: .cghidEventTap)
-                try await Task.sleep(for: .milliseconds(45))
+                try await Task.sleep(for: .milliseconds(speed.clickHoldMs))
                 up.post(tap: .cghidEventTap)
-                if count < clicks { try await Task.sleep(for: .milliseconds(55)) }
+                if count < clicks { try await Task.sleep(for: .milliseconds(max(25, speed.clickSettleMs))) }
             }
             overlay.showLiveCursor(display: display, quartzPoint: pt, clicking: false, label: clickLabel)
         case .drag(let fx, let fy, let tx, let ty):
             let start = try area.point(x: fx, y: fy)
             let end = try area.point(x: tx, y: ty)
-            try await smoothMoveMouse(to: start, source: source, display: display, overlay: overlay, label: "Anees · Dragging")
-            try await Task.sleep(for: .milliseconds(45))
+            try await smoothMoveMouse(to: start, source: source, display: display, overlay: overlay,
+                                      label: "Anees · Dragging", speed: speed)
+            try await Task.sleep(for: .milliseconds(speed.clickSettleMs))
+            GlobalSafetyMonitor.shared.markSyntheticMouse(at: start)
             guard let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left) else {
                 throw AgentIssue("Couldn’t start drag.")
             }
@@ -1805,21 +1828,23 @@ enum AgentExecutor {
             down.post(tap: .cghidEventTap)
             var currentPos = start
             defer {
+                GlobalSafetyMonitor.shared.markSyntheticMouse(at: currentPos)
                 CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: currentPos, mouseButton: .left)?
                     .post(tap: .cghidEventTap)
                 overlay.showLiveCursor(display: display, quartzPoint: currentPos, clicking: false, label: "Anees · Dragged")
             }
-            let dragPoints = mouseTrajectory(from: start, to: end)
+            let dragPoints = mouseTrajectory(from: start, to: end, speed: speed)
             for p in dragPoints {
-                try await Task.sleep(for: .milliseconds(16))
+                try await Task.sleep(for: .milliseconds(speed.dragStepDelayMs))
                 _ = try validateForeground(display: display)
                 currentPos = p
+                GlobalSafetyMonitor.shared.markSyntheticMouse(at: p)
                 CGWarpMouseCursorPosition(p)
                 CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)?
                     .post(tap: .cghidEventTap)
                 overlay.showLiveCursor(display: display, quartzPoint: p, clicking: true, label: "Anees · Dragging")
             }
-            try await Task.sleep(for: .milliseconds(45))
+            try await Task.sleep(for: .milliseconds(speed.clickSettleMs))
         case .type(let text, let submit):
             let cursor = CGEvent(source: nil)?.location ?? CGPoint(x: area.usable.midX, y: area.usable.midY)
             overlay.showLiveCursor(display: display, quartzPoint: cursor, clicking: false, label: "Anees · Typing")
@@ -1827,22 +1852,22 @@ enum AgentExecutor {
                 try Task.checkCancellation()
                 if ch == "\n" {
                     try sendKey(kVK_Return)
-                    try await Task.sleep(for: .milliseconds(28))
+                    try await Task.sleep(for: .milliseconds(speed.keyDelayMs + 12))
                 } else if ch == "\t" {
                     try sendKey(kVK_Tab)
-                    try await Task.sleep(for: .milliseconds(28))
+                    try await Task.sleep(for: .milliseconds(speed.keyDelayMs + 12))
                 } else if let mapped = asciiKeyMapping(for: ch) {
                     let units = Array(ch.utf16)
                     try sendKey(mapped.code, flags: mapped.shift ? [.maskShift] : [], unicode: units)
-                    try await Task.sleep(for: .milliseconds(16))
+                    try await Task.sleep(for: .milliseconds(speed.keyDelayMs))
                 } else {
                     let units = Array(ch.utf16)
                     try sendKey(0, unicode: units)
-                    try await Task.sleep(for: .milliseconds(16))
+                    try await Task.sleep(for: .milliseconds(speed.keyDelayMs))
                 }
             }
             if submit {
-                try await Task.sleep(for: .milliseconds(35))
+                try await Task.sleep(for: .milliseconds(speed.clickSettleMs))
                 try sendKey(kVK_Return)
             }
         case .key(let name):
@@ -1869,13 +1894,14 @@ enum AgentExecutor {
         case .scroll(let x, let y, let dy):
             let pt = try area.point(x: x, y: y)
             try await smoothMoveMouse(to: pt, source: source, display: display, overlay: overlay,
-                                      label: dy > 0 ? "Anees · Scrolling up" : "Anees · Scrolling down")
+                                      label: dy > 0 ? "Anees · Scrolling up" : "Anees · Scrolling down", speed: speed)
             let total = abs(dy)
             let dir: Int32 = dy > 0 ? 1 : -1
             let ticks = max(1, min(6, total))
             let perTick = max(1, total / ticks)
             for idx in 0..<ticks {
                 try Task.checkCancellation()
+                GlobalSafetyMonitor.shared.markSyntheticMouse(at: pt)
                 let lines = idx == ticks - 1 ? max(1, total - perTick * (ticks - 1)) : perTick
                 guard let event = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 1,
                                           wheel1: dir * Int32(lines), wheel2: 0, wheel3: 0) else {
@@ -1883,7 +1909,7 @@ enum AgentExecutor {
                 }
                 event.location = pt
                 event.post(tap: .cghidEventTap)
-                if idx + 1 < ticks { try await Task.sleep(for: .milliseconds(28)) }
+                if idx + 1 < ticks { try await Task.sleep(for: .milliseconds(max(12, speed.keyDelayMs + 10))) }
             }
         default: break
         }

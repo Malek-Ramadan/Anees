@@ -1,10 +1,30 @@
 # Anees Voice implementation ledger
 
+## Real-Time Multimodal Desktop Co-Pilot upgrade · 26 December 2026
+
+Rebuilt **Anees.app** (2.9, Q4_K_M default) and **Anees IQ3.app** (2.7, IQ3 default) with the Real-Time Multimodal Desktop Co-Pilot architecture inside `AneesVoiceKit` and `LocalChat`:
+
+### What changed
+
+- **Core Co-Pilot modules & canonical tool schema (`voice/Shared/DesktopCopilot.swift`, `AneesVoice.xcodeproj/project.pbxproj`):**
+  - Added `CopilotActionSpeed` (`deliberate`, `balanced`, `fast`), `CopilotVoiceMode` (`continuous`, `pushToTalk`), `CopilotHotkey` + Carbon `GlobalHotkeyManager` + `AneesGlobalHotkeyBridge` (customizable global shortcut, default `⌃ Space`), `OverlayStyleSettings` (customizable card background/text/accent colors + natural voice/text color command parser), persistent `CopilotSettings` (`UserDefaults`-backed custom instructions, speed, hotkey, overlay styling, safety toggle), `CopilotPermissionState` onboarding diagnostics, `DoubleEscapeDetector` + `GlobalSafetyMonitor` (double-tap `Esc` within 500 ms kill switch + User Input Priority takeover detector), `SafetyInterceptor` (real-time pre-action risk check across sending emails/messages, deleting files/data, payments/purchases, and system modifications), `CopilotToolSchema` JSON definitions, and `RealtimeMultimodalClient` streaming protocol.
 - **Adaptive-FPS zero-retention streaming (`voice/Shared/DesktopStream.swift`, `voice/Shared/LiveDesktop.swift`):**
   - Added `AdaptiveCaptureCadence` (2 FPS idle, dynamically ramping up to 6 FPS via `SCStream.updateConfiguration` during UI motion, speech onset, typing, or active agent execution) with in-memory frame fingerprinting and speculative pre-warming (`prepareSpeculatively()`) and zero disk persistence.
 - **Transparent full-screen vector overlay, On-Screen Text Cards & Minimal Floating Pill UI (`voice/Shared/DesktopOverlay.swift`):**
   - Replaced single-marker overlay with layered click-through `DesktopAnnotationCanvas` supporting `draw_circle`, `draw_box`, `draw_arrow`, `draw_spotlight` (dimmed screen scrim with bright rounded cutout), and customizable `show_text` On-Screen Text Cards.
   - Upgraded the floating bar to a compact **Floating Pill UI** with color-coded active state badge (`Idle`, `Listening`, `Acting`, `Paused`, `Reviewing`), always-editable mid-task redirect text field, Push-to-Talk (`PTT`) + continuous `Live` voice toggles, `Resume` button, prominent red `Stop` button, and an inline Settings (`⚙`) popover (`CopilotPillSettingsView` + `CopilotPermissionChecklistView`).
+- **Action speed profiles, safety interception, global hotkey & mid-task control (`voice/Shared/DesktopAgent.swift`, `DesktopReview.swift`, `VoiceSession.swift`, `VoiceView.swift`, `native/mac.mm`):**
+  - Wired `CopilotActionSpeed` and synthetic event tagging into `AgentExecutor`, injected persistent `customInstructions` and inferred default browser into `AgentPromptBuilder` / `AgentFastPath`, enforced `SafetyInterceptor` even when Auto-run is enabled, added `.paused` takeover/resume and seamless mid-task voice/text redirection, added Permission Onboarding checklist to `VoiceView`, and registered the global hotkey (`⌃ Space`) in `LocalChat` (`native/mac.mm`).
+- **Offline wiki & tests (`wiki/voice.md`, `wiki/overview.md`, `wiki/reference.md`, `wiki/review.json`, `voice/Tests/VoiceSessionTests.swift`):**
+  - Added unit tests for double-`Esc` kill switch, User Input Priority synthetic vs manual detection, `SafetyInterceptor` (all 4 risk categories + Auto-run override), full tool schema & overlay primitives, voice overlay color commands, Action Speed profiles, and persistent custom instructions.
+
+### Verification on 26 December 2026
+
+- `python3 tools/anees_wiki.py --check` & `python3 tools/test_anees_wiki.py`: passed (10 chapters, 138 topics, 162 tracked files, 5/5 tests).
+- `xcodebuild -project AneesVoice.xcodeproj -scheme AneesVoiceKit -destination 'platform=macOS,arch=arm64' test`: passed (**35/35 tests, 0 failures**).
+- `xcodebuild -project AneesVoice.xcodeproj -scheme AneesVoicePad -configuration Debug -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build`: **BUILD SUCCEEDED**.
+- `Anees.app` (2.9) and `Anees IQ3.app` (2.7): both rebuilt and signed with `Anees Local Dev`, passing `codesign --verify --deep --strict`, `--check-wiki`, and `--check-voice`.
+
 ## Current installed builds · 23 December 2026, afternoon (L7 Autonomous Qwen Desktop Agent)
 
 Rebuilt **Anees.app** (2.9, Q4_K_M default) and **Anees IQ3.app** (2.7, IQ3 default) with the real-time **Qwen Autonomous Desktop Agent** so spoken or typed requests can drive live multi-step Mac workflows directly from the ScreenCaptureKit display stream (for example, opening `https://app.diagrams.net/?splash=0` in Chrome and dragging/labeling architecture diagram shapes).

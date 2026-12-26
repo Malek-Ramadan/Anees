@@ -12,6 +12,10 @@ public struct VoiceView: View {
     @State private var agentMode = true
     @State private var agentAutoRun = true
     @State private var cloudSettings = false
+    #if os(macOS)
+    @State private var showCopilotSettings = false
+    @State private var permissions = CopilotPermissionState.current()
+    #endif
     public init(session: VoiceSession) { self.session = session }
 
     private var activity: String {
@@ -24,6 +28,7 @@ public struct VoiceView: View {
         case .proposing: return "Preparing action proposal"
         case .reviewing: return "Review input"
         case .executing: return "Running approved action"
+        case .paused: return "Paused (user took control)"
         case .speaking: return "Speaking"
         }
     }
@@ -104,6 +109,25 @@ public struct VoiceView: View {
             #if os(macOS)
             if session.recorderAvailable && session.cloud == nil && !session.isDemo {
                 if !session.handsFree {
+                    if !permissions.allGranted {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Label("Permissions needed (\(permissions.missingCount))", systemImage: "checkmark.shield")
+                                    .font(.caption.bold())
+                                Spacer()
+                                Button("Reveal App") {
+                                    NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+                                }.controlSize(.mini)
+                                Button("Refresh") { permissions = CopilotPermissionState.current() }
+                                    .controlSize(.mini)
+                            }
+                            CopilotPermissionChecklistView(state: permissions, onRefresh: {
+                                permissions = CopilotPermissionState.current()
+                            })
+                        }
+                        .padding(10)
+                        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                    }
                     HStack {
                         Picker("Speech", selection: $session.speechLanguage) {
                             Text("English").tag("en")
@@ -111,6 +135,15 @@ public struct VoiceView: View {
                             Text("Auto").tag("auto")
                         }.frame(maxWidth: 190)
                         Spacer()
+                        Button {
+                            showCopilotSettings.toggle()
+                        } label: {
+                            Label("Co-Pilot Settings", systemImage: "slider.horizontal.3")
+                        }
+                        .controlSize(.small)
+                        .popover(isPresented: $showCopilotSettings) {
+                            CopilotPillSettingsView(settings: session.copilotSettings)
+                        }
                         Toggle("Allow Outlook commands", isOn: $allowOutlook)
                             .accessibilityIdentifier("voice.outlook")
                     }.disabled(session.isEnded || session.busy)
@@ -141,7 +174,7 @@ public struct VoiceView: View {
                         }
                         HStack(spacing: 12) {
                             Text(desktopControls && agentMode
-                                 ? "Qwen watches the live display and performs multi-step tasks (e.g. “Open draw.io in Chrome and draw an architecture diagram”). Click Stop anytime."
+                                 ? "Real-time Co-Pilot (\(session.copilotSettings.actionSpeed.label) speed, hotkey \(session.copilotSettings.hotkey.display), Esc×2 kill switch, safety interceptor on)."
                                  : "Share the main display locally. Type or say “Highlight Search”. Each input needs approval.")
                                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             Spacer()
@@ -303,6 +336,12 @@ public struct VoiceView: View {
             }
             } else {
                 HStack {
+                    #if os(macOS)
+                    if session.phase == .paused {
+                        Button("Resume") { session.resumeAfterPause() }
+                            .buttonStyle(.borderedProminent)
+                    }
+                    #endif
                     if session.phase == .speaking || session.phase == .generating {
                         Button(session.microphoneEnabled ? "Interrupt and listen" : "Interrupt") { session.interruptAndListen() }
                     }

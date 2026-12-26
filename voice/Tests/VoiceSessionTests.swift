@@ -1069,5 +1069,204 @@ extension VoiceSessionTests {
         }
         session.end()
     }
+
+    func testDoubleEscapeKillSwitchAndUserInputPriority() async throws {
+        // 1. Pure DoubleEscapeDetector triggers within 500ms and ignores slower presses
+        var detector = DoubleEscapeDetector(windowSeconds: 0.5)
+        XCTAssertFalse(detector.recordEscape(at: 10.0))
+        XCTAssertFalse(detector.recordEscape(at: 10.7)) // > 500ms
+        XCTAssertTrue(detector.recordEscape(at: 11.1))  // 400ms after 10.7 -> trigger!
+        XCTAssertFalse(detector.recordEscape(at: 11.2)) // reset after firing
+
+        // 2. GlobalSafetyMonitor distinguishes synthetic vs manual mouse/keyboard input
+        let monitor = GlobalSafetyMonitor.shared
+        var killed = false
+        var takeoverReason: String?
+        monitor.start(onKillSwitch: { killed = true }, onUserTakeover: { takeoverReason = $0 })
+        monitor.watchUserInput = true
+
+        let now = ProcessInfo.processInfo.systemUptime
+        monitor.markSyntheticMouse(at: CGPoint(x: 300, y: 300), graceSeconds: 0.5)
+        // Movement near synthetic point during grace window must NOT trigger takeover
+        monitor.handleMouseEvent(type: .mouseMoved, quartzLocation: CGPoint(x: 310, y: 305), timestamp: now + 0.05)
+        XCTAssertNil(takeoverReason)
+
+        // Manual mouse move far away from synthetic target immediately triggers takeover
+        monitor.handleMouseEvent(type: .mouseMoved, quartzLocation: CGPoint(x: 700, y: 500), timestamp: now + 0.06)
+        XCTAssertEqual(takeoverReason, "Manual mouse movement detected")
+
+        // Double Esc triggers kill switch
+        monitor.handleKeyDown(keyCode: 53, timestamp: now + 1.0, isLocal: false)
+        XCTAssertFalse(killed)
+        monitor.handleKeyDown(keyCode: 53, timestamp: now + 1.3, isLocal: false)
+        XCTAssertTrue(killed)
+        monitor.stop()
+    }
+
+    func testSafetyInterceptorOverridesAutoRunForHighImpactActions() async throws {
+        // 1. Unit tests across all four risk categories
+        let sendClick = try XCTUnwrap(AgentStep.parse(#"{"action":"click","x":800,"y":120,"thought":"Click Send"}"#))
+        let sendVerdict = SafetyInterceptor.evaluate(
+            step: sendClick,
+            frontApp: "Mail",
+            nearbyLabels: [DesktopLabel(text: "Send", x: 805, y: 122)]
+        )
+        if case .requireConfirmation(let cat, _) = sendVerdict {
+            XCTAssertEqual(cat, .sendingCommunication)
+        } else {
+            XCTFail("Expected sendingCommunication confirmation")
+        }
+
+        let deleteHotkey = try XCTUnwrap(AgentStep.parse(#"{"action":"hotkey","keys":["command","backspace"]}"#))
+        let deleteVerdict = SafetyInterceptor.evaluate(step: deleteHotkey, frontApp: "Finder", nearbyLabels: [])
+        if case .requireConfirmation(let cat, _) = deleteVerdict {
+            XCTAssertEqual(cat, .deletingData)
+        } else {
+            XCTFail("Expected deletingData confirmation")
+        }
+
+        let payClick = try XCTUnwrap(AgentStep.parse(#"{"action":"click","x":500,"y":600,"thought":"Proceed"}"#))
+        let payVerdict = SafetyInterceptor.evaluate(
+            step: payClick,
+            frontApp: "Safari",
+            nearbyLabels: [DesktopLabel(text: "Pay Now", x: 505, y: 598)]
+        )
+        if case .requireConfirmation(let cat, _) = payVerdict {
+            XCTAssertEqual(cat, .financialPayment)
+        } else {
+            XCTFail("Expected financialPayment confirmation")
+        }
+
+        let sysType = try XCTUnwrap(AgentStep.parse(#"{"action":"type_text","text":"sudo rm -rf /tmp/test","submit":true}"#))
+        let sysVerdict = SafetyInterceptor.evaluate(step: sysType, frontApp: "Notes", nearbyLabels: [])
+        if case .requireConfirmation(let cat, _) = sysVerdict {
+            XCTAssertEqual(cat, .systemModification)
+        } else {
+            XCTFail("Expected systemModification confirmation")
+        }
+
+        // Benign overlay or click is allowed
+        let benign = try XCTUnwrap(AgentStep.parse(#"{"action":"draw_circle","x":400,"y":300,"radius":40,"label":"Menu"}"#))
+        XCTAssertEqual(SafetyInterceptor.evaluate(step: benign, frontApp: "Safari", nearbyLabels: []), .allow)
+
+        // 2. End-to-end: even with agentAutoRun=true, SafetyInterceptor forces review and blocks if declined
+        final class DeleteStepProvider: NSObject, AneesVoiceProvider {
+            func unavailableReason(_ model: String, mode: String) -> String? { nil }
+            func generate(_ text: String, model: String, mode: String, prior: Data,
+                          update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                update(#"{"action":"hotkey","keys":["command","backspace"],"thought":"Delete selected file"}"#)
+                done(Data([1]), nil)
+            }
+            func generateLiveAgent(_ text: String, model: String, mode: String, stamp: String, ocr: String,
+                                   update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                generate(text, model: model, mode: mode, prior: Data(), update: update, done: done)
+            }
+            func cancelGeneration() {}
+        }
+
+        let suiteName = "anees.test.safety.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let testSettings = CopilotSettings(defaults: defaults)
+        testSettings.safetyInterceptorEnabled = true
+
+        let image = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
+            NSColor.white.setFill(); rect.fill(); return true
+        }
+        let cg = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let session = VoiceSession(provider: DeleteStepProvider(), model: "qwen.q4", mode: "Hybrid",
+                                   settings: testSettings, close: {})
+        session.muted = true
+        session.startLiveStream = { desk in
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: cg))
+        }
+        var reviewAsked = false
+        var executedCount = 0
+        session.reviewAgentDecision = { _, reply in
+            reviewAsked = true
+            reply(false) // user cancels high-impact delete
+        }
+        session.executeAgentAction = { _, _, _ in
+            executedCount += 1
+            return "Executed"
+        }
+        session.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        try await Task.sleep(for: .milliseconds(60))
+        session.submitDesktopText("Delete that file")
+        for _ in 0..<40 where session.phase != .idle {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertTrue(reviewAsked)
+        XCTAssertEqual(executedCount, 0)
+        XCTAssertEqual(session.lastSafetyVerdict?.requiresConfirmation, true)
+        XCTAssertEqual(session.lastActionOutcome?.tag, "Cancelled")
+        session.end()
+    }
+
+    func testCopilotToolSchemaOverlayPrimitivesSpeedProfilesAndCustomInstructions() throws {
+        // 1. Canonical JSON tool schema serializes cleanly and exposes all required tools
+        let schemaJSON = try XCTUnwrap(CopilotToolSchema.jsonString())
+        for name in ["mouse_move", "click", "drag", "scroll", "type_text", "hotkey",
+                     "draw_circle", "draw_box", "draw_arrow", "draw_spotlight", "show_text", "clear_overlay"] {
+            XCTAssertTrue(schemaJSON.contains("\"name\" : \"\(name)\""), "Missing tool \(name)")
+        }
+
+        // 2. AgentStep parses all new computer-use aliases & overlay primitives
+        XCTAssertEqual(AgentStep.parse(#"{"action":"mouse_move","x":250,"y":350}"#)?.action, .move(x: 250, y: 350))
+        XCTAssertEqual(AgentStep.parse(#"{"action":"type_text","text":"hello","submit":true}"#)?.action, .type(text: "hello", submit: true))
+        XCTAssertEqual(AgentStep.parse(#"{"action":"draw_circle","x":400,"y":300,"radius":48,"color":"cyan","label":"Target"}"#)?.action,
+                       .drawCircle(x: 400, y: 300, radius: 48, colorHex: "#0891B2", label: "Target"))
+        XCTAssertEqual(AgentStep.parse(##"{"action":"draw_box","x":100,"y":120,"width":220,"height":80,"color":"#FF00AA","label":"Panel"}"##)?.action,
+                       .drawBox(x: 100, y: 120, width: 220, height: 80, colorHex: "#FF00AA", label: "Panel"))
+        XCTAssertEqual(AgentStep.parse(#"{"action":"draw_arrow","from_x":200,"from_y":200,"to_x":450,"to_y":350,"label":"Click"}"#)?.action,
+                       .drawArrow(fromX: 200, fromY: 200, toX: 450, toY: 350, colorHex: nil, label: "Click"))
+        XCTAssertEqual(AgentStep.parse(#"{"action":"draw_spotlight","x":300,"y":250,"width":260,"height":120,"label":"Menu"}"#)?.action,
+                       .drawSpotlight(x: 300, y: 250, width: 260, height: 120, label: "Menu"))
+        XCTAssertEqual(AgentStep.parse(#"{"action":"show_text","text":"Use Cmd+K to search","x":500,"y":140,"background_color":"navy","text_color":"white"}"#)?.action,
+                       .showText(text: "Use Cmd+K to search", x: 500, y: 140, backgroundHex: "#0F1E3D", textHex: "#FFFFFF"))
+        XCTAssertEqual(AgentStep.parse(#"{"action":"clear_overlay"}"#)?.action, .clearOverlay)
+
+        // 3. Voice overlay style commands update card colors cleanly
+        let styled = try XCTUnwrap(OverlayStyleSettings.parseVoiceStyleCommand("Change overlay card to dark blue with gold text", current: .default))
+        XCTAssertEqual(styled.cardBackgroundHex, "#102A5C")
+        XCTAssertEqual(styled.cardTextHex, "#EAB308")
+        if case .setOverlayStyle(let bg, let fg, _) = AgentFastPath.parse("Set overlay background to green with white text")?.action {
+            XCTAssertEqual(bg, "#15803D")
+            XCTAssertEqual(fg, "#FFFFFF")
+        } else {
+            XCTFail("Expected setOverlayStyle fast path")
+        }
+
+        // 4. Action Speed profiles scale trajectory granularity and timing monotonically
+        let deliberate = AgentExecutor.mouseTrajectory(from: .zero, to: CGPoint(x: 500, y: 300), speed: .deliberate)
+        let balanced = AgentExecutor.mouseTrajectory(from: .zero, to: CGPoint(x: 500, y: 300), speed: .balanced)
+        let fast = AgentExecutor.mouseTrajectory(from: .zero, to: CGPoint(x: 500, y: 300), speed: .fast)
+        XCTAssertGreaterThan(deliberate.count, balanced.count)
+        XCTAssertGreaterThan(balanced.count, fast.count)
+        XCTAssertGreaterThan(CopilotActionSpeed.deliberate.keyDelayMs, CopilotActionSpeed.balanced.keyDelayMs)
+        XCTAssertGreaterThan(CopilotActionSpeed.balanced.keyDelayMs, CopilotActionSpeed.fast.keyDelayMs)
+
+        // 5. Persistent custom instructions & preferred browser injection
+        let suiteName = "anees.test.prefs.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let prefs = CopilotSettings(defaults: defaults)
+        prefs.customInstructions = "Use Safari as my default browser. Keep answers brief."
+        prefs.actionSpeed = .fast
+        XCTAssertEqual(prefs.preferredBrowser, "safari")
+        // Verify persistence across reload
+        let reloaded = CopilotSettings(defaults: defaults)
+        XCTAssertEqual(reloaded.actionSpeed, .fast)
+        XCTAssertEqual(reloaded.preferredBrowser, "safari")
+        if case .openURL(_, let browser) = AgentFastPath.parse("Open YouTube", preferredBrowser: reloaded.preferredBrowser)?.action {
+            XCTAssertEqual(browser, "safari")
+        } else {
+            XCTFail("Expected preferred browser Safari in fast path")
+        }
+        let prompt = AgentPromptBuilder.prompt(goal: "Check calendar", frontApp: "Safari",
+                                               customInstructions: reloaded.promptContextBlock,
+                                               step: 1, maxSteps: 25, history: [])
+        XCTAssertTrue(prompt.contains("Use Safari as my default browser"))
+    }
 }
 #endif

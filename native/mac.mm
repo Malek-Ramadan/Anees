@@ -315,6 +315,19 @@ static NSButton *button(NSString *title,id target,SEL action){
     [window center];
     [window makeKeyAndOrderFront:nil];
     [NSApp activate];
+    [AneesGlobalHotkeyBridge registerDefault:^{
+        LocalChat *strongOwner=owner;
+        if(!strongOwner) return;
+        if(strongOwner->voiceSession) [strongOwner->voiceSession handleGlobalHotkey];
+        else {
+            [NSApp activate];
+            [strongOwner->window makeKeyAndOrderFront:nil];
+            [strongOwner openVoice:nil];
+        }
+    }];
+}
+- (void)applicationWillTerminate:(NSNotification *)notification {
+    [AneesGlobalHotkeyBridge unregister];
 }
 - (void)voiceSessionUnavailable:(NSNotification *)note { [self endVoice:nil]; }
 - (void)releaseIdleWeights {

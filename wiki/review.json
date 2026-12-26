@@ -164,16 +164,16 @@
     }
   },
   "overview": {
-    "chapter": "4bf2fae1942b1917487b08e83420be19aad5b922800c9a409143cd5f101fde00",
+    "chapter": "15852e54ede69a6d72094fdd19b05ae69a066a336818aa004f51dc7118c25ea0",
     "sources": {
-      "native/mac.mm": "3b54bb1a6ad460b81a9da2f8b48b0d36ff468e295453fb2fc6fc2a89ecdd57b9"
+      "native/mac.mm": "bdea9a5bf0714b16f3f2155770dd6b09b424f0aefbe6bf47f33fca2e2633ae5d"
     }
   },
   "voice": {
-    "chapter": "ece88716af55afe4e8b49c1b9d493fa2f94bc951822ad9da02b7ed6411838fe6",
-    "review": "Fixed Swift switch pattern condition for structured-step blind-click guard; behavior already documented in wiki/voice.md",
+    "chapter": "b0d3ff31ad560991be62c225b6e43d8d08e03046fbe55a3956e0bb39a1000302",
+    "review": "Fixed DoubleEscapeDetector post-trigger reset and voice overlay color regex in DesktopCopilot.swift",
     "sources": {
-      "AneesVoice.xcodeproj/project.pbxproj": "b63f4113858f028c10ce44dea3b92b7232b66f6193581e54191b7ad3a6686447",
+      "AneesVoice.xcodeproj/project.pbxproj": "77512f54d384f00c5c45d8d43607ec5185ba2e175f7dcad3f005d8b9fc0a0444",
       "AneesVoice.xcodeproj/xcshareddata/xcschemes/AneesVoiceKit.xcscheme": "68f97bf5b6ef54a5b0ba8b09d9b2aee6faa985a7b7c84b3b7b2ec832a53b3dc1",
       "AneesVoice.xcodeproj/xcshareddata/xcschemes/AneesVoicePad.xcscheme": "d2760554f03f083c1f09b59c04420de5726afd46566be90ff1b85f6e8ad40877",
       "native/voice/mac-voice.h": "6295279acc56b753ca09052fa7ff71c1b88f852825d5d725a505fe4ab4f9d442",
@@ -184,22 +184,23 @@
       "native/voice/test-voice-pipe.swift": "5ae66486a7dc65dcf328a96d899ceac7a303354f610cf9d9bec28a8ec859c94d",
       "voice-service/server.py": "7d3470269bbb67bbbf92a8bf1cc3acccd87d518cccac774a93da21de5e403658",
       "voice-service/test_server.py": "d2e9a843906369c32869bdd5ffe4e8eafb054db517a2a6cbe8a604215a44bf10",
-      "voice/Shared/DesktopAgent.swift": "083aceee6da5b452f4ce12cde85682cff0a73bfd5f5e744c10a2aaa905d9ef66",
+      "voice/Shared/DesktopAgent.swift": "e16290b3ca921ce09b83c07258690b6e891d88100d64b26d436f9fa5a69261c4",
+      "voice/Shared/DesktopCopilot.swift": "7b5453160adf24efda0af372720f8fbb2636698f8d164165a61802bce50b70dc",
       "voice/Shared/DesktopInput.swift": "82d9a09100a070c4b0ed40d9eeef689d6a9fc75cde418f5ad4d55dd3c7684539",
-      "voice/Shared/DesktopOverlay.swift": "5be6ab9a374e60cb2e166e47229f376cc798e4869b6be90724728980937bd30f",
-      "voice/Shared/DesktopReview.swift": "e1028b2c22ce597fd79400733901160c5b64f3c114ff1752b9046b6eb02c67ae",
-      "voice/Shared/DesktopStream.swift": "6730a1740d18921ba6cf1954a8c369df034e807374be9c001d307f2305679955",
-      "voice/Shared/LiveDesktop.swift": "0719d12a1ebc7ce201e51ba7bd9f9ce59895788a6baa2904df56fced24920ae6",
+      "voice/Shared/DesktopOverlay.swift": "65f7144df3623b0c0553ae2a8b299a195c8f8b3d3f5eeb04fe75ffee5f2d3e99",
+      "voice/Shared/DesktopReview.swift": "92d3a4933809fb21aa892da65706f88e85316c785035dcd10b4ce52ee37d7448",
+      "voice/Shared/DesktopStream.swift": "441955991373de449882a0fb6996c6bb1bdbaa86967249c64f1b0b7c4c9dae07",
+      "voice/Shared/LiveDesktop.swift": "a99bded430eb787cdc461bf3c0187fa05e7c1c4a19ecd15348128272ab5123ec",
       "voice/Shared/MacWorkflow.swift": "7a5c02abf5bc33fd1d6d980bee94e23bdb059a95fb073337a30c4d842697dc82",
       "voice/Shared/SpokenCommand.swift": "f8fa119c680edf489de01335cad300112600f17765a12f66c0de409ec948d85a",
       "voice/Shared/VoiceAction.swift": "99ec52aad63910f2398e033183e653e17a50e08462768c7ec202bbef73ad4eec",
       "voice/Shared/VoiceAudio.swift": "227e7b7a0f0e5a70ac6cc205b686e4bb44394824210607d908cc06da363a5cae",
       "voice/Shared/VoiceCloud.swift": "219042f0899f123ca760d59f1504f1f5f28e4e586694b6e90fea39a76dcd9418",
       "voice/Shared/VoiceScreen.swift": "200357ec8ea2c90dbfa1a64c4e59774b06fae6ac0561da102361f7160868416c",
-      "voice/Shared/VoiceSession.swift": "2ea7e027fec5c15cdd7892e63c6695ae8e6573339279a7cb4a2149a4b1be792c",
-      "voice/Shared/VoiceView.swift": "23fe44ed39268b38ce9d04254b0bcf84e6ee2dd9a26b24650c36b5f66d34526e",
+      "voice/Shared/VoiceSession.swift": "2ee6079e5adb1f47a1591eb50b7a70956d50245864ddf1a96431b4e7bdc3742b",
+      "voice/Shared/VoiceView.swift": "348cc2d2c8a6e4a70be7bd04dfad8c61c88587786cd505dfdb9bed28a08a32a7",
       "voice/Tests/VoicePadUITests.swift": "ddf5b65417918f0824cfd18bd6d7127c1f826f8744ae58f66d74a9fc61ce77df",
-      "voice/Tests/VoiceSessionTests.swift": "19132e52daae6fe4f6936fc8c98baef4db504d67389da3cfec2b37a8031315b8",
+      "voice/Tests/VoiceSessionTests.swift": "ebe50242187efb99313dc0c9ed10253ffd45cdc19011b2f3ab436494f30c4b9e",
       "voice/iPad/ActionCanvas.swift": "a3cbfda772626eac9c9648ed4e00e5fea88600aaaca068a30f2c56632efc6825",
       "voice/iPad/ActionIntents.swift": "2bc035f8b63b3890fe89f2793bafc5098619e96810128a1e8e3e0431d8f8513c",
       "voice/iPad/AneesVoicePadApp.swift": "0dbfc679e57f94b9c08095d54e03ace04ece1cbdb559a92fecf2e3359b1ad407",

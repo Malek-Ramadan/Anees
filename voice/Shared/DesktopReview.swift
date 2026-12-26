@@ -109,11 +109,25 @@ private struct InputReviewView: View {
     let title: String
     let app: String
     let request: String
+    let safetyWarning: String?
     let choose: (Bool) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Anees  ·  \(app)").font(.headline).lineLimit(1)
+            HStack(spacing: 6) {
+                if safetyWarning != nil {
+                    Image(systemName: "exclamationmark.shield.fill").foregroundStyle(.orange)
+                }
+                Text("Anees  ·  \(app)").font(.headline).lineLimit(1)
+            }
+            if let safetyWarning {
+                Text(safetyWarning)
+                    .font(.caption.bold())
+                    .foregroundStyle(.orange)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+            }
             Text(request).lineLimit(2)
             if let point, let image {
                 Image(decorative: image, scale: 1)
@@ -156,13 +170,17 @@ final class DesktopReview {
              image: nil, point: nil, completion: completion)
     }
 
-    func presentAgentStep(_ step: AgentStep, frame: DesktopFrame, stepNumber: Int, completion: @escaping (Bool) -> Void) {
-        show(step.action.title, app: "Qwen Agent · Step \(stepNumber)", request: step.thought,
-             display: frame.display, image: frame.image, point: step.action.primaryPoint, completion: completion)
+    func presentAgentStep(_ step: AgentStep, frame: DesktopFrame, stepNumber: Int,
+                          safetyWarning: String? = nil, completion: @escaping (Bool) -> Void) {
+        let heading = safetyWarning == nil ? "Qwen Agent · Step \(stepNumber)" : "Safety Check · Step \(stepNumber)"
+        show(step.action.title, app: heading, request: step.thought,
+             display: frame.display, image: frame.image, point: step.action.primaryPoint,
+             safetyWarning: safetyWarning, completion: completion)
     }
 
     private func show(_ title: String, app: String, request: String, display: CGDirectDisplayID,
-                      image: CGImage?, point: CGPoint?, completion: @escaping (Bool) -> Void) {
+                      image: CGImage?, point: CGPoint?, safetyWarning: String? = nil,
+                      completion: @escaping (Bool) -> Void) {
         cancel()
         let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
@@ -174,7 +192,7 @@ final class DesktopReview {
         panel.isReleasedWhenClosed = false
         panel.hasShadow = true
         let view = NSHostingView(rootView: InputReviewView(image: image, point: point, title: title, app: app,
-                                                          request: request) { [weak self] choice in self?.finish(choice) })
+                                                           request: request, safetyWarning: safetyWarning) { [weak self] choice in self?.finish(choice) })
         panel.contentView = view
         panel.setContentSize(view.fittingSize)
         guard let bounds = NSScreen.screens.first(where: {

@@ -14,7 +14,7 @@ Anees has three main parts.
 - A serial background queue prepares the message and runs either the native Qwen4 engine or the built-in llama.cpp engine for Muse. Both read local GGUF model files. The CPU handles tokenization and coordinates reads. Metal kernels run on the Apple GPU. Muse can also run layers on the CPU when GPU memory is limited.
 - Local SQLite databases hold history and saved memories. A separate bundled wiki explains this build. Optional web retrieval gathers public evidence before local generation.
 
-The Mac app calls either engine directly for local inference. Voice uses a shared SwiftUI sheet and the same serial inference queue. Its conversation is separate from the text chat and can use different temporary model settings. The Voice sheet closes on sleep or user-session changes. Offline inference needs no server or account. Voice also offers manually configured remote modes.
+The Mac app calls either engine directly for local inference. Voice uses a shared SwiftUI sheet, a customizable global hotkey (default **⌃ Space**) registered while the Mac app is running, and the same serial inference queue. Its conversation is separate from the text chat and can use different temporary model settings. The Voice sheet closes on sleep or user-session changes. Offline inference needs no server or account. Voice also offers manually configured remote modes.
 
 ## What happens when I send a message?
 
