@@ -43,6 +43,42 @@ public struct VoiceStageStats: Identifiable, Equatable, Sendable {
     public let maxMs: Double
 }
 
+public struct VoiceStepLog: Codable, Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let step: Int
+    public let action: String
+    public let thought: String
+    public let result: String
+    public let status: String
+    public let durationMs: Double
+    public let breakdown: String
+
+    public init(id: UUID = UUID(), step: Int, action: String, thought: String, result: String,
+                status: String, durationMs: Double, breakdown: String = "") {
+        self.id = id
+        self.step = step
+        self.action = action
+        self.thought = thought
+        self.result = result
+        self.status = status
+        self.durationMs = durationMs
+        self.breakdown = breakdown
+    }
+}
+
+public struct VoiceCommandLog: Codable, Identifiable, Equatable, Sendable {
+    public let id: String // matches turnId
+    public let ts: String
+    public let command: String
+    public let source: String
+    public var route: String
+    public var model: String
+    public var mode: String
+    public var outcome: String
+    public var totalMs: Double?
+    public var steps: [VoiceStepLog]
+}
+
 /// High-precision monotonic span timer backed by `ContinuousClock`.
 public struct VoiceSpan: Sendable {
     public let stage: String
@@ -220,6 +256,7 @@ public final class VoiceTelemetry: ObservableObject {
 
     @Published public private(set) var recentEvents: [VoiceMetricEvent] = []
     @Published public private(set) var stageStats: [VoiceStageStats] = []
+    @Published public private(set) var commandHistory: [VoiceCommandLog] = []
 
     public init(logFileURL: URL? = nil, fileLoggingEnabled: Bool? = nil) {
         let url = logFileURL ?? Self.defaultLogFileURL
@@ -291,7 +328,72 @@ public final class VoiceTelemetry: ObservableObject {
         recentEvents.removeAll()
         samplesByStage.removeAll()
         stageStats.removeAll()
+        commandHistory.removeAll()
         writer.clear()
+    }
+
+    public func beginCommand(turnId: String, command: String, source: String, model: String, mode: String) {
+        let trimmed = String(command.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+        let entry = VoiceCommandLog(
+            id: turnId,
+            ts: isoFormatter.string(from: Date()),
+            command: trimmed,
+            source: source,
+            route: "pending",
+            model: model,
+            mode: mode,
+            outcome: "Running…",
+            totalMs: nil,
+            steps: []
+        )
+        commandHistory.append(entry)
+        if commandHistory.count > 40 {
+            commandHistory.removeFirst(commandHistory.count - 40)
+        }
+        record(stage: "turn.start", turnId: turnId, step: nil, meta: [
+            "command": trimmed,
+            "source": source,
+            "model": model,
+            "mode": mode
+        ])
+    }
+
+    public func updateCommandRoute(turnId: String, route: String) {
+        guard let idx = commandHistory.lastIndex(where: { $0.id == turnId }) else { return }
+        commandHistory[idx].route = route
+    }
+
+    public func recordStepSummary(turnId: String, step: Int, action: String, thought: String,
+                                  result: String, status: String, durationMs: Double,
+                                  meta: [String: String] = [:]) {
+        let rounded = ((durationMs * 10.0).rounded()) / 10.0
+        var fullMeta = meta
+        fullMeta["action"] = String(action.prefix(100))
+        if !thought.isEmpty { fullMeta["thought"] = String(thought.prefix(100)) }
+        fullMeta["result"] = String(result.prefix(100))
+        record(stage: "step.summary", durationMs: rounded, status: status, turnId: turnId, step: step, meta: fullMeta)
+
+        let breakdownKeys = ["ocr_ms", "vision_ms", "ttft_ms", "model_ms", "review_ms", "action_ms", "post_frame_ms"]
+        let breakdown = breakdownKeys.compactMap { k in meta[k].map { "\(k)=\($0)" } }.joined(separator: " ")
+        let stepLog = VoiceStepLog(
+            step: step,
+            action: String(action.prefix(100)),
+            thought: String(thought.prefix(100)),
+            result: String(result.prefix(100)),
+            status: status,
+            durationMs: rounded,
+            breakdown: breakdown
+        )
+        if let idx = commandHistory.lastIndex(where: { $0.id == turnId }) {
+            commandHistory[idx].steps.append(stepLog)
+        }
+    }
+
+    public func finishCommand(turnId: String, route: String, outcome: String, totalMs: Double) {
+        guard let idx = commandHistory.lastIndex(where: { $0.id == turnId }) else { return }
+        commandHistory[idx].route = route
+        commandHistory[idx].outcome = outcome
+        commandHistory[idx].totalMs = ((totalMs * 10.0).rounded()) / 10.0
     }
 
     public func stats(for stage: String) -> VoiceStageStats? {
@@ -306,6 +408,20 @@ public final class VoiceTelemetry: ObservableObject {
             "Log file: \(logFileURL.path) (\(fileLoggingEnabled ? "enabled" : "disabled"))",
             ""
         ]
+        if !commandHistory.isEmpty {
+            lines.append("Commands & Step Breakdown:")
+            for cmd in commandHistory.suffix(10) {
+                let total = cmd.totalMs.map { String(format: "%.1fms", $0) } ?? "running"
+                lines.append("  [\(cmd.id)] \"\(cmd.command)\" (\(cmd.source) · route=\(cmd.route) · \(cmd.model)/\(cmd.mode) · \(cmd.steps.count) steps · \(total) · \(cmd.outcome))")
+                for s in cmd.steps {
+                    let extra = s.breakdown.isEmpty ? "" : " (\(s.breakdown))"
+                    lines.append(String(format: "    s%-2d %7.1fms [%-7s] %@ -> %@%@",
+                                        s.step, s.durationMs, (s.status as NSString).utf8String ?? "",
+                                        s.action, s.result, extra))
+                }
+            }
+            lines.append("")
+        }
         if stageStats.isEmpty {
             lines.append("No timed stages recorded yet.")
         } else {
@@ -414,6 +530,53 @@ struct VoiceTelemetryInspectorView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
+
+            if !telemetry.commandHistory.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Commands & Steps").font(.caption.bold()).foregroundStyle(.secondary)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(telemetry.commandHistory.suffix(8).reversed()) { cmd in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 4) {
+                                        Text("“\(cmd.command)”")
+                                            .font(.caption.bold())
+                                            .lineLimit(1)
+                                        Spacer()
+                                        if let total = cmd.totalMs {
+                                            Text("\(VoiceTelemetry.formatMs(total)) ms")
+                                                .font(.caption2.bold().monospaced())
+                                                .foregroundStyle(.blue)
+                                        }
+                                        Text(cmd.outcome)
+                                            .font(.caption2.bold())
+                                            .foregroundStyle(cmd.outcome == "Verified" ? .green : .orange)
+                                    }
+                                    Text("[\(cmd.id)] \(cmd.source) · \(cmd.route) · \(cmd.model)/\(cmd.mode) · \(cmd.steps.count) steps")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                    ForEach(cmd.steps) { s in
+                                        HStack(spacing: 4) {
+                                            Text("s\(s.step)")
+                                                .font(.caption2.bold().monospaced())
+                                                .foregroundStyle(.secondary)
+                                            Text("\(VoiceTelemetry.formatMs(s.durationMs))ms")
+                                                .font(.caption2.monospaced())
+                                                .foregroundStyle(.blue)
+                                            Text("\(s.action) → \(s.result)")
+                                                .font(.caption2)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                }
+                                .padding(6)
+                                .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 150)
+                }
+            }
 
             if !telemetry.stageStats.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {

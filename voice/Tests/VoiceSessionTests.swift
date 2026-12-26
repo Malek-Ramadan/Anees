@@ -1414,6 +1414,17 @@ extension VoiceSessionTests {
         XCTAssertEqual(summary.meta["route"], "fast_path")
         XCTAssertEqual(summary.meta["outcome"], "Verified")
         XCTAssertNotNil(summary.durationMs)
+
+        // Command & per-step timeline must log the exact voice command, step action, and step duration
+        let cmdLog = try XCTUnwrap(VoiceTelemetry.shared.commandHistory.last)
+        XCTAssertEqual(cmdLog.command, "افتح كروم وابحث عن اغاني لعمرو دياب")
+        XCTAssertEqual(cmdLog.steps.count, 1)
+        XCTAssertGreaterThanOrEqual(cmdLog.steps[0].durationMs, 0)
+        XCTAssertTrue(VoiceTelemetry.shared.diagnosticReport().contains("Commands & Step Breakdown:"))
+        XCTAssertTrue(VoiceTelemetry.shared.diagnosticReport().contains("افتح كروم وابحث عن اغاني لعمرو دياب"))
+        session.end()
+    }
+
         session.end()
     }
 }
