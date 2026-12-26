@@ -155,6 +155,7 @@ final class LiveDesktop: ObservableObject {
     @Published private(set) var projectionCount = 0
     @Published private(set) var liveFrameCount = 0
     @Published private(set) var liveFPS: Double = 0
+    @Published private(set) var captureCadence: AdaptiveCaptureCadence = .idle
     private(set) var newest: DesktopFrame?
     private let provider: AneesVoiceProvider
     private let stream = DesktopStream()
@@ -163,6 +164,9 @@ final class LiveDesktop: ObservableObject {
     private var running = false
     private var processing = false
     private var reserved = false
+    private var highActivityForced = false
+    private var lastMotionInstant: ContinuousClock.Instant?
+    private var lastFrameSignature: UInt64?
     private var lastPreviewUpdate: ContinuousClock.Instant?
     private var recentFrameInstants: [ContinuousClock.Instant] = []
     private var pump: Task<Void, Never>?
@@ -222,9 +226,61 @@ final class LiveDesktop: ObservableObject {
         }
     }
 
+    /// Signals high-activity mode (e.g., while user speaks or agent executes)
+    /// so the adaptive stream ramps up FPS immediately, then drops back to idle.
+    func setActive(_ active: Bool) {
+        highActivityForced = active
+        if active { lastMotionInstant = .now }
+        updateAdaptiveCadence(now: .now)
+    }
+
+    /// Lightweight in-memory frame fingerprint to detect UI transitions without disk I/O.
+    nonisolated static func frameSignature(_ image: CGImage) -> UInt64 {
+        var bytes = [UInt8](repeating: 0, count: 16 * 9)
+        let ok = bytes.withUnsafeMutableBytes { buf -> Bool in
+            guard let ctx = CGContext(data: buf.baseAddress, width: 16, height: 9, bitsPerComponent: 8,
+                                      bytesPerRow: 16, space: CGColorSpaceCreateDeviceGray(),
+                                      bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: 16, height: 9))
+            return true
+        }
+        guard ok else { return 0 }
+        var hash: UInt64 = 14695981039346656037
+        for b in bytes {
+            hash ^= UInt64(b >> 3) // quantize slightly to ignore subpixel noise
+            hash &*= 1099511628211
+        }
+        return hash
+    }
+
+    private func updateAdaptiveCadence(now: ContinuousClock.Instant) {
+        let recentlyMoved = lastMotionInstant.map { $0.duration(to: now) < .seconds(2) } ?? false
+        let desired: AdaptiveCaptureCadence = (highActivityForced || recentlyMoved) ? .active : .idle
+        if desired != captureCadence {
+            captureCadence = desired
+            stream.setCadence(desired)
+        }
+    }
+
+    /// Speculative warm-up triggered on speech onset or typing so fresh OCR
+    /// and vision context are ready by the time the user finishes their instruction.
+    func prepareSpeculatively() {
+        setActive(true)
+        guard running, !reserved, !processing, newest != nil else { return }
+        Task { [weak self] in
+            try? await self?.refresh()
+        }
+    }
+
     private func accept(_ image: CGImage, display: CGDirectDisplayID) {
         guard running else { return }
         let now = ContinuousClock.now
+        let sig = Self.frameSignature(image)
+        if lastFrameSignature != nil && sig != lastFrameSignature {
+            lastMotionInstant = now
+        }
+        lastFrameSignature = sig
+        updateAdaptiveCadence(now: now)
         newest = DesktopFrame(display: display, image: image)
         liveFrameCount += 1
         recentFrameInstants.append(now)
@@ -318,6 +374,10 @@ final class LiveDesktop: ObservableObject {
         preview = nil
         liveFrameCount = 0
         liveFPS = 0
+        captureCadence = .idle
+        highActivityForced = false
+        lastMotionInstant = nil
+        lastFrameSignature = nil
         lastPreviewUpdate = nil
         recentFrameInstants.removeAll()
         provider.clearLiveFrames?()

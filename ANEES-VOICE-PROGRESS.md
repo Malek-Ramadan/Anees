@@ -1,5 +1,7 @@
 # Anees Voice implementation ledger
 
+- **Adaptive-FPS zero-retention streaming (`voice/Shared/DesktopStream.swift`, `voice/Shared/LiveDesktop.swift`):**
+  - Added `AdaptiveCaptureCadence` (2 FPS idle, dynamically ramping up to 6 FPS via `SCStream.updateConfiguration` during UI motion, speech onset, typing, or active agent execution) with in-memory frame fingerprinting and speculative pre-warming (`prepareSpeculatively()`) and zero disk persistence.
 ## Current installed builds · 23 December 2026, afternoon (L7 Autonomous Qwen Desktop Agent)
 
 Rebuilt **Anees.app** (2.9, Q4_K_M default) and **Anees IQ3.app** (2.7, IQ3 default) with the real-time **Qwen Autonomous Desktop Agent** so spoken or typed requests can drive live multi-step Mac workflows directly from the ScreenCaptureKit display stream (for example, opening `https://app.diagrams.net/?splash=0` in Chrome and dragging/labeling architecture diagram shapes).

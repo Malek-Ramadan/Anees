@@ -8,12 +8,34 @@ private struct DesktopFailure: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
+/// Adaptive FPS profile for continuous zero-retention capture.
+/// Stays low-overhead (2 FPS) when idle, ramping up to 6 FPS during active UI
+/// transitions, user speech, or agent actions.
+enum AdaptiveCaptureCadence: Equatable {
+    case idle
+    case active
+
+    var targetFPS: Int32 {
+        switch self {
+        case .idle: return 2
+        case .active: return 6
+        }
+    }
+
+    var frameInterval: CMTime {
+        CMTime(value: 1, timescale: targetFPS)
+    }
+}
+
 /// One explicit sharing session. No display fallback, snapshots or recording files.
+/// All frames and audio buffers remain strictly ephemeral in memory (zero retention).
 @MainActor
 final class DesktopStream: NSObject {
     private static let editions = ["local.qwen4.m4.chat.q4km", "local.qwen4.m4.chat.streaming"]
     private var stream: SCStream?
     private var output: DesktopOutput?
+    private var activeConfig: SCStreamConfiguration?
+    private var currentCadence: AdaptiveCaptureCadence = .idle
     private var generation = UUID()
     private var report: (@MainActor (String) -> Void)?
     private var firstFrame: Task<Void, Never>?
@@ -79,6 +101,8 @@ final class DesktopStream: NSObject {
                 }
                 stream = capture
                 output = receiver
+                activeConfig = config
+                currentCadence = .idle
                 try await capture.startCapture()
                 // A stop requested during startCapture may have arrived too early.
                 guard token == generation, !Task.isCancelled else {
@@ -110,6 +134,17 @@ final class DesktopStream: NSObject {
         }
     }
 
+    /// Dynamically adjusts ScreenCaptureKit frame cadence between idle (2 FPS)
+    /// and active transition / action mode (6 FPS) without restarting capture.
+    func setCadence(_ cadence: AdaptiveCaptureCadence) {
+        guard cadence != currentCadence, let stream, let config = activeConfig else { return }
+        currentCadence = cadence
+        config.minimumFrameInterval = cadence.frameInterval
+        Task {
+            try? await stream.updateConfiguration(config)
+        }
+    }
+
     func stop() {
         generation = UUID()
         report = nil
@@ -119,6 +154,8 @@ final class DesktopStream: NSObject {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         output?.close()
         output = nil
+        activeConfig = nil
+        currentCadence = .idle
         stream?.stopCapture(completionHandler: nil)
         stream = nil
     }
@@ -169,7 +206,7 @@ final class DesktopStream: NSObject {
         let config = SCStreamConfiguration()
         config.width = max(1, Int((size.width * factor).rounded()))
         config.height = max(1, Int((size.height * factor).rounded()))
-        config.minimumFrameInterval = CMTime(value: 1, timescale: 10)
+        config.minimumFrameInterval = AdaptiveCaptureCadence.idle.frameInterval
         config.queueDepth = 3
         config.showsCursor = true
         config.pixelFormat = kCVPixelFormatType_32BGRA
