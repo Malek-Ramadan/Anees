@@ -932,7 +932,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     } else {
                         self.agentProgress = "Step \(stepNum)/\(maxSteps) · Capturing screen…"
                         self.phase = .readingScreen
-                        evidence = try await desk.reserve()
+                        evidence = try await desk.reserve(accurateOCR: needsAccurateOCR)
                         metrics.ocrMs += desk.lastProcessTimings.ocrMs
                         metrics.pixelResizeMs += desk.lastProcessTimings.resizeMs
                         metrics.visionProjectMs += desk.lastProcessTimings.visionProjectMs
@@ -1072,6 +1072,40 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         break
                     }
 
+                    // Anti-loop guard: prevent opening duplicate search/browser tabs or
+                    // repeating the exact same action endlessly when a page is already open.
+                    if case .openURL(let url, _) = step.action {
+                        let host = (url.host ?? url.absoluteString).lowercased()
+                        if openedURLHosts.contains(host) {
+                            VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
+                                                         turnId: metrics.turnId, step: stepNum,
+                                                         meta: ["reason": "duplicate_host", "host": host])
+                            self.overlay.clearHighlight()
+                            self.overlay.clearLiveCursor()
+                            let summary = "Already opened \(host)."
+                            self.recordAgentContext(goal: goal, outcome: summary)
+                            self.agentProgress = nil
+                            self.pausedGoal = nil
+                            self.finishOutcome(.verified(summary), turn: turn)
+                            return
+                        }
+                    }
+                    let actionKey = "\(step.action.title)"
+                    let consecutiveRepeats = recentActionKeys.reversed().prefix(while: { $0 == actionKey }).count
+                    if consecutiveRepeats >= 2 {
+                        VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
+                                                     turnId: metrics.turnId, step: stepNum,
+                                                     meta: ["reason": "repeated_action", "action": step.action.kindName])
+                        self.overlay.clearHighlight()
+                        self.overlay.clearLiveCursor()
+                        let summary = "Stopped repeating “\(actionKey)” to avoid a loop."
+                        self.recordAgentContext(goal: goal, outcome: summary)
+                        self.agentProgress = nil
+                        self.pausedGoal = nil
+                        self.finishOutcome(.verified(summary), turn: turn)
+                        return
+                    }
+
                     let displayID = evidence?.frame.display ?? desk.newest?.display ?? CGMainDisplayID()
                     let safetySpan = VoiceTelemetry.shared.begin("safety.check", turnId: metrics.turnId, step: stepNum)
                     let safetyVerdict: SafetyVerdict = settings.safetyInterceptorEnabled
@@ -1164,10 +1198,33 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         self.pausedGoal = nil
                         self.finishOutcome(.verified(result), turn: turn)
                         return
+                    case .openURL(let url, _):
+                        let host = (url.host ?? url.absoluteString).lowercased()
+                        openedURLHosts.insert(host)
+                        // If this step already opened a search results page, finish cleanly
+                        // instead of re-observing and spawning duplicate search tabs.
+                        let urlLower = url.absoluteString.lowercased()
+                        if urlLower.contains("/search") || urlLower.contains("search_query=") || urlLower.contains("?q=") {
+                            VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "ok",
+                                                         turnId: metrics.turnId, step: stepNum,
+                                                         meta: ["reason": "search_completed", "host": host])
+                            self.recordAgentContext(goal: goal, outcome: result)
+                            self.agentProgress = nil
+                            self.pausedGoal = nil
+                            self.finishOutcome(.verified(result), turn: turn)
+                            return
+                        }
                     default:
                         break
                     }
-                    history.append("Step \(stepNum): \(step.action.title) -> \(result)")
+                    recentActionKeys.append(actionKey)
+                    let historyDetail: String
+                    if case .openURL(let url, _) = step.action {
+                        historyDetail = "Step \(stepNum): \(step.action.title) (\(url.absoluteString.prefix(120))) -> \(result)"
+                    } else {
+                        historyDetail = "Step \(stepNum): \(step.action.title) -> \(result)"
+                    }
+                    history.append(historyDetail)
                     self.pausedHistory = history
                     metrics.postFrameWaitMs += await desk.waitForFreshFrame(after: priorStamp, timeoutMs: 1200)
                 }

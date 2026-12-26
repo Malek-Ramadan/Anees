@@ -909,8 +909,22 @@ struct AgentStep: Equatable {
     }
 
     static func validateURL(_ raw: String) -> URL? {
-        guard raw.utf8.count <= 1024, !raw.contains(where: \.isWhitespace),
-              let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 1024,
+              trimmed.rangeOfCharacter(from: .controlCharacters) == nil,
+              !trimmed.contains(where: \.isNewline) else { return nil }
+        // Support UTF-8 / Arabic query parameters and spaces inside query values
+        // without rejecting valid model-proposed search URLs.
+        let candidate: String
+        if let direct = URL(string: trimmed), direct.scheme != nil, direct.host != nil {
+            candidate = trimmed
+        } else {
+            var allowed = CharacterSet.urlQueryAllowed
+            allowed.insert(charactersIn: ":/?#[]@!$&'()*+,;=-._~%")
+            guard let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
+            candidate = encoded
+        }
+        guard let url = URL(string: candidate), let scheme = url.scheme?.lowercased(),
               let host = url.host?.lowercased(), !host.isEmpty,
               url.user == nil, url.password == nil else { return nil }
         if scheme == "https" { return host.contains(".") ? url : nil }
@@ -997,13 +1011,209 @@ enum AgentFastPath {
         "linkedin": ("https://www.linkedin.com", "LinkedIn")
     ]
 
+    private static let arabicBrowserAliases: [(names: [String], browser: String)] = [
+        (["جوجل كروم", "غوغل كروم", "قوقل كروم", "كروم", "chrome", "google chrome"], "chrome"),
+        (["سفاري", "سافاري", "safari"], "safari"),
+        (["فايرفوكس", "فاير فوكس", "firefox"], "firefox"),
+        (["ايدج", "إيدج", "ادج", "edge"], "edge"),
+        (["بريف", "brave"], "brave"),
+        (["ارك", "آرك", "arc"], "arc")
+    ]
+
+    private static let arabicSearchSites: [(names: [String], template: String, display: String)] = [
+        (["يوتيوب", "اليوتيوب", "يو تيوب", "youtube"], "https://www.youtube.com/results?search_query=%@", "YouTube"),
+        (["جوجل", "غوغل", "قوقل", "google"], "https://www.google.com/search?q=%@", "Google"),
+        (["ويكيبيديا", "ويكيبديا", "wikipedia"], "https://ar.wikipedia.org/w/index.php?search=%@", "Wikipedia"),
+        (["امازون", "أمازون", "amazon"], "https://www.amazon.com/s?k=%@", "Amazon"),
+        (["جيت هاب", "جيتهاب", "github"], "https://github.com/search?q=%@", "GitHub"),
+        (["خرائط جوجل", "جوجل مابس", "maps"], "https://www.google.com/maps/search/%@", "Google Maps")
+    ]
+
+    private static let arabicDirectSites: [String: (url: String, display: String)] = [
+        "يوتيوب": ("https://www.youtube.com", "YouTube"),
+        "اليوتيوب": ("https://www.youtube.com", "YouTube"),
+        "جوجل": ("https://www.google.com", "Google"),
+        "غوغل": ("https://www.google.com", "Google"),
+        "قوقل": ("https://www.google.com", "Google"),
+        "جيميل": ("https://mail.google.com", "Gmail"),
+        "ويكيبيديا": ("https://ar.wikipedia.org", "Wikipedia"),
+        "فيسبوك": ("https://www.facebook.com", "Facebook"),
+        "فيس بوك": ("https://www.facebook.com", "Facebook"),
+        "انستجرام": ("https://www.instagram.com", "Instagram"),
+        "انستقرام": ("https://www.instagram.com", "Instagram"),
+        "لينكد ان": ("https://www.linkedin.com", "LinkedIn"),
+        "شات جي بي تي": ("https://chatgpt.com", "ChatGPT")
+    ]
+
+    /// Normalizes common Arabic/Egyptian spelling variants (alef/ya/taa-marbuta/diacritics)
+    /// for pattern matching while preserving the original query string for search URLs.
+    private static func normalizeArabicForMatch(_ s: String) -> String {
+        let stripped = s.unicodeScalars.filter { scalar in
+            // Strip Arabic harakat/tashkeel & tatweel
+            !(0x064B...0x065F).contains(scalar.value) && scalar.value != 0x0640 && scalar.value != 0x0670
+        }
+        return String(String.UnicodeScalarView(stripped))
+            .replacingOccurrences(of: "أ", with: "ا")
+            .replacingOccurrences(of: "إ", with: "ا")
+            .replacingOccurrences(of: "آ", with: "ا")
+            .replacingOccurrences(of: "ى", with: "ي")
+            .replacingOccurrences(of: "ة", with: "ه")
+    }
+
+    private static func parseArabicFastPath(_ raw: String, preferredBrowser: String) -> AgentStep? {
+        guard raw.unicodeScalars.contains(where: { (0x0600...0x06FF).contains($0.value) }) else { return nil }
+        var text = raw.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r.,!?؟،؛\"'“”"))
+        // Strip conversational Arabic & Egyptian lead-ins
+        let leadPattern = #"^(?:(?:يا\s+)?(?:أنيس|انيس|أنس|انس)[،,\s]+)*(?:(?:لو\s+سمحت|من\s+فضلك|بعد\s+إذنك|بعد\s+اذنك|ممكن|عايزك|عاوزك|محتاجك|أريدك|اريدك|تقدر|ينفع)\s+)*"#
+        if let range = text.range(of: leadPattern, options: .regularExpression), !range.isEmpty {
+            text = String(text[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !text.isEmpty else { return nil }
+        let norm = normalizeArabicForMatch(text)
+
+        if ["امسح التحديد", "امسح الاوفرلاي", "اخفي الاوفرلاي", "شيل التحديد"].contains(norm) {
+            return AgentStep(thought: "Clearing screen overlay", action: .clearOverlay)
+        }
+
+        // Detect optional browser mention (e.g. "افتح كروم وابحث عن ...", "في كروم", "على سفاري")
+        var browser = AgentStep.browserBundleIDs[preferredBrowser.lowercased()] != nil ? preferredBrowser.lowercased() : "chrome"
+        var working = text
+        var workingNorm = norm
+        for entry in arabicBrowserAliases {
+            for alias in entry.names {
+                let normAlias = normalizeArabicForMatch(alias)
+                // Match leading "افتح كروم و..." / "افتح جوجل كروم و..."
+                let conj = #"(?:\s*(?:و(?:\s+|(?=ابحث|تبحث|دور|تدور|فتش|افتح|تفتح|شغل|تشغل|روح|تروح|ادخل|سيرش|اعمل|هات))|ثم\s+|[,،]\s*))?"#
+                let openPrefix = #"^(?:افتح|تفتح|افتحلي|تفتحلي|افتح لي|تفتح لي|شغل|تشغل|روح علي|روح ل|ادخل علي)\s+(?:متصفح\s+)?"# + NSRegularExpression.escapedPattern(for: normAlias) + conj + #"\s*"#
+                if let r = workingNorm.range(of: openPrefix, options: .regularExpression) {
+                    browser = entry.browser
+                    let prefixCount = workingNorm.distance(from: workingNorm.startIndex, to: r.upperBound)
+                    // Slice original string safely by splitting on the same word boundary
+                    if prefixCount < workingNorm.count {
+                        let remainderNorm = String(workingNorm[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        // Also drop equivalent leading tokens from `working`
+                        let origConj = #"(?:\s*(?:و(?:\s+|(?=ابحث|أبحث|إبحث|تبحث|دور|تدور|فتش|افتح|أفتح|تفتح|شغل|تشغل|روح|تروح|ادخل|أدخل|سيرش|اعمل|أعمل|هات))|ثم\s+|[,،]\s*))?"#
+                        let origPattern = #"^(?:افتح|أفتح|تفتح|افتحلي|تفتحلي|افتح\s+لي|تفتح\s+لي|شغل|تشغل|روح\s+عل[ىي]|روح\s+ل|ادخل\s+عل[ىي])\s+(?:متصفح\s+)?\S+(?:\s+\S+)?"# + origConj + #"\s*"#
+                        if alias.contains(" "), let orng = working.range(of: origPattern, options: .regularExpression) {
+                            working = String(working[orng.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        } else {
+                            let singlePattern = #"^(?:افتح|أفتح|تفتح|افتحلي|تفتحلي|افتح\s+لي|تفتح\s+لي|شغل|تشغل|روح\s+عل[ىي]|روح\s+ل|ادخل\s+عل[ىي])\s+(?:متصفح\s+)?\S+"# + origConj + #"\s*"#
+                            if let orng = working.range(of: singlePattern, options: .regularExpression) {
+                                working = String(working[orng.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                            } else {
+                                working = remainderNorm
+                            }
+                        }
+                        workingNorm = normalizeArabicForMatch(working)
+                    } else {
+                        // Pure "افتح كروم" with nothing after
+                        return AgentStep(thought: "Opening \(entry.browser.capitalized)", action: .openApp(name: entry.browser))
+                    }
+                    break
+                }
+                // Match trailing "في كروم" / "على كروم"
+                let trailPattern = #"\s+(?:في|علي|ب|باستخدام)\s+"# + NSRegularExpression.escapedPattern(for: normAlias) + #"$"#
+                if let r = workingNorm.range(of: trailPattern, options: .regularExpression) {
+                    browser = entry.browser
+                    let keepWords = workingNorm[..<r.lowerBound].split(separator: " ").count
+                    let origWords = working.split(separator: " ")
+                    if keepWords > 0 && keepWords <= origWords.count {
+                        working = origWords.prefix(keepWords).joined(separator: " ")
+                        workingNorm = normalizeArabicForMatch(working)
+                    }
+                    break
+                }
+            }
+        }
+
+        // Helper to extract query from the original Arabic text after matching a search verb prefix
+        func extractOriginalQuery(afterNormRange range: Range<String.Index>, in original: String, normStr: String) -> String {
+            let prefixWords = normStr[..<range.upperBound].split(whereSeparator: \.isWhitespace).count
+            let origWords = original.split(whereSeparator: \.isWhitespace)
+            let rawQuery: String
+            if prefixWords > 0 && prefixWords < origWords.count {
+                rawQuery = origWords.dropFirst(prefixWords).joined(separator: " ")
+            } else {
+                rawQuery = String(normStr[range.upperBound...])
+            }
+            return rawQuery.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r.,!?؟،؛\"'“”"))
+        }
+
+        // 1. Arabic site-specific search: "افتح يوتيوب وابحث عن ..." / "ابحث في يوتيوب عن ..." / "دور على ... في يوتيوب"
+        for site in arabicSearchSites {
+            for alias in site.names {
+                let normAlias = normalizeArabicForMatch(alias)
+                let esc = NSRegularExpression.escapedPattern(for: normAlias)
+                let prefixPatterns = [
+                    #"^(?:افتح|تفتح|افتحلي|تفتحلي|افتح لي|تفتح لي|شغل|تشغل|روح علي|ادخل علي)\s+(?:موقع\s+)?"# + esc + #"\s*(?:و|ثم)?\s*(?:ابحث|تبحث|ابحثلي|ابحث لي|دور|تدور|دورلي|دور لي|فتش|هات|هاتلي|شغل|شغلي|اعرض)(?:\s+(?:عن|علي|في))?\s+"#,
+                    #"^(?:ابحث|تبحث|ابحثلي|ابحث لي|دور|تدور|دورلي|دور لي|فتش)\s+(?:في|علي)\s+"# + esc + #"(?:\s+(?:عن|علي))?\s+"#
+                ]
+                for pat in prefixPatterns {
+                    if let r = workingNorm.range(of: pat, options: .regularExpression) {
+                        let query = extractOriginalQuery(afterNormRange: r, in: working, normStr: workingNorm)
+                        if !query.isEmpty, let url = searchURL(template: site.template, query: query) {
+                            return AgentStep(thought: "Searching \(site.display) for “\(query)”",
+                                             action: .openURL(url: url, browser: browser))
+                        }
+                    }
+                }
+                let suffixPattern = #"\s+(?:في|علي)\s+"# + esc + #"$"#
+                if let sr = workingNorm.range(of: suffixPattern, options: .regularExpression) {
+                    let headNorm = String(workingNorm[..<sr.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let headWords = headNorm.split(whereSeparator: \.isWhitespace).count
+                    let origWords = working.split(whereSeparator: \.isWhitespace)
+                    let headOrig = headWords <= origWords.count ? origWords.prefix(headWords).joined(separator: " ") : headNorm
+                    let verbPat = #"^(?:ابحث|ابحثلي|ابحث لي|دور|دورلي|دور لي|فتش|هات|هاتلي|شغل|شغلي)\s*(?:عن|علي)?\s+"#
+                    if let vr = headNorm.range(of: verbPat, options: .regularExpression) {
+                        let query = extractOriginalQuery(afterNormRange: vr, in: headOrig, normStr: headNorm)
+                        if !query.isEmpty, let url = searchURL(template: site.template, query: query) {
+                            return AgentStep(thought: "Searching \(site.display) for “\(query)”",
+                                             action: .openURL(url: url, browser: browser))
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Generic Arabic/Egyptian search: "ابحث عن ..." / "وابحث عن ..." / "دور على ..." / "دورلي على ..." / "فتش عن ..."
+        let genericArabicSearch = #"^(?:و\s*)?(?:ابحث|تبحث|ابحثلي|ابحث لي|دور|تدور|دورلي|دور لي|فتش|سيرش|اعمل سيرش|اعمل بحث)(?:\s+(?:عن|علي|في))?\s+"#
+        if let r = workingNorm.range(of: genericArabicSearch, options: .regularExpression) {
+            let query = extractOriginalQuery(afterNormRange: r, in: working, normStr: workingNorm)
+            if !query.isEmpty, let url = searchURL(template: "https://www.google.com/search?q=%@", query: query) {
+                return AgentStep(thought: "Searching Google for “\(query)”",
+                                 action: .openURL(url: url, browser: browser))
+            }
+        }
+
+        // 3. Direct Arabic open site: "افتح يوتيوب", "افتح جوجل", "افتح جيميل"
+        let openOnlyPat = #"^(?:افتح|تفتح|افتحلي|تفتحلي|افتح لي|تفتح لي|شغل|تشغل|روح علي|ادخل علي)\s+(?:موقع\s+)?(.+)$"#
+        if let regex = try? NSRegularExpression(pattern: openOnlyPat),
+           let match = regex.firstMatch(in: workingNorm, range: NSRange(workingNorm.startIndex..., in: workingNorm)),
+           let targetRange = Range(match.range(at: 1), in: workingNorm) {
+            let target = String(workingNorm[targetRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            for (k, site) in arabicDirectSites where normalizeArabicForMatch(k) == target {
+                if let url = URL(string: site.url) {
+                    return AgentStep(thought: "Opening \(site.display)", action: .openURL(url: url, browser: browser))
+                }
+            }
+            for entry in arabicBrowserAliases where entry.names.contains(where: { normalizeArabicForMatch($0) == target }) {
+                return AgentStep(thought: "Opening \(entry.browser.capitalized)", action: .openApp(name: entry.browser))
+            }
+        }
+
+        return nil
+    }
+
     static func parse(_ raw: String,
                       preferredBrowser: String = "chrome",
                       hasInstalledApp: (String) -> Bool = { AgentExecutor.findInstalledApp(named: $0) != nil }) -> AgentStep? {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.count <= 300, !text.contains(where: \.isNewline) else { return nil }
-        while let last = text.last, [".", "!", "?"].contains(last) { text.removeLast() }
+        while let last = text.last, [".", "!", "?", "؟", "،"].contains(last) { text.removeLast() }
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let arabicStep = parseArabicFastPath(text, preferredBrowser: preferredBrowser) {
+            return arabicStep
+        }
         // Strip natural conversational lead-ins ("Hey Anees, I need you to ...").
         let leadIn = #"(?i)^(?:(?:hey\s+anees|anees|okay|ok|now)[,\s]+)*(?:(?:please|police)[,\s]+)*(?:(?:i\s+(?:need|want)\s+you\s+to|can\s+you|could\s+you|would\s+you)\s+)*(?:(?:please|police)\s+)*"#
         if let range = text.range(of: leadIn, options: .regularExpression), !range.isEmpty {
@@ -1331,6 +1541,7 @@ enum AgentPromptBuilder {
         }
         lines.append("""
             Return ONLY ONE compact JSON object starting with { and ending with } (0-1000 top-left grid). No prose or explanations.
+            CRITICAL: Once the requested search, URL, or task is already open or completed in Done, IMMEDIATELY return {"action":"done","summary":"..."}. NEVER call open_url twice for the same website/search or open duplicate tabs.
             If the requested app is not active yet, call open_app first. Prefer direct search URLs in open_url:
             {"action":"open_app","app":"draw.io"}
             {"action":"open_url","url":"https://...","app":"chrome"}

@@ -1269,6 +1269,87 @@ extension VoiceSessionTests {
         XCTAssertTrue(prompt.contains("Use Safari as my default browser"))
     }
 
+    func testArabicEgyptianSearchFastPathAndAntiLoopDuplicateTabGuard() async throws {
+        // 1. Egyptian & MSA Arabic search commands resolve deterministically in one step
+        let amr = try XCTUnwrap(AgentFastPath.parse("افتح كروم وابحث عن اغاني لعمرو دياب"))
+        if case .openURL(let url, let browser) = amr.action {
+            XCTAssertEqual(browser, "chrome")
+            XCTAssertEqual(url.host, "www.google.com")
+            let decoded = url.absoluteString.removingPercentEncoding ?? ""
+            XCTAssertTrue(decoded.contains("اغاني لعمرو دياب"), decoded)
+        } else {
+            XCTFail("Expected Google search openURL in Chrome, got \(amr.action)")
+        }
+
+        let ytEgyptian = try XCTUnwrap(AgentFastPath.parse("يا أنيس ممكن تفتح يوتيوب ودور على اغاني عمرو دياب"))
+        if case .openURL(let url, _) = ytEgyptian.action {
+            XCTAssertEqual(url.host, "www.youtube.com")
+            let decoded = url.absoluteString.removingPercentEncoding ?? ""
+            XCTAssertTrue(decoded.contains("اغاني عمرو دياب"), decoded)
+        } else {
+            XCTFail("Expected YouTube search openURL, got \(ytEgyptian.action)")
+        }
+
+        let safariSearch = try XCTUnwrap(AgentFastPath.parse("دور على طقس القاهرة في سفاري"))
+        if case .openURL(let url, let browser) = safariSearch.action {
+            XCTAssertEqual(browser, "safari")
+            XCTAssertEqual(url.host, "www.google.com")
+        } else {
+            XCTFail("Expected Google search in Safari, got \(safariSearch.action)")
+        }
+
+        // 2. validateURL safely encodes UTF-8 Arabic queries and spaces instead of failing
+        let arabicURL = try XCTUnwrap(AgentStep.validateURL("https://www.google.com/search?q=اغاني عمرو دياب"))
+        XCTAssertEqual(arabicURL.host, "www.google.com")
+
+        // 3. Anti-loop guard: even when an LLM keeps returning open_url tabs in a loop,
+        // VoiceSession stops after opening the first search tab instead of spawning duplicates.
+        final class LoopingSearchProvider: NSObject, AneesVoiceProvider {
+            var calls = 0
+            func unavailableReason(_ model: String, mode: String) -> String? { nil }
+            func generate(_ text: String, model: String, mode: String, prior: Data,
+                          update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                calls += 1
+                let queries = ["اغاني+عمر+ديب", "عمر_ديب", "Omar+Deeb"]
+                let q = queries[min(calls - 1, queries.count - 1)]
+                update("{\"action\":\"open_url\",\"url\":\"https://www.google.com/search?q=\(q)\",\"app\":\"chrome\"}")
+                done(Data([1]), nil)
+            }
+            func generateLiveAgent(_ text: String, model: String, mode: String, stamp: String, ocr: String,
+                                   update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                generate(text, model: model, mode: mode, prior: Data(), update: update, done: done)
+            }
+            func cancelGeneration() {}
+        }
+
+        let image = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
+            NSColor.white.setFill(); rect.fill(); return true
+        }
+        let cg = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let provider = LoopingSearchProvider()
+        let session = VoiceSession(provider: provider, model: "qwen.q4", mode: "Hybrid", close: {})
+        session.muted = true
+        session.startLiveStream = { desk in
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: cg))
+        }
+        var executedURLs: [URL] = []
+        session.executeAgentAction = { action, _, _ in
+            if case .openURL(let url, _) = action { executedURLs.append(url) }
+            return action.title
+        }
+        session.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        try await Task.sleep(for: .milliseconds(60))
+        // Use a phrasing that bypasses fast-path so the LLM loop itself is exercised.
+        session.submitDesktopText("Help me find Amr Diab songs on Google right now")
+        for _ in 0..<40 where session.phase != .idle {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertEqual(executedURLs.count, 1, "Should open only 1 search tab and stop immediately")
+        XCTAssertEqual(provider.calls, 1)
+        XCTAssertEqual(session.lastActionOutcome?.tag, "Verified")
+        session.end()
+    }
+
     func testVoiceTelemetryMetricsJSONLPersistenceAndEndToEndTurnCorrelation() async throws {
         // 1. Isolated JSONL file sink + p50/p95 stats + metadata sanitization
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("anees-telemetry-\(UUID().uuidString)", isDirectory: true)
