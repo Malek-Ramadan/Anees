@@ -1,4 +1,4 @@
-#include "chat.h"
+#include "openai-server.h"
 #include <sstream>
 using namespace q4;
 
@@ -8,7 +8,9 @@ static int app(int argc,char **argv) {
     o.seed=std::random_device{}();
     unsigned eval=0;
     string input;
-    bool once=false,finalOnly=false;
+    bool once=false,finalOnly=false,serve=false;
+    openai::ServerConfig serverCfg;
+    string apiKeyPath;
     for(int i=1;i<argc;i++){
         string a=argv[i];
         auto arg=[&]() -> string {
@@ -26,10 +28,13 @@ static int app(int argc,char **argv) {
             std::cerr<<d.dev.name.UTF8String<<" "<<d.pipeline.size()<<" Metal kernels\n";
             return 0;
         } else if(a=="--help" || a=="-h") {
-            std::cout<<argv[0]<<" [--think] [--think-budget N] [--no-spare] [--ctx 32768] [--tokens N] [--seed N] [--greedy] [--prompt TEXT | --stdin]\n"
+            std::cout<<argv[0]<<" [--think] [--think-budget N] [--no-spare] [--ctx 32768] [--tokens N] [--seed N] [--greedy] [--prompt TEXT | --stdin | --serve]\n"
                 <<"--quant iq2|iq3|q4_k_m selects local weights (default "<<quantName(defaultQuant)<<"). IQ2 uses IQ2_XS and IQ3_XXS experts.\n"
                 <<"--load hybrid|core|full streams from SSD (default), preloads all except Engram, or preloads everything. All use Metal.\n"
                 <<"--final-only returns just the answer for a single --prompt or --stdin request.\n"
+                <<"--serve starts a local OpenAI-compatible HTTP API on 127.0.0.1 (for VS Code agents like Cline).\n"
+                <<"--port N sets the --serve TCP port (default 8083). --api-key-file PATH requires Bearer/x-api-key auth.\n"
+                <<"--model-name NAME sets the model ID reported by /v1/models (default qwen4-35b-a3b).\n"
                 <<"Replies can use the remaining context. --tokens sets a smaller per-reply limit including reasoning.\n"
                 <<"--think-budget enables Think and caps reasoning (default 2048). The answer always gets at least as much room as reasoning.\n"
                 <<"Testing options: --draft 0..7 --no-lookup --batch 1..8 --full-draft --eval 1..8 --check\n";
@@ -61,10 +66,20 @@ static int app(int argc,char **argv) {
         else if(a=="--eval") eval=num(1,8);
         else if(a=="--stdin") {std::ostringstream text;text<<std::cin.rdbuf();input=text.str();once=true;}
         else if(a=="--prompt") {input=arg();once=true;}
+        else if(a=="--serve") serve=true;
+        else if(a=="--port") serverCfg.port=uint16_t(num(1,65535));
+        else if(a=="--api-key-file") apiKeyPath=arg();
+        else if(a=="--model-name") {serverCfg.modelName=arg(); if(serverCfg.modelName.empty()) throw runtime_error("--model-name cannot be empty");}
         else throw runtime_error("Unknown option "+a);
     }
-    if(finalOnly && (!once || eval)) throw runtime_error("--final-only requires --stdin or --prompt");
-    if(finalOnly) o.timings=false;
+    if(finalOnly && (!once || eval || serve)) throw runtime_error("--final-only requires --stdin or --prompt");
+    if(serve && (once || eval)) throw runtime_error("--serve cannot be combined with --prompt, --stdin or --eval");
+    if(!apiKeyPath.empty()){
+        if(!serve) throw runtime_error("--api-key-file requires --serve");
+        serverCfg.apiKey=openai::readApiKeyFile(apiKeyPath);
+    }
+    if(finalOnly || serve) o.timings=false;
+    if(serve) o.keepWarm=true;
     config.verifyFiles(!eval && o.draft);
     Engine::checkPreload(config,!eval && o.draft);
     if(eval){
@@ -78,6 +93,10 @@ static int app(int argc,char **argv) {
     Session session(engine,tokenizer,o);
     std::cerr<<"Qwen4 "<<quantName(config.quant)<<" on "<<engine.gpu.dev.name.UTF8String<<" | "<<o.ctx<<" tokens | "
              <<(config.streamed()?"SSD streaming":modeName(config.mode))<<" | ready in "<<now()-begin<<" s\n";
+    if(serve){
+        openai::OpenAIServer server(session,serverCfg,o);
+        return server.run();
+    }
     if(finalOnly){
         FinalAnswer answer(o.thinking);
         session.emit=[&](int token,const string &piece){answer.accept(token,piece);};

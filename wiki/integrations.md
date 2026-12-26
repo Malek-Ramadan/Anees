@@ -4,7 +4,7 @@
 
 For questions about Anees itself, use the Mac app. The app combines its local wiki with a chat interface, optional saved memories, file attachments, web retrieval and conversation history. The native terminal tools run the Qwen4 engine directly. The Muse selector is in the Mac apps. They have their own in-process conversation and do not load the app’s wiki, settings or saved chats.
 
-The native Model Context Protocol (MCP) connector lets a coding assistant ask the IQ3 engine for a second opinion. It runs over standard input and output. The optional llama.cpp launchers provide a separate browser interface, HTTP APIs and other terminal experiments. Anees works without starting any of those servers.
+The native Model Context Protocol (MCP) connector lets a coding assistant ask the IQ3 engine for a second opinion. It runs over standard input and output. The native `--serve` mode (`./server-native.sh`) exposes the custom Metal Qwen4 engine over a loopback-only OpenAI-compatible HTTP API for VS Code coding agents such as Cline. The optional llama.cpp launchers provide a separate browser interface, HTTP APIs and other terminal experiments. Anees works without starting any of those servers.
 
 ## Starting a terminal chat
 
@@ -33,8 +33,19 @@ Diagnostics still go to standard error. With `--final-only`, a context error ret
 - `--think` enables reasoning with a default budget of 2,048 tokens. `--think-budget N` enables it and sets a different cap. The model reserves a closing marker and at least as much room for the answer as for reasoning.
 - `--seed N` fixes the sampling seed. `--greedy` selects the highest scoring token.
 - `--quant iq2`, `--quant iq3` or `--quant q4_k_m` selects a validated, installed layout. `--load hybrid` streams weights. `--load core` preloads all except Engram and `--load full` includes Engram too. All use Metal. For example, try `./qwen-4bit.sh --quant iq2 --load hybrid --prompt "Explain a rainbow."`
+- `--serve` starts the loopback-only OpenAI-compatible HTTP API on `127.0.0.1` (`--port N`, default `8083`), with optional `--api-key-file PATH` and `--model-name NAME` (default `qwen4-35b-a3b`).
 - `--eval` writes the selected format’s report to `build-native/q4/native.tsv` for Q4_K_M, `build-native/native.tsv` for IQ3 or `build-native/iq2/native.tsv` for IQ2. It requires `build-native/reference.tsv`.
 - `--no-spare` disables the optional Hybrid cache for the selected quantization. `--draft 0` disables prediction-head proposals. Use `--no-lookup` as well to disable proposed continuations copied from earlier tokens.
+
+## Using the native OpenAI API in VS Code and Cline
+
+`./server-native.sh` runs the custom native Metal Qwen4 engine (`build-native/qwen` for IQ3 by default, or `build-native/q4/qwen` with `--q4`) as a local OpenAI-compatible server on `http://127.0.0.1:8083/v1`. It accepts `--quant`, `--load`, `--think`, `--think-budget`, `--ctx`, `--port`, `--model-name` and `--no-auth`, binds only to `127.0.0.1`, and protects `/v1` routes with the owner-only `server-api-key` file via `Authorization: Bearer` or `x-api-key`.
+
+```bash
+./server-native.sh
+```
+
+In VS Code extensions such as Cline, Roo Code or Continue, choose **OpenAI Compatible**, set the Base URL to `http://127.0.0.1:8083/v1`, Model ID to `qwen4-35b-a3b`, Context Window to `32768`, and paste the key from `server-api-key` (`pbcopy < server-api-key`). The server (`native/openai-server.h`) implements `/health`, `/v1/models` and streaming or non-streaming `/v1/chat/completions`, including usage reporting, `reasoning_content`, stop sequences, client-disconnect cancellation, Qwen4 native tool calling (`<tool_call>`), and automatic KV/GDN prefix reuse across consecutive agent turns while keeping weights warm. All inference stays on this Mac and request bodies are not logged or added to Anees chat history.
 
 ## Opening a Mac draft from Terminal
 

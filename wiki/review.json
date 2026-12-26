@@ -35,10 +35,10 @@
     }
   },
   "engine": {
-    "chapter": "c56a655210da1a5d79ab58b23448ab53afe257876726aa14bbdf42fcd8527f14",
+    "chapter": "28f6600f3f3fafe9d39c3dfd074d51d2049a9db10226de7b0ab80fb098dd60a1",
     "sources": {
       "native/attention.metal": "cd85ce04658b7d1f25b6ff6776221ad190b5538e724e20ccbdcc2fe960c7af13",
-      "native/chat.h": "da3b4c2a86b9d0f75c18c34a971c09eaae1c6a37e7b6c5c865780dc687403e74",
+      "native/chat.h": "daf826bbb4ec6254d9baa35d3ff21d81902130803410874fe06fa4d5cc3e38c5",
       "native/engine.h": "6e11a1f8f9c5c98d6a1c132b457240b10a9fd309ca95a279ef4169c341184388",
       "native/eval.h": "546cc196bf460e161e01795260fafa69cd4e929ca19a47dec2757ac759cb9b37",
       "native/experts.h": "92c3ab3c3fbe4443d2fa341ec74f756572ca19faf81a7c8980e48e19fae73661",
@@ -64,7 +64,7 @@
       "native/test-resume.mm": "03fcc6bfd113501af566e44e7a2de119f65e243b225e2357e6f5f8b8248beb53",
       "native/test-ring.mm": "6577ff8e8e2c7caaac7185ef94f98fe531d74b33646eab3cf9186062333b1739",
       "native/test-tokenizer.mm": "1234ef3418415191bead39c92833b6fc03bb52ae4fa305c050d62e65aaf5c5fb",
-      "native/tokenizer.h": "d0199bfe76882e21fe1f0f8cdfab0ee806f07f90ef2a2691badac1041f7b1980"
+      "native/tokenizer.h": "3876c9ac1cc66bbe83ab425008a7419ef437f56dd79187464cc40052fe8f1850"
     }
   },
   "guide": {
@@ -111,7 +111,8 @@
     }
   },
   "integrations": {
-    "chapter": "8ead79763669073052d197e4d0902a08e1ffbbace37f440c6bbe51f3e4015a91",
+    "chapter": "f5384378301efe7709a6627b2df85912721aba84a87d381fa6a17792ec5a2ff8",
+    "review": "Fixed macOS Bash 3.2 empty-array expansion in server-native.sh.",
     "sources": {
       "chat-fast.sh": "e4c9e9ab0fe6ace3e165eac778b14b251f9e0365e4d2ddfde6bf77d873e172eb",
       "chat.sh": "d2b64bb1a8acd0d373ed7efc47a7e8c2f1289c8959f25189c9839c8862a16526",
@@ -121,12 +122,15 @@
       "mcp/qwen_native_mcp.py": "550b2e79fb1e4e6b636ab6bb0754edfaae7d94a54bb8dceb49531d6e0b79c17a",
       "mcp/test_claude.py": "12681986156c75ff29d6ccfabb38965fd57769fe1c8698e8fdea4a2a5697b407",
       "mcp/test_codex.py": "27b7897b6f811db8692a9d0fbf1c6c61ee7a78d889bd862ec269bb92ed04fb0e",
-      "native/main.mm": "f81b6301b889b34d2f59d9f13c3458e6bdeee33a11d94af52fa9df3578fe2562",
+      "native/main.mm": "cd95d4ea811f0914e1e93bd2b0a8a043824cdaba8954bf4079b9cc31da59bde8",
+      "native/openai-server.h": "f0c71dc47522f7ca708cf056e1508fcdfe41e3b8d7322cd6b2d1332d8f629876",
+      "native/test-openai-server.mm": "cd01fbe02dbb71bea893714f9f6482f05c81a0393bf755e842876691a4788fad",
       "qwen-4bit.sh": "58455c5f7e3c9809e903d7ba635aba984a2b8b53ae3762af6ecee4e1275536ab",
       "qwen-m4.sh": "4f69d6213b356244bb99beaab935e758ffbaf6c24b636a2fd4b9123709f13388",
       "qwen-native.sh": "0f553fe0be4f878c9d1d2dd39525021886daa2971874d6131ad057db53879c0a",
       "server-claude.sh": "c9cc423067f2f5b12949fd1db0f68a1b73eff4c914c956a9020f2b0a711958a9",
       "server-fast.sh": "1866a7421b90226448cfe4b4bb85c77db42b2866a9b7f5b1d93ffcd24755d18f",
+      "server-native.sh": "8d3e681e9a67d365654a3ecea9c2e43f3e104a33aea498601d7c368dbf963479",
       "server.sh": "7d20bde0a5c42915e01d7d2a002e524b18afab23b5745b7cd90445f6c20d4ea3",
       "tools/print-api-key.sh": "005aeeb2845c8f6a374c19419cbeaeb208b8ff7298e77e33410d1f8431f3391a",
       "use-local-model.sh": "c8482a287f0994accfb623c34cbcc2c379f7da6be159831b30cb9e8dfe0edb5c"
@@ -134,11 +138,12 @@
   },
   "maintenance": {
     "chapter": "0cfde7deac09e347d1ce0dbe5efa9ae13da727dad19a10ea8c5f9491b57373b8",
+    "review": "Mapped native OpenAI server sources to the integrations chapter.",
     "sources": {
       "native/anees-wiki.h": "15494a282ffc2ddecaebb9c73406c5479ccf7242b85422a03f97ba56239b42b0",
       "native/test-wiki.h": "fe4e177e57b7c9a111be5ea3f47096bd53e2838ae3df9abf47e5551cc21193b0",
       "native/wiki-panel.h": "0b89e674be2563d3cad850cfb4f996565fb4f57bbfd808b0627a4d8ed913b9e9",
-      "tools/anees_wiki.py": "c17110b3dcb3b1a168b8a7ec2fa324dd84fce150a92cb6b371cd5a5067ddf3f4",
+      "tools/anees_wiki.py": "e71ec6411c9f78f8d7afcf2bb6f73fa6c44fd41a3a7a7a0870112774761f9509",
       "tools/test_anees_wiki.py": "c3b32d5d275f588a5a79872c8d29aaceed9909fd6195a33cb98d3580f4c3ec56"
     }
   },

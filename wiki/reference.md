@@ -20,7 +20,7 @@ Invoke one flag at a time on the executable inside the app bundle. The live web 
 
 The native terminal executable accepts the following long options. Run `./qwen-4bit.sh --help` for argument syntax.
 
-`--batch`, `--check`, `--ctx`, `--draft`, `--eval`, `--final-only`, `--full-draft`, `--greedy`, `--help`, `--load`, `--no-lookup`, `--no-spare`, `--prompt`, `--quant`, `--seed`, `--stdin`, `--think`, `--think-budget`, `--tokens`.
+`--api-key-file`, `--batch`, `--check`, `--ctx`, `--draft`, `--eval`, `--final-only`, `--full-draft`, `--greedy`, `--help`, `--load`, `--model-name`, `--no-lookup`, `--no-spare`, `--port`, `--prompt`, `--quant`, `--seed`, `--serve`, `--stdin`, `--think`, `--think-budget`, `--tokens`.
 
 ## Source files for overview
 
@@ -206,11 +206,14 @@ Review `wiki/integrations.md` when these files change.
 - `mcp/test_claude.py`
 - `mcp/test_codex.py`
 - `native/main.mm`
+- `native/openai-server.h`
+- `native/test-openai-server.mm`
 - `qwen-4bit.sh`
 - `qwen-m4.sh`
 - `qwen-native.sh`
 - `server-claude.sh`
 - `server-fast.sh`
+- `server-native.sh`
 - `server.sh`
 - `tools/print-api-key.sh`
 - `use-local-model.sh`

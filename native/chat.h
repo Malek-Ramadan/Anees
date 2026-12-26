@@ -7,6 +7,7 @@ namespace q4 {
 struct Options {
     unsigned ctx=32768, limit=0, thinkBudget=ReplyBudget::defaultReasoning, draft=2, batch=8, seed=1, shortlist=65536;
     bool thinking=false, forbidThinking=false, keepWarm=false, greedy=false, lookup=true, timings=true, spare=true, adaptive=true;
+    float temperature=-1.f, topP=-1.f, presencePenalty=-1.f;
 };
 
 // Extra proposals cost an expert lookup and a verification row. Stop making
@@ -35,14 +36,15 @@ struct Sampler {
     std::mt19937 rng;
     Sampler(const Options &o):options(o),rng(o.seed){}
     int sample(float *v, const vector<int> &history, unsigned end) {
-        if(options.greedy) return best(v);
-        if(!options.thinking) {
+        if(options.greedy || options.temperature==0.f) return best(v);
+        const float penalty=options.presencePenalty>=0.f ? options.presencePenalty : (options.thinking ? 0.f : 1.5f);
+        if(penalty>0.f) {
             int previous[64],n=0;
             for(unsigned i=end>64?end-64:0;i<end;i++) {
                 int t=history[i];
                 if(std::find(previous,previous+n,t)==previous+n) {
                     previous[n++]=t;
-                    v[t]-=1.5f;
+                    v[t]-=penalty;
                 }
             }
         }
@@ -59,10 +61,12 @@ struct Sampler {
         }
         double p[K],sum=0;
         for(int j=0;j<K;j++) sum+=p[j]=exp(double(v[ids[j]]-v[ids[0]]));
+        const double topP=(options.topP>0.f && options.topP<=1.f) ? double(options.topP) : (options.thinking?.95:.8);
         double cdf=0;
         int k=0;
-        do { cdf+=p[k++]; } while(k<K && cdf<(options.thinking?.95:.8)*sum);
-        if(!options.thinking) for(int j=0;j<k;j++) p[j]=pow(p[j],1/.7);
+        do { cdf+=p[k++]; } while(k<K && cdf<topP*sum);
+        const double temp=options.temperature>0.f ? double(options.temperature) : (options.thinking?1.0:.7);
+        if(temp!=1.0) for(int j=0;j<k;j++) p[j]=pow(p[j],1.0/temp);
         return ids[std::discrete_distribution<int>(p,p+k)(rng)];
     }
 };
@@ -72,6 +76,7 @@ struct Cancelled {};
 struct ChatSession {
     std::function<void(int,const string&)> emit=[](int,const string &s){std::cout<<s<<std::flush;};
     std::function<bool()> cancelled=[] { return false; };
+    std::function<bool()> stopNow=[] { return false; };
     std::function<bool()> answerNow=[] {return false;};
     std::function<void(unsigned prompt,unsigned capacity,unsigned reasoning)> onBegin;
     std::function<void(unsigned done,unsigned total)> onPrefill;
@@ -203,6 +208,51 @@ struct Session : ChatSession {
         }
     }
 
+    // Run a pre-tokenized prompt (e.g. from the local OpenAI server). When the
+    // new prompt extends the exact accepted prefix in KV/GDN state, only the
+    // appended suffix is prefilled; otherwise state resets cleanly.
+    unsigned completeTokens(const vector<int> &promptTokens,const Options &requestOptions) {
+        if(promptTokens.empty()) throw runtime_error("Prompt is empty.");
+        const bool reuse=pos>0 && pos==tokens.size() && e.visuals.empty() &&
+                         promptTokens.size()>pos &&
+                         memcmp(promptTokens.data(),tokens.data(),pos*sizeof(int))==0;
+        if(!reuse) clear();
+        const unsigned cached=reuse ? pos : 0;
+        const auto before=tokens.size();
+        const unsigned cap=ReplyBudget::capacity(o.ctx,promptTokens.size(),requestOptions.limit);
+        const Options savedOptions=o;
+        o.limit=requestOptions.limit;
+        o.thinking=requestOptions.thinking;
+        o.forbidThinking=requestOptions.forbidThinking;
+        o.thinkBudget=requestOptions.thinkBudget;
+        o.greedy=requestOptions.greedy;
+        o.seed=requestOptions.seed;
+        o.temperature=requestOptions.temperature;
+        o.topP=requestOptions.topP;
+        o.presencePenalty=requestOptions.presencePenalty;
+        sampler.options=o;
+        sampler.rng.seed(o.seed);
+        vector<int> delta(promptTokens.begin()+before,promptTokens.end());
+        auto rollback=[&]{
+            tokens.resize(before);
+            e.clearKV();
+            pos=0;
+            last.fill(0);
+            pendingMtpCount=0;
+            o=savedOptions;
+            sampler.options=o;
+        };
+        try {
+            generate(delta,cap);
+            o=savedOptions;
+            sampler.options=o;
+            return cached;
+        } catch(...) {
+            rollback();
+            throw;
+        }
+    }
+
     void generate(const vector<int> &t,unsigned cap) {
         const unsigned prompt=unsigned(tokens.size()+t.size());
         ReplyBudget budget(o.thinking,cap,o.thinkBudget);
@@ -251,7 +301,7 @@ struct Session : ChatSession {
         while(!tok.stop(next)) {
             publish(next);
             tokens.push_back(next);
-            if(tokens.size()-prompt>=cap || cancelled()) break;
+            if(tokens.size()-prompt>=cap || cancelled() || stopNow()) break;
             if(o.spare && e.active->cache && e.config.quant!=Quant::Q4) e.active->cache->rebalance(passes==0);
             unsigned room=std::min(MaxBatch-1,prompt+cap-unsigned(tokens.size())-1);
             // Never evaluate a draft suffix past a scheduled phase change.
@@ -311,11 +361,12 @@ struct Session : ChatSession {
             ++passes;
             unsigned j=0;
             for(;j<=guesses;j++) {
-                if(cancelled()) break;
+                if(cancelled() || stopNow()) break;
                 next=choose(e.logits.data()+j*Vocab,pos+j+1);
                 if(tok.stop(next) || j==guesses || tokens[pos+j+1]!=next) break;
                 ++accepted;
                 publish(next);
+                if(stopNow()) { ++j; break; }
             }
             // Back off on low acceptance and probe again after 32 passes.
             if(mtp && guesses) {
@@ -332,9 +383,9 @@ struct Session : ChatSession {
                 }
             }
             tokens.resize(pos+1+j);
-            const bool moreTokens=!tok.stop(next) && (tokens.size()-prompt+1<cap) && !cancelled();
+            const bool moreTokens=!tok.stop(next) && (tokens.size()-prompt+1<cap) && !cancelled() && !stopNow();
             commit(1+j,mtp,moreTokens);
-            if(cancelled()) break;
+            if(cancelled() || stopNow()) break;
         }
         if(!cancelled()) flushMtp();
         double elapsed=now()-begin;

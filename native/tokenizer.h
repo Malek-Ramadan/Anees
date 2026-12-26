@@ -42,6 +42,7 @@ class Tokenizer {
     };
 
     static constexpr int normal = 248044, start = 248045, end = 248046;
+    static constexpr int toolCallStart = 248058, toolCallEnd = 248059;
     static constexpr int thinkStart = 248068, thinkEnd = 248069;
     struct Merge { int rank, token; };
     std::vector<std::string> pieces;
@@ -232,6 +233,11 @@ public:
     static bool startsThinking(int id) { return id==thinkStart; }
     static bool endsThinking(int id) { return id==thinkEnd; }
 
+    static constexpr int imStartToken() { return start; }
+    static constexpr int imEndToken() { return end; }
+    static constexpr int toolCallStartToken() { return toolCallStart; }
+    static constexpr int toolCallEndToken() { return toolCallEnd; }
+    static constexpr int thinkingStartToken() { return thinkStart; }
     static constexpr int thinkingEndToken() { return thinkEnd; }
     static constexpr std::array<int,5> stops={normal,end,248063,248064,248065};
     static bool stop(int id) {
