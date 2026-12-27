@@ -188,13 +188,12 @@ struct SpeechStream {
         Caption caption{*this,turn};
         auto params=SpeechModels::options();
         if(turn.language){
-            // 50 encoder frames per second. Keep padding for short commands
-            // without encoding all 30 seconds for a one-second utterance.
+            // Keep Whisper's native full 30-second encoder window (audio_ctx = 0).
+            // Truncating audio_ctx on large-v3-turbo distorts encoder positional
+            // embeddings, causing garbled words and duplicated phrases on short
+            // noisy utterances. Default temperature_inc (0.2) keeps entropy
+            // fallback active.
             params.language=turn.language;
-            params.audio_ctx=std::clamp(int((end-begin)/320+96),384,1500);
-            // Keep entropy fallback active so greedy decoding never locks into
-            // a phrase repetition loop (e.g. "Open Outlook, Open Outlook, ...").
-            params.temperature_inc=0.4f;
             if(turn.automatic){
                 if(strcmp(turn.language,"en")==0){
                     params.initial_prompt="Please help me with Outlook New Mail, From and To text boxes, Finder Desktop, Chrome, Safari, Excel, and GitHub Desktop.";

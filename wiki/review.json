@@ -170,14 +170,14 @@
     }
   },
   "voice": {
-    "chapter": "02e1f46db5071e93be62487359b378cbff8b1ab39b4ca921a8b62e4a81f42dcb",
+    "chapter": "00e71b24c930bd643f1275ec5f5b1659d5146d2519b5299ed73aea9ce24046e5",
     "sources": {
       "AneesVoice.xcodeproj/project.pbxproj": "dc77c64510146fe011bddbeba0cb99b4cb78288b93ab4567fdb466974bed4a17",
       "AneesVoice.xcodeproj/xcshareddata/xcschemes/AneesVoiceKit.xcscheme": "68f97bf5b6ef54a5b0ba8b09d9b2aee6faa985a7b7c84b3b7b2ec832a53b3dc1",
       "AneesVoice.xcodeproj/xcshareddata/xcschemes/AneesVoicePad.xcscheme": "d2760554f03f083c1f09b59c04420de5726afd46566be90ff1b85f6e8ad40877",
       "native/voice/mac-voice.h": "1f73a0b6ff5f35c556806199e658f78580167f21cfa5aedb533619f4dfa023aa",
       "native/voice/outlook.swift": "914d15b8c3a9881d79abaffb81e7ccad61fdc838073e2f17b0fd25dbfd06908f",
-      "native/voice/stream-speech.h": "08061d48429d30dc76880b7e7f810555015d3bf347acfe2bb4af9f215c2135dd",
+      "native/voice/stream-speech.h": "1de30e1e5533cd94c083506e642cb752e8b8e31b513b3b2ca5f7b0d4d75cf84e",
       "native/voice/test-stream-speech.py": "1b224aab3a3610600f72ded53f234edb9864e0ecc3fa6507d6217b4adf564af5",
       "native/voice/test-voice-pipe.sh": "4a56bd70c4b308d11e9992e308dbec2a08e5b0aa828bf04966fd72bf14a0ec1a",
       "native/voice/test-voice-pipe.swift": "5ae66486a7dc65dcf328a96d899ceac7a303354f610cf9d9bec28a8ec859c94d",
