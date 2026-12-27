@@ -104,9 +104,13 @@ Start the HTTPS gateway in paired mode using a rebuilt Mac Anees executable. Cho
 
 Configure the HTTPS gateway and choose OpenAI in Connect remote mode. Sending a message shares its text and recent cloud conversation with the gateway and the GPT-6.1 Terra Responses API. The Mac or qualified iPad can transcribe and speak locally. Screen sharing and action proposals are disabled in remote modes. The OpenAI key belongs on the gateway server. The app's gateway token stays in memory. API charges and provider retention rules apply. Live OpenAI audio and video are not enabled.
 
+## Optional Gemini API key mode
+
+In Connect remote mode, choose **Gemini** to enter a Gemini API key and choose a preset (`gemini-2.5-flash`, `gemini-2.5-pro`, `gemini-2.5-flash-lite`, `gemini-2.0-flash`) or custom Gemini model ID at runtime without running a separate gateway. Requests go directly over HTTPS to `generativelanguage.googleapis.com` using the `x-goog-api-key` header (never in the URL). The API key stays strictly in memory until you return to local mode or end the session, and is never written to disk or logs. You can switch Gemini models or update the key at runtime from the Voice window. Local microphone transcription (Dictate or Start conversation) and spoken replies work in Gemini mode; screen sharing, Live desktop and Mac actions remain disabled. API charges and Google's terms apply.
+
 ## Voice retention and interruption
 
-Voice conversations stay in memory and are cleared at session end. The app ends Voice on Mac sleep or user-session changes and when the iPad scene becomes inactive. Only one updated Mac edition can hold the voice lock. Voice never reads or writes the shared history or saved-memory store. Local audio, desktop frames and OCR are buffered in memory. Stop closes capture and clears the live frame and audio buffers. Spoken questions and answers remain visible until End session. Remote modes transmit only the approved text conversation. Stop cancels local playback and discards stale responses. A request already sent to a remote gateway may keep running until its server timeout.
+Voice conversations stay in memory and are cleared at session end. The app ends Voice on Mac sleep or user-session changes and when the iPad scene becomes inactive. Only one updated Mac edition can hold the voice lock. Voice never reads or writes the shared history or saved-memory store. Local audio, desktop frames and OCR are buffered in memory. Stop closes capture and clears the live frame and audio buffers. Spoken questions and answers remain visible until End session. Remote modes (Paired Mac, OpenAI gateway and direct Gemini API) transmit only the approved text conversation, and remote tokens or API keys are held only in memory. Stop cancels local playback and discards stale responses. A request already sent to a remote gateway or API may keep running until its timeout.
 
 ## Measure Voice and Co-Pilot latency
 

@@ -64,16 +64,33 @@ public struct VoiceView: View {
                 }
             }
             HStack {
-                if session.cloud != nil {
-                    Text(session.cloud?.route == .pairedMac ? "Hybrid · Mac inference" : "GPT-6.1 Terra").font(.subheadline.bold())
+                if let cloud = session.cloud {
+                    Text(cloud.displayModel).font(.subheadline.bold())
                     Spacer()
+                    if cloud.route == .gemini {
+                        Button("Change key / model…") { cloudSettings = true }
+                            .disabled(session.busy || session.handsFree || session.isEnded)
+                    }
                     Button("Return to local mode") { session.useLocal() }.disabled(session.busy || session.handsFree || session.isEnded)
                 } else {
                     Spacer()
                     Button("Connect remote mode…") { cloudSettings = true }.disabled(session.busy || session.handsFree || session.isEnded)
                 }
             }
-            if session.cloud == nil || session.cloud?.route == .pairedMac {
+            if let cloud = session.cloud, cloud.route == .gemini {
+                let currentModel = cloud.displayModel
+                let options = VoiceCloud.geminiModels.contains(currentModel)
+                    ? VoiceCloud.geminiModels
+                    : [currentModel] + VoiceCloud.geminiModels
+                Picker("Model", selection: Binding(
+                    get: { currentModel },
+                    set: { try? session.selectGeminiModel($0) }
+                )) {
+                    ForEach(options, id: \.self) { modelID in
+                        Text(modelID).tag(modelID)
+                    }
+                }.disabled(session.busy || session.handsFree || session.isEnded)
+            } else if session.cloud == nil || session.cloud?.route == .pairedMac {
             Picker("Model", selection: Binding(get: { session.selection }, set: { session.select($0) })) {
                 ForEach(VoiceModel.choices) { model in
                     Text("\(model.name) · \(model.format)").tag(model.id)
@@ -376,10 +393,48 @@ public struct VoiceView: View {
 private struct VoiceCloudSettings: View {
     @ObservedObject var session: VoiceSession
     @Environment(\.dismiss) private var dismiss
-    @State private var route: VoiceCloud.Route = .openAI
+    @State private var route: VoiceCloud.Route
     @State private var address = ""
     @State private var token = ""
+    @State private var geminiModelChoice: String
+    @State private var customGeminiModel: String
     @State private var error: String?
+
+    private static let customChoice = "__custom__"
+
+    init(session: VoiceSession) {
+        self.session = session
+        let active = session.cloud
+        _route = State(initialValue: active?.route ?? .gemini)
+        if let active, active.route == .gemini {
+            let current = active.displayModel
+            if VoiceCloud.geminiModels.contains(current) {
+                _geminiModelChoice = State(initialValue: current)
+                _customGeminiModel = State(initialValue: "")
+            } else {
+                _geminiModelChoice = State(initialValue: Self.customChoice)
+                _customGeminiModel = State(initialValue: current)
+            }
+        } else {
+            _geminiModelChoice = State(initialValue: VoiceCloud.defaultGeminiModel)
+            _customGeminiModel = State(initialValue: "")
+        }
+    }
+
+    private var selectedGeminiModel: String {
+        geminiModelChoice == Self.customChoice ? customGeminiModel : geminiModelChoice
+    }
+
+    private var descriptionText: String {
+        switch route {
+        case .openAI:
+            return "Configure your own trusted HTTPS gateway. Sending a message shares its text and recent cloud turns with the gateway and OpenAI. API charges may apply."
+        case .gemini:
+            return "Connect directly to Google’s Gemini API with your API key. Sending a message shares its text and recent remote turns with generativelanguage.googleapis.com. API charges and Google’s terms apply."
+        case .pairedMac:
+            return "Configure a trusted HTTPS gateway running on your Mac. Sending a message shares its text and recent paired turns with that Mac. Select the installed model and quantization afterward."
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -387,29 +442,54 @@ private struct VoiceCloudSettings: View {
             Picker("Execution", selection: $route) {
                 ForEach(VoiceCloud.Route.allCases) { Text($0.rawValue).tag($0) }
             }
-            Text(route == .openAI
-                 ? "Configure your own trusted HTTPS gateway. Sending a message shares its text and recent cloud turns with the gateway and OpenAI. API charges may apply."
-                 : "Configure a trusted HTTPS gateway running on your Mac. Sending a message shares its text and recent paired turns with that Mac. Select the installed model and quantization afterward.")
-                .font(.callout)
-            TextField("https://your-gateway.example:8443", text: $address)
-                .textFieldStyle(.roundedBorder)
-                .accessibilityLabel("Gateway HTTPS address")
-            SecureField("Gateway application token", text: $token).textFieldStyle(.roundedBorder)
-            Text("Use the gateway application token. OpenAI keys belong on the server. This app holds the token in memory until you leave remote mode.")
-                .font(.caption).foregroundStyle(.secondary)
+            .onChange(of: route) { _, _ in error = nil }
+            Text(descriptionText).font(.callout)
+            if route == .gemini {
+                Picker("Model", selection: $geminiModelChoice) {
+                    ForEach(VoiceCloud.geminiModels, id: \.self) { modelID in
+                        Text(modelID).tag(modelID)
+                    }
+                    Text("Custom…").tag(Self.customChoice)
+                }
+                if geminiModelChoice == Self.customChoice {
+                    TextField("Model ID (e.g. gemini-2.5-flash)", text: $customGeminiModel)
+                        .textFieldStyle(.roundedBorder)
+                        .accessibilityLabel("Custom Gemini model ID")
+                }
+                SecureField(session.cloud?.route == .gemini ? "New Gemini API key (leave blank to keep current)" : "Gemini API key", text: $token)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("Gemini API key")
+                Text("Your Gemini API key is held only in memory until you return to local mode or end the session. It is never written to disk or logs.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                TextField("https://your-gateway.example:8443", text: $address)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("Gateway HTTPS address")
+                SecureField("Gateway application token", text: $token).textFieldStyle(.roundedBorder)
+                Text("Use the gateway application token. OpenAI keys belong on the server. This app holds the token in memory until you leave remote mode.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if let error { Text(error).foregroundStyle(.red) }
             HStack {
                 Button("Cancel") { dismiss() }
                 Spacer()
                 Button("Use " + route.rawValue + " mode") {
                     do {
-                        try session.configureCloud(address: address, token: token, route: route)
+                        if route == .gemini {
+                            if session.cloud?.route == .gemini && token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                try session.selectGeminiModel(selectedGeminiModel)
+                            } else {
+                                try session.configureGemini(apiKey: token, model: selectedGeminiModel)
+                            }
+                        } else {
+                            try session.configureCloud(address: address, token: token, route: route)
+                        }
                         token = ""
                         dismiss()
                     } catch let failure { error = failure.localizedDescription }
                 }.buttonStyle(.borderedProminent)
             }
-        }.padding(22).frame(minWidth: 320, idealWidth: 420)
+        }.padding(22).frame(minWidth: 320, idealWidth: 440)
     }
 }
 

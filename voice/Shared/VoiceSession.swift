@@ -275,6 +275,24 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
         status = route == .openAI ? "OpenAI mode. Text and recent cloud turns are sent to the configured gateway." : "Paired Mac mode. Text and recent paired turns are sent to the selected Mac."
     }
 
+    func configureGemini(apiKey: String, model: String = VoiceCloud.defaultGeminiModel) throws {
+        guard !busy, !handsFree, !isEnded else { throw CloudFailure(message: "Stop the active turn first.") }
+        let newCloud = try VoiceCloud(geminiAPIKey: apiKey, model: model)
+        if cloud == nil { localSelection = selection; localMode = mode }
+        clearProviderContext()
+        cloud = newCloud
+        isDemo = false
+        status = "Gemini mode (\(newCloud.displayModel)). Text and recent remote turns are sent directly to Google’s Gemini API."
+    }
+
+    func selectGeminiModel(_ model: String) throws {
+        guard !busy, !handsFree, !isEnded, let current = cloud, current.route == .gemini else { return }
+        let updated = try current.withGeminiModel(model)
+        guard updated.displayModel != current.displayModel else { return }
+        cloud = updated
+        status = "Switched Gemini model to \(updated.displayModel)."
+    }
+
     func useLocal() {
         guard !busy, !handsFree, !isEnded else { return }
         clearProviderContext()

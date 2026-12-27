@@ -2179,3 +2179,93 @@ extension VoiceSessionTests {
 }
 #endif
 
+extension VoiceSessionTests {
+    func testGeminiRemoteConfigurationRequestAndParsing() throws {
+        // Key and model validation
+        XCTAssertThrowsError(try VoiceCloud(geminiAPIKey: "", model: "gemini-2.5-flash"))
+        XCTAssertThrowsError(try VoiceCloud(geminiAPIKey: "too-short", model: "gemini-2.5-flash"))
+        XCTAssertThrowsError(try VoiceCloud(geminiAPIKey: "AIzaSyExampleKeyWith Space12345", model: "gemini-2.5-flash"))
+        XCTAssertThrowsError(try VoiceCloud(geminiAPIKey: "AIzaSyExampleSyntheticKey12345678", model: "../evil"))
+        XCTAssertThrowsError(try VoiceCloud(geminiAPIKey: "AIzaSyExampleSyntheticKey12345678", model: "gemini-2.5-flash?key=1"))
+        XCTAssertThrowsError(try VoiceCloud(address: "https://generativelanguage.googleapis.com",
+                                            token: String(repeating: "a", count: 32), route: .gemini))
+
+        let cloud = try VoiceCloud(geminiAPIKey: "  AIzaSyExampleSyntheticKey12345678  ", model: "models/gemini-2.5-flash")
+        XCTAssertEqual(cloud.route, .gemini)
+        XCTAssertEqual(cloud.host, "generativelanguage.googleapis.com")
+        XCTAssertEqual(cloud.displayModel, "gemini-2.5-flash")
+
+        let switched = try cloud.withGeminiModel("gemini-2.5-pro")
+        XCTAssertEqual(switched.displayModel, "gemini-2.5-pro")
+
+        // Request format: key stays in header, never in URL; assistant maps to model
+        let request = try VoiceCloud.geminiRequest(
+            messages: [
+                CloudMessage(role: "user", content: "Hello"),
+                CloudMessage(role: "assistant", content: "Hi there!"),
+                CloudMessage(role: "user", content: "How are you?")
+            ],
+            model: "gemini-2.5-flash",
+            apiKey: "AIzaSyExampleSyntheticKey12345678"
+        )
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.url?.absoluteString,
+                       "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "x-goog-api-key"), "AIzaSyExampleSyntheticKey12345678")
+        XCTAssertFalse(request.url?.absoluteString.contains("AIzaSy") ?? true)
+        let bodyData = try XCTUnwrap(request.httpBody)
+        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        let contents = try XCTUnwrap(json["contents"] as? [[String: Any]])
+        XCTAssertEqual(contents.count, 3)
+        XCTAssertEqual(contents[0]["role"] as? String, "user")
+        XCTAssertEqual(contents[1]["role"] as? String, "model")
+        XCTAssertEqual(contents[2]["role"] as? String, "user")
+
+        // Reply parsing: skips internal thought parts and joins answer text
+        let thoughtAndAnswer = Data("""
+        {
+          "candidates": [{
+            "content": {
+              "parts": [
+                {"text": "Internal reasoning", "thought": true},
+                {"text": "Hello from "},
+                {"text": "Gemini!"}
+              ]
+            },
+            "finishReason": "STOP"
+          }]
+        }
+        """.utf8)
+        XCTAssertEqual(try VoiceCloud.parseGeminiReply(thoughtAndAnswer), "Hello from Gemini!")
+
+        let blocked = Data("""
+        {"promptFeedback": {"blockReason": "SAFETY"}}
+        """.utf8)
+        XCTAssertThrowsError(try VoiceCloud.parseGeminiReply(blocked))
+
+        let emptyReply = Data("""
+        {"candidates": [{"content": {"parts": [{"text": "Thinking only", "thought": true}]}}]}
+        """.utf8)
+        XCTAssertThrowsError(try VoiceCloud.parseGeminiReply(emptyReply))
+
+        // Error redaction strips any accidental echo of the API key
+        let secret = "AIzaSyExampleSyntheticKey12345678"
+        let errBody = Data(#"{"error":{"message":"API key \#(secret) not valid."}}"#.utf8)
+        let parsedErr = try XCTUnwrap(VoiceCloud.parseGeminiErrorMessage(errBody, redacting: secret))
+        XCTAssertFalse(parsedErr.contains(secret))
+        XCTAssertTrue(parsedErr.contains("[redacted]"))
+
+        // Session lifecycle: runtime configure, model switch, desktop disabled, return to local
+        let session = VoiceSession()
+        try session.configureGemini(apiKey: secret, model: "gemini-2.5-flash")
+        XCTAssertEqual(session.cloud?.route, .gemini)
+        XCTAssertEqual(session.cloud?.displayModel, "gemini-2.5-flash")
+        XCTAssertFalse(session.isDemo)
+        try session.selectGeminiModel("gemini-2.5-pro")
+        XCTAssertEqual(session.cloud?.displayModel, "gemini-2.5-pro")
+        session.useLocal()
+        XCTAssertNil(session.cloud)
+        XCTAssertTrue(session.isDemo)
+        session.end()
+    }
+}
