@@ -1205,8 +1205,10 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             } else if stepNum > 1, let ordinalIntent = parsedOrdinalIntent {
                                 directResolvedStep = ordinalIntent.resolve(in: combinedLabels)
                             }
-                            let needsOcrEnrichment = directResolvedStep == nil &&
-                                (combinedLabels.count < 8 || !DesktopAccessibility.hasGoalMatch(labels: combinedLabels, goal: uiSearchGoal))
+                            let needsOcrEnrichment = directResolvedStep == nil && (
+                                combinedLabels.count < 10 ||
+                                (parsedClickIntent != nil && !DesktopAccessibility.hasGoalMatch(labels: combinedLabels, goal: uiSearchGoal))
+                            )
                             if needsOcrEnrichment {
                                 let ocrLabels = await desk.ocrLabels(for: reservedEvidence.frame)
                                 guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else {
