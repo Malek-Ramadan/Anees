@@ -1595,6 +1595,10 @@ extension VoiceSessionTests {
 
         // 7. Short misheard words like "Open auto" never falsely launch Automator, and copy/paste prompts include hotkey sequence.
         XCTAssertNil(AgentFastPath.parse("Open auto"))
+        let copyPrompt = AgentPromptBuilder.prompt(goal: "Copy the email from From field and paste it into To field",
+                                                   frontApp: "Microsoft Outlook", step: 1, maxSteps: 10, history: [])
+        XCTAssertTrue(copyPrompt.contains(#"["command","c"]"#))
+        XCTAssertTrue(copyPrompt.contains(#"["command","v"]"#))
     }
 }
 #endif

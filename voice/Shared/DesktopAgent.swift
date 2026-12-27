@@ -1821,6 +1821,10 @@ enum AgentPromptBuilder {
                 """)
             return lines.joined(separator: "\n")
         }
+        let goalLower = goal.lowercased()
+        if goalLower.contains("copy") || goalLower.contains("paste") || goal.contains("انسخ") || goal.contains("الصق") {
+            lines.append("Copy/paste sequence: click source -> hotkey [\"command\",\"a\"] -> hotkey [\"command\",\"c\"] -> click target -> hotkey [\"command\",\"v\"].")
+        }
         lines.append("Reply with ONE JSON object only (e.g. {\"action\":\"click\",\"x\":400,\"y\":350} or {\"action\":\"scroll\",\"direction\":\"down\",\"amount\":6} or {\"action\":\"done\",\"summary\":\"...\"}). If Goal is already done, return done.")
         return lines.joined(separator: "\n")
     }
