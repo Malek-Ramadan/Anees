@@ -1374,6 +1374,21 @@ enum AgentFastPath {
         if norm == "كبر النافذه" || norm == "كبر الشباك" || norm == "كبرها" {
             return AgentStep(thought: "Maximizing active window", action: .windowAction(operation: "maximize", app: nil))
         }
+        if norm == "اقفل النافذه" || norm == "اغلق النافذه" || norm == "اقفل الشباك" || norm == "اقفلها" || norm == "اغلقها" {
+            return AgentStep(thought: "Closing active window", action: .windowAction(operation: "close_window", app: nil))
+        }
+        let arabicClosePat = #"^(?:اقفل|اغلق|قفل)\s+(?:تطبيق\s+|برنامج\s+|نافذه\s+)?(.+)$"#
+        if let regex = try? NSRegularExpression(pattern: arabicClosePat),
+           let match = regex.firstMatch(in: norm, range: NSRange(norm.startIndex..., in: norm)),
+           let targetRange = Range(match.range(at: 1), in: norm) {
+            let target = String(norm[targetRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            for (k, appName) in arabicDirectApps where normalizeArabicForMatch(k) == target {
+                return AgentStep(thought: "Closing \(appName)", action: .windowAction(operation: "close_window", app: appName))
+            }
+            for entry in arabicBrowserAliases where entry.names.contains(where: { normalizeArabicForMatch($0) == target }) {
+                return AgentStep(thought: "Closing \(entry.browser.capitalized)", action: .windowAction(operation: "close_window", app: entry.browser))
+            }
+        }
         let arabicFolders: [(String, String)] = [
             ("سطح المكتب", "Desktop"), ("الديسكتوب", "Desktop"),
             ("التنزيلات", "Downloads"), ("الداونلودز", "Downloads"), ("الداونلود", "Downloads"),
@@ -1641,7 +1656,7 @@ enum AgentFastPath {
             ("minimize", #"(?:^|(?:so|please|now|just)\s+)minimize(?:\s+(?:the\s+|this\s+|current\s+|active\s+)?(?:window|it|app|application)|\s+([a-z0-9][a-z0-9 ._-]{0,40}))?(?:\s+window)?$"#),
             ("maximize", #"(?:^|(?:so|please|now|just)\s+)maximize(?:\s+(?:the\s+|this\s+|current\s+|active\s+)?(?:window|it|app|application)|\s+([a-z0-9][a-z0-9 ._-]{0,40}))?(?:\s+window)?$"#),
             ("hide", #"^hide(?:\s+(?:the\s+|this\s+|current\s+|active\s+)?(?:window|it|app|application)|\s+([a-z0-9][a-z0-9 ._-]{0,40}))?$"#),
-            ("close_window", #"^close\s+(?:the\s+|this\s+|current\s+|active\s+)?window$"#)
+            ("close_window", #"(?:^|(?:so|please|now|just)\s+)close(?:\s+(?:the\s+|this\s+|current\s+|active\s+)?(?:window|it|app|application)|\s+([a-z0-9][a-z0-9 ._-]{0,40}))(?:\s+window)?$"#)
         ]
         for (op, pat) in windowOpPatterns {
             if let regex = try? NSRegularExpression(pattern: pat, options: .caseInsensitive),
@@ -1656,6 +1671,9 @@ enum AgentFastPath {
                         raw.removeSubrange(tr)
                     }
                     let rawLower = raw.lowercased()
+                    if rawLower.contains(" and ") || rawLower.contains(" then ") || rawLower == "tab" || rawLower.hasSuffix(" tab") {
+                        continue
+                    }
                     let pronouns: Set<String> = ["it", "this", "that", "window", "app", "application"]
                     if !raw.isEmpty && !pronouns.contains(rawLower) {
                         if AgentStep.blockedAppNames.contains(rawLower) { return nil }
