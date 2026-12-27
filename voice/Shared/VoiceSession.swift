@@ -701,6 +701,13 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
             return
         }
         if desk.agentMode {
+            if speech && AgentPromptBuilder.isEmptyFiller(request) {
+                VoiceTelemetry.shared.record(stage: "route.dispatch", status: "ok", meta: [
+                    "source": "speech", "route": "ignored_filler"
+                ])
+                listenAgain()
+                return
+            }
             // Keep instant local OCR annotations fast; route everything else to Qwen's live vision-action loop.
             if let intent = DesktopIntent.parse(request), intent.annotate {
                 VoiceTelemetry.shared.record(stage: "route.dispatch", meta: [

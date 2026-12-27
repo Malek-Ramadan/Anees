@@ -1516,5 +1516,10 @@ extension VoiceSessionTests {
         XCTAssertEqual(AgentFastPath.parse("refresh page")?.action,
                        .hotkey(modifiers: ["command"], key: "r"))
 
+        // 3. Pure conversational fillers are ignored instead of entering the vision LLM loop
+        XCTAssertTrue(AgentPromptBuilder.isEmptyFiller("Okay, please."))
+        XCTAssertTrue(AgentPromptBuilder.isEmptyFiller("thanks"))
+        XCTAssertFalse(AgentPromptBuilder.isEmptyFiller("Open YouTube"))
+    }
 }
 #endif

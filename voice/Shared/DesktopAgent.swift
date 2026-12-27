@@ -1603,6 +1603,22 @@ enum AgentPromptBuilder {
         return AgentStep.browserBundleIDs.keys.contains { lower.contains("in \($0)") || lower.contains("on \($0)") || lower.contains("using \($0)") }
     }
 
+    /// Detects pure conversational filler utterances (e.g. "Okay, please.", "Thanks.")
+    /// that contain no actionable instruction so they don't spin up a 25s vision turn.
+    static func isEmptyFiller(_ raw: String) -> Bool {
+        let stripped = raw.lowercased()
+            .replacingOccurrences(of: #"[.,!?؟،؛"'“”]+"#, with: " ", options: .regularExpression)
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        guard !stripped.isEmpty else { return true }
+        let fillers: Set<String> = [
+            "ok", "okay", "okay please", "ok please", "please", "thanks", "thank you",
+            "alright", "all right", "yes", "yeah", "yep", "no", "nope", "um", "uh", "hmm",
+            "hey anees", "anees", "hello", "hi", "ماشي", "تمام", "شكرا", "شكراً", "يا أنيس", "أنيس"
+        ]
+        return fillers.contains(stripped)
+    }
+
     static func isSimpleOpenAppGoal(_ goal: String) -> Bool {
         let lower = goal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty, lower.count <= 90 else { return false }
