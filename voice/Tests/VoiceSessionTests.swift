@@ -1505,5 +1505,16 @@ extension VoiceSessionTests {
         XCTAssertEqual(AgentStep.parse(#"{"action":"scroll_down"}"#)?.action,
                        .scroll(x: 500, y: 500, dy: -6))
 
+        // 2. Scroll & navigation fast-paths resolve in <1ms without invoking Qwen
+        XCTAssertEqual(AgentFastPath.parse("scroll down again")?.action, .scroll(x: 500, y: 500, dy: -6))
+        XCTAssertEqual(AgentFastPath.parse("Scroll down until the end of the page.")?.action,
+                       .hotkey(modifiers: ["command"], key: "down"))
+        XCTAssertEqual(AgentFastPath.parse("scroll to top")?.action,
+                       .hotkey(modifiers: ["command"], key: "up"))
+        XCTAssertEqual(AgentFastPath.parse("go back")?.action,
+                       .hotkey(modifiers: ["command"], key: "["))
+        XCTAssertEqual(AgentFastPath.parse("refresh page")?.action,
+                       .hotkey(modifiers: ["command"], key: "r"))
+
 }
 #endif

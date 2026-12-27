@@ -1351,6 +1351,31 @@ enum AgentFastPath {
             )
         }
 
+        // 0b. Natural scroll & browser navigation fast-paths (prevents 25s LLM turns for simple scrolling)
+        if lower.range(of: #"^(?:scroll\s+(?:all\s+the\s+way\s+)?down\s+(?:to|until)\s+(?:the\s+)?(?:end|bottom)(?:\s+of\s+(?:the\s+)?page)?|scroll\s+to\s+(?:the\s+)?(?:bottom|end)(?:\s+of\s+(?:the\s+)?page)?|go\s+to\s+(?:the\s+)?(?:bottom|end)(?:\s+of\s+(?:the\s+)?page)?)$"#, options: .regularExpression) != nil {
+            return AgentStep(thought: "Scrolling to bottom of page", action: .hotkey(modifiers: ["command"], key: "down"))
+        }
+        if lower.range(of: #"^(?:scroll\s+(?:all\s+the\s+way\s+)?up\s+(?:to|until)\s+(?:the\s+)?top(?:\s+of\s+(?:the\s+)?page)?|scroll\s+to\s+(?:the\s+)?top(?:\s+of\s+(?:the\s+)?page)?|go\s+to\s+(?:the\s+)?top(?:\s+of\s+(?:the\s+)?page)?)$"#, options: .regularExpression) != nil {
+            return AgentStep(thought: "Scrolling to top of page", action: .hotkey(modifiers: ["command"], key: "up"))
+        }
+        if lower.range(of: #"^scroll\s+down(?:\s+(?:again|more|a\s+bit|a\s+little|further|please|now))*$"#, options: .regularExpression) != nil {
+            return AgentStep(thought: "Scrolling down", action: .scroll(x: 500, y: 500, dy: -6))
+        }
+        if lower.range(of: #"^scroll\s+up(?:\s+(?:again|more|a\s+bit|a\s+little|further|please|now))*$"#, options: .regularExpression) != nil {
+            return AgentStep(thought: "Scrolling up", action: .scroll(x: 500, y: 500, dy: 6))
+        }
+        switch lower {
+        case "page down": return AgentStep(thought: "Scrolling page down", action: .key(name: "page_down"))
+        case "page up": return AgentStep(thought: "Scrolling page up", action: .key(name: "page_up"))
+        case "go back", "back": return AgentStep(thought: "Navigating back", action: .hotkey(modifiers: ["command"], key: "["))
+        case "go forward", "forward": return AgentStep(thought: "Navigating forward", action: .hotkey(modifiers: ["command"], key: "]"))
+        case "refresh", "refresh page", "reload", "reload page":
+            return AgentStep(thought: "Refreshing page", action: .hotkey(modifiers: ["command"], key: "r"))
+        case "new tab", "open new tab": return AgentStep(thought: "Opening new tab", action: .hotkey(modifiers: ["command"], key: "t"))
+        case "close tab", "close this tab": return AgentStep(thought: "Closing tab", action: .hotkey(modifiers: ["command"], key: "w"))
+        default: break
+        }
+
         // 1. "open <site> and search [for] <query>" / "go to <site> and search [for] <query>"
         for entry in searchTemplates {
             for site in entry.names {
