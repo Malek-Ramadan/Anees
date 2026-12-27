@@ -1060,9 +1060,17 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
 
                     let trimmed = rawResponse.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard let step = AgentStep.parse(trimmed) else {
+                        let preview = String(trimmed.prefix(120))
+                        let stepDur = stepStartedAt.duration(to: .now)
+                        let stepMs = Double(stepDur.components.seconds) * 1000.0 + Double(stepDur.components.attoseconds) / 1e15
                         VoiceTelemetry.shared.record(stage: "model.parse", status: "error",
                                                      turnId: metrics.turnId, step: stepNum,
-                                                     meta: ["reply_chars": "\(trimmed.count)"])
+                                                     meta: ["reply_chars": "\(trimmed.count)", "reply_preview": preview])
+                        VoiceTelemetry.shared.recordStepSummary(
+                            turnId: metrics.turnId, step: stepNum, action: "parse_error",
+                            thought: "", result: "Unparseable: \(preview)", status: "error",
+                            durationMs: stepMs, meta: ["model_ms": VoiceTelemetry.formatMs(stepModelMs)]
+                        )
                         let lowerTrimmed = trimmed.lowercased()
                         let looksLikeScaffolding = lowerTrimmed.hasPrefix("thought:") ||
                             lowerTrimmed.hasPrefix("action:") ||
@@ -1075,7 +1083,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             self.finishOutcome(.verified(trimmed), turn: turn)
                             return
                         }
-                        history.append("Step \(stepNum): invalid reply (not valid JSON) — output ONLY one JSON object starting with { and ending with }. Never write Thought: outside JSON.")
+                        history.append("Step \(stepNum): invalid reply (\(preview.prefix(40))) — return ONLY {\"action\":\"click\",\"x\":400,\"y\":350} or {\"action\":\"done\",\"summary\":\"...\"}.")
                         if history.filter({ $0.contains("invalid reply") }).count >= 3 {
                             throw ScreenFailure(message: "Qwen returned an unreadable action step. Stopped safely.")
                         }
