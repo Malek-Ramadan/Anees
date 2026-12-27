@@ -1438,6 +1438,10 @@ enum AgentFastPath {
                 let targetLower = target.lowercased()
                 guard !targetLower.isEmpty else { continue }
                 if AgentStep.blockedAppNames.contains(targetLower) { return nil }
+                if !wantsLocalApp, let site = directSites[targetLower], let url = URL(string: site.url) {
+                    return AgentStep(thought: "Opening \(site.display)",
+                                     action: .openURL(url: url, browser: browser))
+                }
                 if !wantsWeb && (wantsLocalApp || hasInstalledApp(target)) {
                     if AgentStep.browserBundleIDs[targetLower] != nil ||
                        VoiceAction.applications[targetLower] != nil ||
