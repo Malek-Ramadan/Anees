@@ -101,6 +101,19 @@ struct ChatSession {
     virtual bool endsReasoning(int token) const=0;
 };
 struct Session : ChatSession {
+    struct PrefixSnapshot {
+        unsigned ctx=0, pos=0, prevPos=0, prevN=0, bank=0;
+        bool withDraft=false;
+        vector<int> tokens;
+        std::array<float,8192> last{};
+        vector<uint8_t> pleHist;
+        struct GdnLayer { vector<uint8_t> conv, state; };
+        struct AttnLayer { unsigned layer=0; vector<uint8_t> k, v, raw, pool; };
+        vector<GdnLayer> gdn;
+        vector<AttnLayer> attn;
+        bool valid() const { return pos>0 && pos==tokens.size() && prevN==1 && prevPos+1==pos; }
+        void clear() { *this=PrefixSnapshot{}; }
+    };
     Engine &e;
     Sampler sampler;
     std::array<float,8192> last{};
@@ -112,6 +125,162 @@ struct Session : ChatSession {
     void releaseWeights() override {e.rest();}
     bool endsReasoning(int token) const override {return Tokenizer::endsThinking(token);}
     void clear() {e.clearKV(); e.visuals.clear(); pos=0; tokens.clear(); last.fill(0); pendingMtpCount=0; sampler.rng.seed(o.seed);}
+    void resetSequenceKeepKV() {e.visuals.clear(); pos=0; tokens.clear(); last.fill(0); pendingMtpCount=0; sampler.rng.seed(o.seed);}
+
+    // Prefill a static text-only prefix once and snapshot every persistent
+    // Engine/Session buffer so stateless agent turns skip re-prefilling it.
+    bool buildPrefixSnapshot(const vector<int> &prefixTokens, PrefixSnapshot &snap) {
+        snap.clear();
+        if(prefixTokens.empty() || prefixTokens.size()>=o.ctx) return false;
+        const unsigned P=unsigned(prefixTokens.size());
+        resetSequenceKeepKV();
+        e.hotBudget.adaptive=o.spare;
+        e.resume(P,[&](size_t done){
+            if(cancelled()) throw Cancelled();
+            if(onLoad) onLoad(done,e.config.preloadBytes(e.withDraft));
+        });
+        e.reserve(P);
+        tokens=prefixTokens;
+        // Run all tokens before the last in full batches, then finish with a single-token
+        // batch (prevN=1) so GDN state already holds the exact state after token P-1.
+        while(pos+1<P) {
+            if(cancelled()) throw Cancelled();
+            unsigned n=std::min(o.batch,P-1-pos);
+            e.forward(tokens,pos,n,Engine::None);
+            commit(n,false);
+        }
+        if(cancelled()) throw Cancelled();
+        e.forward(tokens,P-1,1,Engine::None);
+        commit(1,false);
+        flushMtp();
+        if(cancelled()) throw Cancelled();
+
+        snap.ctx=e.ctx;
+        snap.pos=pos;
+        snap.prevPos=e.prevPos;
+        snap.prevN=e.prevN;
+        snap.bank=e.bank;
+        snap.withDraft=e.withDraft;
+        snap.tokens=tokens;
+        snap.last=last;
+        auto copyBuf=[](const Buffer &b, size_t bytes){
+            vector<uint8_t> out(bytes);
+            if(bytes) memcpy(out.data(),b.data(),bytes);
+            return out;
+        };
+        snap.pleHist=copyBuf(e.pleHist,32*8192*sizeof(float));
+        const unsigned layers=e.withDraft?41u:40u;
+        for(unsigned i=0;i<layers;++i){
+            auto &c=e.cache[i];
+            if(i<40 && i%4!=3){
+                snap.gdn.push_back({copyBuf(c.conv,16*8192*sizeof(float)),
+                                    copyBuf(c.state,32*128*128*sizeof(float))});
+            }else{
+                PrefixSnapshot::AttnLayer al;
+                al.layer=i;
+                al.k=copyBuf(c.k,size_t(P)*256*sizeof(float));
+                al.v=copyBuf(c.v,size_t(P)*256*sizeof(float));
+                if(e.ctx>2051){
+                    al.raw=copyBuf(c.raw,size_t(Engine::rawRows+MaxBatch-1)*128*sizeof(float));
+                    al.pool=copyBuf(c.pool,size_t(P/4)*64*sizeof(float));
+                }
+                snap.attn.push_back(std::move(al));
+            }
+        }
+        return snap.valid();
+    }
+
+    bool restorePrefixSnapshot(const PrefixSnapshot &snap) {
+        if(!snap.valid() || snap.ctx!=e.ctx || snap.withDraft!=e.withDraft || snap.pos>=o.ctx) return false;
+        e.hotBudget.adaptive=o.spare;
+        e.resume(snap.pos,[&](size_t done){
+            if(cancelled()) throw Cancelled();
+            if(onLoad) onLoad(done,e.config.preloadBytes(e.withDraft));
+        });
+        e.reserve(snap.pos);
+        tokens=snap.tokens;
+        pos=snap.pos;
+        e.prevPos=snap.prevPos;
+        e.prevN=snap.prevN;
+        e.bank=snap.bank;
+        e.replay=0;
+        e.visuals.clear();
+        last=snap.last;
+        pendingMtpCount=0;
+        sampler.rng.seed(o.seed);
+        memcpy(e.pleHist.data(),snap.pleHist.data(),snap.pleHist.size());
+        size_t gi=0;
+        for(unsigned i=0;i<40;++i){
+            if(i%4!=3){
+                auto &c=e.cache[i];
+                const auto &g=snap.gdn[gi++];
+                memcpy(c.conv.data(),g.conv.data(),g.conv.size());
+                memcpy(c.state.data(),g.state.data(),g.state.size());
+            }
+        }
+        for(const auto &al:snap.attn){
+            auto &c=e.cache[al.layer];
+            if(!al.k.empty()) memcpy(c.k.data(),al.k.data(),al.k.size());
+            if(!al.v.empty()) memcpy(c.v.data(),al.v.data(),al.v.size());
+            if(e.ctx>2051){
+                if(!al.raw.empty()) memcpy(c.raw.data(),al.raw.data(),al.raw.size());
+                if(!al.pool.empty()) memcpy(c.pool.data(),al.pool.data(),al.pool.size());
+            }
+        }
+        return true;
+    }
+
+    // Run a single stateless turn while reusing (or populating) a static
+    // system-prompt PrefixSnapshot so only the dynamic screen/user suffix is prefilled.
+    bool turnWithPrefixCache(const string &user, const vector<int> &prefix,
+                             const vector<Visual> &added, PrefixSnapshot &snap,
+                             unsigned *prefilledCount=nullptr) {
+        unsigned offset=0;
+        auto t=tok.turn(user,true,o.thinking,prefix,&offset);
+        auto sysPrefix=tok.turnSystemPrefix(o.thinking);
+        const bool canCache=!sysPrefix.empty() && t.size()>sysPrefix.size() &&
+            memcmp(t.data(),sysPrefix.data(),sysPrefix.size()*sizeof(int))==0;
+        if(!canCache){
+            resetSequenceKeepKV();
+            if(prefilledCount) *prefilledCount=unsigned(t.size());
+            turn(user,prefix,added);
+            return false;
+        }
+        const unsigned P=unsigned(sysPrefix.size());
+        const unsigned cap=ReplyBudget::capacity(o.ctx,t.size(),o.limit);
+        const auto randomState=sampler.rng;
+        auto rollback=[&]{
+            e.clearKV();
+            e.visuals.clear();
+            pos=0;
+            tokens.clear();
+            last.fill(0);
+            pendingMtpCount=0;
+            sampler.rng=randomState;
+        };
+        try {
+            const bool hit=snap.valid() && snap.tokens==sysPrefix && restorePrefixSnapshot(snap);
+            if(!hit){
+                if(!buildPrefixSnapshot(sysPrefix,snap)){
+                    resetSequenceKeepKV();
+                    if(prefilledCount) *prefilledCount=unsigned(t.size());
+                    turn(user,prefix,added);
+                    return false;
+                }
+            }
+            for(auto image:added){
+                image.start+=offset;
+                e.visuals.push_back(image);
+            }
+            vector<int> delta(t.begin()+P,t.end());
+            if(prefilledCount) *prefilledCount=hit ? unsigned(delta.size()) : unsigned(t.size());
+            generate(delta,cap);
+            return hit;
+        } catch(...) {
+            rollback();
+            throw;
+        }
+    }
 
     void flushMtp() {
         if(!pendingMtpCount) return;

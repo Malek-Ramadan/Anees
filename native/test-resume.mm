@@ -89,6 +89,44 @@ static void testContinuation() {
             "Scratch data reached logits");
     require(!memcmp(ref.data(),resumed.data(),ref.size()*sizeof(float)),"Changed target or draft logits");
     std::cout<<"Passed scratch eviction and partial rollback with "<<ref.size()<<" bit-identical logits.\n";
+
+    // Verify PrefixSnapshot produces bit-identical logits to a fresh full prefill.
+    tokenizer.setSystemNote("You are a test desktop agent.");
+    Options po=o; po.thinking=false; po.forbidThinking=true; po.greedy=true; po.keepWarm=true;
+    Session ps(e,tokenizer,po);
+    vector<int> dummyPrefix=tokenizer.encode("Screen:\nUI:\nbutton x=100 y=200: Save\nUser request:\n");
+    unsigned offset=0;
+    auto fullTokens=tokenizer.turn("Click Save",true,false,dummyPrefix,&offset);
+    auto sysPrefix=tokenizer.turnSystemPrefix(false);
+    require(!sysPrefix.empty() && fullTokens.size()>sysPrefix.size() &&
+            memcmp(fullTokens.data(),sysPrefix.data(),sysPrefix.size()*sizeof(int))==0,
+            "System prefix mismatch");
+    ps.clear();
+    e.resume(unsigned(fullTokens.size()));
+    e.reserve(unsigned(fullTokens.size()));
+    ps.tokens=fullTokens;
+    while(ps.pos<fullTokens.size()){
+        unsigned n=std::min(po.batch,unsigned(fullTokens.size())-ps.pos);
+        e.forward(ps.tokens,ps.pos,n,ps.pos+n==fullTokens.size()?Engine::Last:Engine::None);
+        ps.commit(n,false);
+    }
+    vector<float> refLogits(e.logits.data(),e.logits.data()+Vocab);
+
+    Session::PrefixSnapshot snap;
+    require(ps.buildPrefixSnapshot(sysPrefix,snap),"Failed to build prefix snapshot");
+    // Overwrite live KV/GDN/PLE state before restoring from snapshot.
+    ps.clear();
+    require(ps.restorePrefixSnapshot(snap),"Failed to restore prefix snapshot");
+    ps.tokens.insert(ps.tokens.end(),fullTokens.begin()+sysPrefix.size(),fullTokens.end());
+    while(ps.pos<fullTokens.size()){
+        unsigned n=std::min(po.batch,unsigned(fullTokens.size())-ps.pos);
+        e.forward(ps.tokens,ps.pos,n,ps.pos+n==fullTokens.size()?Engine::Last:Engine::None);
+        ps.commit(n,false);
+    }
+    vector<float> snapLogits(e.logits.data(),e.logits.data()+Vocab);
+    require(!memcmp(refLogits.data(),snapLogits.data(),Vocab*sizeof(float)),
+            "PrefixSnapshot logits differed from fresh prefill");
+    std::cout<<"Passed PrefixSnapshot restore with "<<Vocab<<" bit-identical logits.\n";
 }
 
 int main(int argc,char **argv){

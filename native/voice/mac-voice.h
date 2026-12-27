@@ -73,6 +73,7 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
     std::unique_ptr<Tokenizer> warmTokenizer;
     std::unique_ptr<Engine> warmEngine;
     std::unique_ptr<Session> warmSession;
+    Session::PrefixSnapshot warmPrefixSnapshot;
     std::unique_ptr<MuseTokenizer> warmMuseTokenizer;
     std::unique_ptr<MuseSession> warmMuseSession;
     ModelConfig warmConfig;
@@ -83,6 +84,7 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
     return self;
 }
 - (void)resetWarmStateOnWorker {
+    self->warmPrefixSnapshot.clear();
     self->warmSession.reset();
     self->warmEngine.reset();
     self->warmTokenizer.reset();
@@ -379,6 +381,11 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
                         self->warmSession->o=o;
                         self->warmSession->sampler.options=o;
                         self->warmSession->sampler.rng.seed(o.seed);
+                    }else if(stateless && self->warmSession){
+                        self->warmSession->o=o;
+                        self->warmSession->sampler.options=o;
+                        self->warmSession->sampler.rng.seed(o.seed);
+                        self->warmSession->resetSequenceKeepKV();
                     }else{
                         self->warmSession.reset();
                         self->warmEngine->clearKV();
@@ -407,7 +414,10 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
                            @"visuals":[NSString stringWithFormat:@"%zu",images.size()],
                            @"prefix_tokens":[NSString stringWithFormat:@"%zu",prefix.size()],
                            @"agent":agent?@"true":@"false"}];
-                session->cancelled=[&]{ return stopped() || agentEarlyStop; };
+                // Use stopNow (not cancelled) for agentEarlyStop so Session::generate retains
+                // ActiveWeights and the hot expert LRU cache across consecutive steps and turns.
+                session->cancelled=[&]{ return stopped(); };
+                session->stopNow=[&]{ return agentEarlyStop; };
                 session->emit=[&](int id,const string &piece){
                     if(stopped() || agentEarlyStop) return;
                     if(!c.muse() && Tokenizer::startsThinking(id)){
@@ -476,7 +486,15 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
                         dispatch_async(dispatch_get_main_queue(),^{if(!obsolete()) update(chunk);});
                     }else if(pending.size()>8) throw runtime_error("Invalid UTF-8 in model answer.");
                 };
-                session->turn(text.UTF8String,prefix,images);
+                bool prefixCached=false;
+                unsigned prefillTokens=0;
+                if(!c.muse() && stateless && self->warmSession){
+                    prefixCached=self->warmSession->turnWithPrefixCache(
+                        text.UTF8String,prefix,images,self->warmPrefixSnapshot,&prefillTokens);
+                }else{
+                    session->turn(text.UTF8String,prefix,images);
+                }
+                session->stopNow=[]{ return false; };
                 const double inferMs=(now()-tTurnStart)*1000.0;
                 const double decodeMs=(firstTokenMs>=0.0)?std::max(0.0,inferMs-firstTokenMs):0.0;
                 const double tokPerSec=(decodeMs>1.0 && emittedTokens>1)?((emittedTokens-1)*1000.0/decodeMs):0.0;
@@ -488,21 +506,21 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
                            @"decode_ms":[NSString stringWithFormat:@"%.1f",decodeMs],
                            @"tok_s":[NSString stringWithFormat:@"%.1f",tokPerSec],
                            @"early_stop":agentEarlyStop?@"true":@"false",
+                           @"prefix_cached":prefixCached?@"true":@"false",
+                           @"prefill_tokens":[NSString stringWithFormat:@"%u",prefillTokens],
                            @"truncated":session->stats.truncated?@"true":@"false",
                            @"agent":agent?@"true":@"false"}];
                 if(stopped()) throw Cancelled();
-                if(session->stats.stopped && !(agent && agentEarlyStop)) throw Cancelled();
+                if(session->stats.stopped) throw Cancelled();
                 if(!agent && (reasoning || !pending.empty())) throw runtime_error("Incomplete model answer.");
                 if(!agent && session->stats.truncated) throw runtime_error("Reply limit reached. Ask a shorter question.");
                 if(stateless){
-                    // Keep warm weights/tokenizer intact, but discard disposable screen/agent KV state.
-                    if(self->warmSession) self->warmSession->clear();
+                    // Keep warm weights/tokenizer/KV buffers intact, but drop disposable turn tokens & visuals.
+                    if(self->warmSession) self->warmSession->resetSequenceKeepKV();
                     if(self->warmMuseSession) self->warmMuseSession->clear();
                 }
                 accepted=stateless?[NSData data]:[NSData dataWithBytes:session->tokens.data() length:session->tokens.size()*sizeof(int)];
             }catch(const Cancelled &){
-                if(self->warmSession) self->warmSession->clear();
-                if(self->warmMuseSession) self->warmMuseSession->clear();
                 failure=@"Stopped.";
             }
              catch(const std::exception &e){

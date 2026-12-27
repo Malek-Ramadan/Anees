@@ -97,7 +97,7 @@ Each Mac chat has a 32,768-token context window. The total includes accepted con
 
 Qwen4 attention uses 16 query heads sharing two sets of keys and values. The key-value cache, or KV cache, keeps those vectors for earlier positions. Up to 2,051 positions, attention can use the whole prefix. For longer prefixes, an indexer scores groups of four tokens. Attention uses 512 selected groups plus any unfinished group at the end. The selected positions can change with each query.
 
-The KV cache begins with room for 512 positions in the Mac app and grows to 2,048, then in 2,048-position steps. The attention selection limit and the total chat capacity serve different purposes. See `native/attention.metal`, `native/qsa.metal` and `Engine::reserve` in `native/engine.h`.
+The KV cache begins with room for 512 positions in the Mac app and grows to 2,048, then in 2,048-position steps. Stateless Qwen4 voice and desktop-agent turns can also snapshot and restore the KV, Gated DeltaNet and Engram history of their static system prompt via `Session::PrefixSnapshot` in `native/chat.h` so consecutive steps only prefill the new screen and user tokens. The attention selection limit and the total chat capacity serve different purposes. See `native/attention.metal`, `native/qsa.metal` and `Engine::reserve` in `native/engine.h`.
 
 ## Adaptive Memory Cache and RAM usage
 

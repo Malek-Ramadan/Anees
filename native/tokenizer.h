@@ -198,6 +198,23 @@ public:
     // A token can contain just part of a UTF-8 sequence. Decode after joining the bytes.
     virtual std::string piece(int id) const { return pieces.at(id); }
 
+    // Static system+user-turn header tokens that precede the user content on a fresh turn.
+    std::vector<int> turnSystemPrefix(bool think) const {
+        std::vector<int> out;
+        auto append = [&](const std::string & s) {
+            auto more = encode(s);
+            out.insert(out.end(), more.begin(), more.end());
+        };
+        out.push_back(start);
+        append(think ? "system\nReasoning effort is set to high." : "system\nReasoning effort is set to off.");
+        if(!systemNote.empty()) append("\n" + systemNote);
+        out.push_back(end);
+        append("\n");
+        out.push_back(start);
+        append("user\n");
+        return out;
+    }
+
     // The caller leaves the previous stop token out of the cache. Insert it on the next turn.
     virtual std::vector<int> turn(const std::string & user, bool first, bool think,
                           const std::vector<int> &prefix={},unsigned *prefixAt=nullptr) const {
