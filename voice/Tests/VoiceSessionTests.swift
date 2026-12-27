@@ -25,9 +25,17 @@ final class VoiceSessionTests: XCTestCase {
         XCTAssertFalse(session.busy)
         session.select("qwen.iq2")
         XCTAssertEqual(session.messages.count, 2)
+        #if os(macOS)
+        // Muse is excluded from Mac Voice so live vision projection is always available.
+        XCTAssertTrue(VoiceModel.choices.allSatisfy { $0.family == "qwen" })
+        session.select("muse.iq2")
+        XCTAssertEqual(session.selection, "qwen.iq2")
+        XCTAssertEqual(session.messages.count, 2)
+        #else
         session.select("muse.iq2")
         XCTAssertTrue(session.messages.isEmpty)
         XCTAssertEqual(session.selection, "muse.iq2")
+        #endif
         session.end()
     }
 }
@@ -530,7 +538,7 @@ extension VoiceSessionTests {
     }
 
     func testLiveAppReviewAndRevocation() async throws {
-        let session = VoiceSession(provider: MockActionProvider(), model: "muse.iq2", mode: "Hybrid", close: {})
+        let session = VoiceSession(provider: MockActionProvider(), model: "qwen.iq3", mode: "Hybrid", close: {})
         let mic = FixtureRecorder()
         session.installRecorder(mic)
         session.startLiveStream = { _ in }
@@ -1521,6 +1529,43 @@ extension VoiceSessionTests {
         XCTAssertTrue(AgentPromptBuilder.isEmptyFiller("thanks"))
         XCTAssertFalse(AgentPromptBuilder.isEmptyFiller("Open YouTube"))
     }
+
+    func testMacVoiceQwenOnlyFallbackAndAccessibilityPipeline() throws {
+        // 1. Passing a Muse ID when opening Mac Voice maps to the matching Qwen format.
+        let session = VoiceSession(provider: MockActionProvider(), model: "muse.iq3", mode: "Hybrid", close: {})
+        XCTAssertEqual(session.selection, "qwen.iq3")
+        XCTAssertTrue(VoiceModel.choices.allSatisfy { $0.family == "qwen" })
+        session.end()
+
+        // 2. Coordinate normalization handles display origin, clipping, and rejects full-screen containers.
+        let display = CGRect(x: 100, y: 50, width: 1000, height: 500)
+        let norm = try XCTUnwrap(DesktopAccessibility.normalizeRect(CGRect(x: 350, y: 150, width: 100, height: 50), in: display))
+        XCTAssertEqual(norm.x, 300) // midX=400 -> (400-100)/1000 = 0.300
+        XCTAssertEqual(norm.y, 250) // midY=175 -> (175-50)/500 = 0.250
+        XCTAssertNil(DesktopAccessibility.normalizeRect(CGRect(x: 100, y: 50, width: 990, height: 490), in: display))
+        XCTAssertNil(DesktopAccessibility.normalizeRect(CGRect(x: 2000, y: 2000, width: 80, height: 30), in: display))
+
+        // 3. Deduplication prefers interactive roles ("link") over plain "text" at the same spot and sorts top-to-bottom.
+        let deduped = DesktopAccessibility.deduplicateAndSort([
+            DesktopLabel(text: "Second Video", x: 420, y: 440, role: "link"),
+            DesktopLabel(text: "First Video", x: 420, y: 260, role: "text"),
+            DesktopLabel(text: "First Video", x: 422, y: 262, role: "link"),
+            DesktopLabel(text: "Search", x: 480, y: 82, role: "search")
+        ])
+        XCTAssertEqual(deduped.count, 3)
+        XCTAssertEqual(deduped[0].text, "Search")
+        XCTAssertEqual(deduped[0].role, "search")
+        XCTAssertEqual(deduped[1].text, "First Video")
+        XCTAssertEqual(deduped[1].role, "link")
+        XCTAssertEqual(deduped[2].text, "Second Video")
+
+        // 4. Compact formatting includes semantic roles without bracket mimicry and falls back when empty.
+        let compact = DesktopAccessibility.formatCompact(deduped)
+        XCTAssertTrue(compact.contains("search x=480 y=82: Search"))
+        XCTAssertTrue(compact.contains("link x=422 y=262: First Video"))
+        XCTAssertTrue(compact.contains("link x=420 y=440: Second Video"))
+        XCTAssertEqual(DesktopAccessibility.formatCompact([]), "UI: (use vision frame)")
+
         // 5. Single-element array coordinates from Qwen4 IQ3 parse cleanly and single-click goals finish in 1 step.
         XCTAssertEqual(AgentStep.parse(#"{"action": "click", "x": [293], "y": [300]}"#)?.action,
                        .click(x: 293, y: 300, button: .left, clicks: 1))

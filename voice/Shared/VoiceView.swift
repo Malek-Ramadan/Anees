@@ -459,7 +459,7 @@ private extension VoiceView {
             }
             VStack(alignment: .leading, spacing: 4) {
                 Label("Streaming main display", systemImage: "display").font(.headline).foregroundStyle(.red)
-                Text(desktop.visual ? "Qwen vision + OCR · Live stream" : "Muse · OCR only · Live stream")
+                Text("Qwen vision + Accessibility · Live stream")
                 Text((desktop.systemAudio ? "System audio on" : "System audio off") +
                      (desktop.agentMode ? (desktop.agentAutoRun ? " · Qwen Agent (Auto-run)" : " · Qwen Agent (Step review)")
                       : (desktop.controls ? " · Input by approval" : " · View only")))

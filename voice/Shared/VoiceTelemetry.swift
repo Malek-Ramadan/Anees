@@ -107,6 +107,7 @@ public final class VoiceTurnMetrics {
     public var route: String = "unknown"
     public var steps: Int = 0
     public var asrMs: Double = 0
+    public var axMs: Double = 0
     public var ocrMs: Double = 0
     public var pixelResizeMs: Double = 0
     public var visionProjectMs: Double = 0
@@ -137,6 +138,7 @@ public final class VoiceTurnMetrics {
             "outcome": outcome
         ]
         if asrMs > 0 { meta["asr_ms"] = VoiceTelemetry.formatMs(asrMs) }
+        if axMs > 0 { meta["ax_ms"] = VoiceTelemetry.formatMs(axMs) }
         if ocrMs > 0 { meta["ocr_ms"] = VoiceTelemetry.formatMs(ocrMs) }
         if pixelResizeMs > 0 { meta["resize_ms"] = VoiceTelemetry.formatMs(pixelResizeMs) }
         if visionProjectMs > 0 { meta["vision_ms"] = VoiceTelemetry.formatMs(visionProjectMs) }
@@ -373,7 +375,7 @@ public final class VoiceTelemetry: ObservableObject {
         fullMeta["result"] = String(result.prefix(100))
         record(stage: "step.summary", durationMs: rounded, status: status, turnId: turnId, step: step, meta: fullMeta)
 
-        let breakdownKeys = ["ocr_ms", "vision_ms", "ttft_ms", "model_ms", "review_ms", "action_ms", "post_frame_ms"]
+        let breakdownKeys = ["ax_ms", "ocr_ms", "vision_ms", "ttft_ms", "model_ms", "review_ms", "action_ms", "post_frame_ms"]
         let breakdown = breakdownKeys.compactMap { k in meta[k].map { "\(k)=\($0)" } }.joined(separator: " ")
         let stepLog = VoiceStepLog(
             step: step,

@@ -49,6 +49,13 @@ struct VoiceModel: Identifiable {
     let name: String
     let format: String
     var family: Substring { id.prefix { $0 != "." } }
+    #if os(macOS)
+    static let choices = [
+        VoiceModel(id: "qwen.q4", name: "Qwen4-35B-A3B", format: "Q4_K_M"),
+        VoiceModel(id: "qwen.iq3", name: "Qwen4-35B-A3B", format: "IQ3"),
+        VoiceModel(id: "qwen.iq2", name: "Qwen4-35B-A3B", format: "IQ2")
+    ]
+    #else
     static let choices = [
         VoiceModel(id: "qwen.q4", name: "Qwen4-35B-A3B", format: "Q4_K_M"),
         VoiceModel(id: "qwen.iq3", name: "Qwen4-35B-A3B", format: "IQ3"),
@@ -57,6 +64,7 @@ struct VoiceModel: Identifiable {
         VoiceModel(id: "muse.iq3", name: "Muse Glimmer 1.5 30B", format: "IQ3_S"),
         VoiceModel(id: "muse.iq2", name: "Muse Glimmer 1.5 30B", format: "IQ2_XS")
     ]
+    #endif
 }
 
 /// Keep an unfinished sentence until its boundary is clear. Hold fenced
@@ -198,7 +206,20 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
         isDemo = false
         recorderAvailable = true
         localModeLabel = "On this Mac · offline"
-        if VoiceModel.choices.contains(where: { $0.id == model }) { selection = model }
+        if VoiceModel.choices.contains(where: { $0.id == model }) {
+            selection = model
+        } else {
+            let quant = model.split(separator: ".").last.map(String.init)
+            let preferred = quant.map { "qwen.\($0)" }
+            if let preferred, VoiceModel.choices.contains(where: { $0.id == preferred }),
+               provider.unavailableReason(preferred, mode: mode) == nil {
+                selection = preferred
+            } else if let available = VoiceModel.choices.first(where: { provider.unavailableReason($0.id, mode: mode) == nil }) {
+                selection = available.id
+            } else if let availableHybrid = VoiceModel.choices.first(where: { provider.unavailableReason($0.id, mode: "Hybrid") == nil }) {
+                selection = availableHybrid.id
+            }
+        }
         self.mode = mode
         onClose = close
     }
@@ -708,11 +729,11 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 listenAgain()
                 return
             }
-            // Keep instant local OCR annotations fast; route everything else to Qwen's live vision-action loop.
+            // Keep instant local Accessibility annotations fast; route everything else to Qwen's live vision-action loop.
             if let intent = DesktopIntent.parse(request), intent.annotate {
                 VoiceTelemetry.shared.record(stage: "route.dispatch", meta: [
                     "source": speech ? "speech" : "typed",
-                    "route": "ocr_annotate"
+                    "route": "ax_annotate"
                 ])
                 askDesktop(request, desk: desk)
                 return
@@ -802,11 +823,11 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 } else {
                     VoiceTelemetry.shared.end(fastSpan, status: "miss")
                 }
-                // Instant local OCR click/move resolution (e.g. "Click Search" or "Move to Save")
+                // Instant local Accessibility click/move resolution (e.g. "Click Search" or "Move to Save")
                 // glides the visible mouse immediately without waiting on model inference.
                 var instantLabels: [DesktopLabel] = []
                 if instantStep == nil, initialHistory.isEmpty, let intent = DesktopIntent.parse(goal), !intent.annotate, let frame = desk.newest {
-                    let ocrSpan = VoiceTelemetry.shared.begin("ocr_resolve", turnId: metrics.turnId)
+                    let axSpan = VoiceTelemetry.shared.begin("ax_resolve", turnId: metrics.turnId)
                     let labels = await desk.labels(for: frame)
                     instantLabels = labels
                     guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
@@ -821,10 +842,10 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         default: break
                         }
                     }
-                    let ocrMs = VoiceTelemetry.shared.end(ocrSpan, status: instantStep != nil ? "hit" : "miss",
-                                                          meta: ["labels": "\(labels.count)"])
-                    metrics.ocrMs += ocrMs
-                    if instantStep != nil { metrics.route = "ocr_click" }
+                    let axMs = VoiceTelemetry.shared.end(axSpan, status: instantStep != nil ? "hit" : "miss",
+                                                         meta: ["labels": "\(labels.count)"])
+                    metrics.axMs += axMs
+                    if instantStep != nil { metrics.route = "ax_click" }
                 }
                 if let instant = instantStep {
                     let instantStepStart = ContinuousClock.now
@@ -911,7 +932,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     let stepDur = instantStepStart.duration(to: .now)
                     let stepMs = Double(stepDur.components.seconds) * 1000.0 + Double(stepDur.components.attoseconds) / 1e15
                     var stepMeta: [String: String] = ["action_ms": VoiceTelemetry.formatMs(stepActionMs)]
-                    if metrics.ocrMs > 0 { stepMeta["ocr_ms"] = VoiceTelemetry.formatMs(metrics.ocrMs) }
+                    if metrics.axMs > 0 { stepMeta["ax_ms"] = VoiceTelemetry.formatMs(metrics.axMs) }
                     if stepReviewMs > 0 { stepMeta["review_ms"] = VoiceTelemetry.formatMs(stepReviewMs) }
                     VoiceTelemetry.shared.recordStepSummary(
                         turnId: metrics.turnId, step: 1, action: instant.action.title,
@@ -950,7 +971,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     try Task.checkCancellation()
                     guard self.epoch == turn, self.desktop === desk, self.handsFree else { return }
                     let stepStartedAt = ContinuousClock.now
-                    var stepOcrMs: Double = 0
+                    var stepAxMs: Double = 0
                     var stepVisionMs: Double = 0
                     var stepTtftMs: Double?
                     var stepReviewMs: Double = 0
@@ -971,12 +992,12 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             ? "Step \(stepNum) · Designing Excel template…"
                             : "Step \(stepNum) · Designing draw.io diagram…"
                     } else {
-                        self.agentProgress = "Step \(stepNum)/\(maxSteps) · Capturing screen…"
+                        self.agentProgress = "Step \(stepNum)/\(maxSteps) · Reading live screen…"
                         self.phase = .readingScreen
-                        evidence = try await desk.reserve(accurateOCR: needsAccurateOCR)
-                        stepOcrMs = desk.lastProcessTimings.ocrMs
+                        evidence = try await desk.reserve()
+                        stepAxMs = desk.lastProcessTimings.axMs
                         stepVisionMs = desk.lastProcessTimings.visionProjectMs
-                        metrics.ocrMs += stepOcrMs
+                        metrics.axMs += stepAxMs
                         metrics.pixelResizeMs += desk.lastProcessTimings.resizeMs
                         metrics.visionProjectMs += stepVisionMs
                     }
@@ -1278,7 +1299,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             "model_ms": VoiceTelemetry.formatMs(stepModelMs),
                             "action_ms": VoiceTelemetry.formatMs(stepActionMs)
                         ]
-                        if stepOcrMs > 0 { stepMeta["ocr_ms"] = VoiceTelemetry.formatMs(stepOcrMs) }
+                        if stepAxMs > 0 { stepMeta["ax_ms"] = VoiceTelemetry.formatMs(stepAxMs) }
                         if stepVisionMs > 0 { stepMeta["vision_ms"] = VoiceTelemetry.formatMs(stepVisionMs) }
                         if let stepTtftMs { stepMeta["ttft_ms"] = VoiceTelemetry.formatMs(stepTtftMs) }
                         if stepReviewMs > 0 { stepMeta["review_ms"] = VoiceTelemetry.formatMs(stepReviewMs) }
@@ -1679,7 +1700,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
         case .success(let observation):
             screenImage = observation.image
             screenText = observation.text
-            status = "Review the image and extracted text. Qwen on Mac can receive the image; other profiles use only OCR."
+            status = "Review the image before sending to Qwen vision."
 
         case .failure(let error): status = error.localizedDescription
         }
