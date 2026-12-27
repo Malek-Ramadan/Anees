@@ -2928,7 +2928,7 @@ enum AgentPromptBuilder {
         if goalLower.contains("remove") || goalLower.contains("delete") || goalLower.contains("clear") || goalLower.contains("erase") {
             lines.append("To clear/delete a table or selection, batch {\"steps\":[{\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]},{\"action\":\"key\",\"key\":\"delete\"},{\"action\":\"done\",\"summary\":\"Cleared.\"}]} (use key backspace in text editors; never key:command).")
         }
-        lines.append("Reply with ONE JSON object only: either one action ({\"action\":\"click\",\"x\":400,\"y\":350}) OR a short batched plan ({\"steps\":[...,{\"action\":\"done\",\"summary\":\"...\"}]}) ONLY when those steps complete the goal. NEVER bundle done after scroll or wait — return only {\"action\":\"scroll\",\"direction\":\"down\"} to inspect the new screen next step.")
+        lines.append("Return ONE JSON object only (single action or short steps batch; never bundle done after scroll/wait).")
         return lines.joined(separator: "\n")
     }
 }
