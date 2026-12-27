@@ -2296,6 +2296,54 @@ struct WriteInFieldIntent: Equatable {
         }
     }
 }
+
+/// Deterministic multi-step plan for clearing/removing a table or sheet in Excel/Numbers/editors
+/// (e.g. "Okay, now remove the table again"), eliminating 10-step blind drag loops.
+enum DocumentClearPlan {
+    static func parse(_ raw: String, frontApp: String, visibleApp: String? = nil) -> [AgentStep]? {
+        var text = AgentFastPath.deduplicateRepeatedSentence(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 160, !text.contains(where: \.isNewline) else { return nil }
+        while let last = text.last, [".", "!", "?", "؟", "،"].contains(last) { text.removeLast() }
+        let leadIn = #"(?i)^(?:(?:hey\s+anees|anees|okay|ok|now|so|just|well)[,\s]+)*(?:(?:please|police)[,\s]+)*(?:(?:i\s+(?:need|want|would\s+like)\s+(?:you\s+)?to|can\s+you|could\s+you|would\s+you|go\s+ahead\s+and)\s+)*(?:(?:please|police|just)\s+)*"#
+        if let r = text.range(of: leadIn, options: .regularExpression), !r.isEmpty {
+            text = String(text[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let lower = text.lowercased()
+        let englishMatch = lower.range(
+            of: #"^(?:remove|delete|clear|erase|wipe)\s+(?:the\s+|this\s+|that\s+|all\s+)?(?:table|sheet|spreadsheet|cells|content|contents)(?:\s+(?:again|now|please|completely|all))*$"#,
+            options: .regularExpression
+        ) != nil
+        let arabicMatch = ["امسح الجدول", "احذف الجدول", "شيل الجدول", "امسح الجدول تاني", "احذف الجدول تاني", "امسح الشيت"]
+            .contains(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard englishMatch || arabicMatch else { return nil }
+
+        let activeApps = [frontApp.lowercased(), (visibleApp ?? "").lowercased()]
+        let isExcel = activeApps.contains { $0.contains("excel") }
+        let isEditor = isExcel || activeApps.contains {
+            $0.contains("numbers") || $0.contains("word") || $0.contains("pages") ||
+            $0.contains("notes") || $0.contains("textedit")
+        }
+        guard isEditor else { return nil }
+
+        if isExcel {
+            // In macOS Excel, Cmd+A selects the contiguous table region, a second Cmd+A selects
+            // the entire sheet (covering merged title banners), and Forward Delete clears all selected cells.
+            return [
+                AgentStep(thought: "Selecting table in Excel",
+                          action: .hotkey(modifiers: ["command"], key: "a")),
+                AgentStep(thought: "Selecting entire sheet region in Excel",
+                          action: .hotkey(modifiers: ["command"], key: "a")),
+                AgentStep(thought: "Remove table contents in Excel",
+                          action: .key(name: "delete"))
+            ]
+        }
+        return [
+            AgentStep(thought: "Selecting all content",
+                      action: .hotkey(modifiers: ["command"], key: "a")),
+            AgentStep(thought: "Remove selected table content",
+                      action: .key(name: "backspace"))
+        ]
+    }
 }
 
 /// Builds concise, structured per-step prompts for Qwen4 during live agent runs.
@@ -2494,6 +2542,8 @@ enum AgentPromptBuilder {
         let goalLower = goal.lowercased()
         if goalLower.contains("copy") || goalLower.contains("paste") || goal.contains("انسخ") || goal.contains("الصق") {
             lines.append("Copy/paste: prefer {\"action\":\"copy_paste\",\"from_x\":X,\"from_y\":Y,\"to_x\":X2,\"to_y\":Y2} when both fields are visible; otherwise click source -> hotkey [\"command\",\"a\"] -> hotkey [\"command\",\"c\"] -> click target -> hotkey [\"command\",\"v\"].")
+        if goalLower.contains("remove") || goalLower.contains("delete") || goalLower.contains("clear") || goalLower.contains("erase") {
+            lines.append("To clear/delete a table or selection, batch {\"steps\":[{\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]},{\"action\":\"key\",\"key\":\"delete\"},{\"action\":\"done\",\"summary\":\"Cleared.\"}]} (use key backspace in text editors; never key:command).")
         }
         lines.append("Reply with ONE JSON object only (e.g. {\"action\":\"click\",\"x\":400,\"y\":350} or {\"action\":\"scroll\",\"direction\":\"down\",\"amount\":6} or {\"action\":\"done\",\"summary\":\"...\"}). If Goal is already done, return done.")
         return lines.joined(separator: "\n")
