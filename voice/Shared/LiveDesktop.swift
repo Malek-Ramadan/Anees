@@ -2,6 +2,7 @@
 import AppKit
 import ApplicationServices
 import AVFoundation
+import Vision
 
 /// Audio from other applications is evidence only. It has its own PCM
 /// stream, independent of microphone endpointing and command dispatch.
@@ -175,13 +176,54 @@ enum DesktopAccessibility {
         )
     }
 
-    static func read(target: SnapshotTarget, maxNodes: Int = 900, maxLabels: Int = 140, budgetMs: Double = 110.0) -> [DesktopLabel] {
+    /// Quickly locates `AXWebArea` nodes in browser/Electron windows while skipping
+    /// tab strips (`AXTabGroup`) and toolbars (`AXToolbar`) so 60+ open browser tabs
+    /// never starve web-page content (e.g. YouTube video feeds).
+    private static func findWebAreas(in rootWindow: AXUIElement, displayBounds: CGRect,
+                                     budgetMs: Double = 45.0, maxNodes: Int = 140) -> [AXUIElement] {
+        let deadline = ContinuousClock.now + .milliseconds(Int(budgetMs))
+        let expandedBounds = displayBounds.insetBy(dx: -24, dy: -24)
+        let skippedRoles: Set<String> = [
+            "AXTabGroup", "AXToolbar", "AXMenuBar", "AXScrollBar", "AXGrowArea",
+            "AXValueIndicator", "AXBusyIndicator", "AXStaticText", "AXButton", "AXLink", "AXImage"
+        ]
+        var found: [AXUIElement] = []
+        var queue: [(AXUIElement, Int)] = [(rootWindow, 0)]
+        var head = 0
+        var visited = 0
+        while head < queue.count, visited < maxNodes, ContinuousClock.now < deadline {
+            let (el, depth) = queue[head]
+            head += 1
+            visited += 1
+            let role = stringAttr(el, kAXRoleAttribute) ?? ""
+            if role == "AXWebArea" {
+                found.append(el)
+                continue
+            }
+            if depth > 0 && skippedRoles.contains(role) { continue }
+            if depth > 0, let frame = elementFrame(el), frame.width > 1, frame.height > 1,
+               !frame.intersects(expandedBounds) {
+                continue
+            }
+            guard depth < 10 else { continue }
+            let children = visibleOrAllChildren(of: el)
+            for child in children.prefix(32) {
+                queue.append((child, depth + 1))
+            }
+        }
+        return found
+    }
+
+    static func read(target: SnapshotTarget, maxNodes: Int = 1600, maxLabels: Int = 240, budgetMs: Double = 240.0) -> [DesktopLabel] {
         guard AXIsProcessTrusted() else { return [] }
         let appEl = AXUIElementCreateApplication(target.pid)
         AXUIElementSetMessagingTimeout(appEl, 0.04)
         enableWebAccessibilityIfNeeded(appEl: appEl, pid: target.pid, bundleID: target.bundleID)
 
-        let deadline = ContinuousClock.now + .milliseconds(Int(budgetMs))
+        let started = ContinuousClock.now
+        let deadline = started + .milliseconds(Int(budgetMs))
+        let isWebHost = target.bundleID.contains("safari") ||
+            enhancedBundleKeywords.contains(where: { target.bundleID.contains($0) })
         let bounds = target.displayBounds
         let expandedBounds = bounds.insetBy(dx: -24, dy: -24)
 
@@ -208,81 +250,129 @@ enum DesktopAccessibility {
         }
         queue.append((rootWindow, 0))
 
-        // Two-pass bounded walk: explore the window shallowly and prioritize AXWebArea content.
         var webAreas: [AXUIElement] = []
-        var head = 0
 
-        func stepQueue(maxDepth: Int) {
-            while head < queue.count, visited < maxNodes, raw.count < maxLabels, ContinuousClock.now < deadline {
-                let (el, depth) = queue[head]
-                head += 1
+        func walkWebAreas(_ areas: [AXUIElement], nodeLimit: Int, labelLimit: Int, stopAt: ContinuousClock.Instant) {
+            guard !areas.isEmpty else { return }
+            var webQueue: [(AXUIElement, Int)] = areas.map { ($0, 0) }
+            var webHead = 0
+            var deferredQueue: [(AXUIElement, Int)] = []
+            var deferredHead = 0
+            let deferredSubroles: Set<String> = [
+                "AXLandmarkNavigation", "AXLandmarkComplementary", "AXLandmarkContentInfo"
+            ]
+            while visited < nodeLimit, raw.count < labelLimit, ContinuousClock.now < stopAt {
+                let item: (AXUIElement, Int)
+                let isDeferred: Bool
+                if webHead < webQueue.count {
+                    item = webQueue[webHead]
+                    webHead += 1
+                    isDeferred = false
+                } else if deferredHead < deferredQueue.count {
+                    item = deferredQueue[deferredHead]
+                    deferredHead += 1
+                    isDeferred = true
+                } else {
+                    break
+                }
+                let (el, depth) = item
                 visited += 1
 
                 let role = stringAttr(el, kAXRoleAttribute) ?? ""
                 if ignoredContainerRoles.contains(role) { continue }
 
-                // Prune off-screen subtrees early so scrolled-off browser DOM does not burn budget.
                 if depth > 0, let frame = elementFrame(el), frame.width > 1, frame.height > 1,
                    !frame.intersects(expandedBounds) {
                     continue
                 }
 
-                if role == "AXWebArea" {
-                    webAreas.append(el)
+                if !isDeferred && depth > 0 && depth <= 8,
+                   let subrole = stringAttr(el, kAXSubroleAttribute),
+                   deferredSubroles.contains(subrole) {
+                    deferredQueue.append((el, depth))
                     continue
                 }
 
                 if let label = extractLabel(from: el, role: role, displayBounds: bounds, allowChildTextPeek: true) {
                     raw.append(label)
-                    // Do not descend into simple leaf buttons/links once we captured their label.
-                    if role == "AXButton" || role == "AXLink" || role == "AXStaticText" || role == "AXMenuItem" {
+                    // Keep descending into AXHeading so nested AXLink elements (e.g. YouTube video titles)
+                    // are always captured with "link" role and full metadata.
+                    if role == "AXLink" || role == "AXButton" || role == "AXStaticText" || role == "AXMenuItem" {
                         continue
                     }
                 }
 
-                guard depth < maxDepth else { continue }
+                guard depth < 28 else { continue }
                 let children = visibleOrAllChildren(of: el)
-                let childCap = (role == "AXTable" || role == "AXOutline" || role == "AXList") ? 16 : 64
+                let childCap = (role == "AXTable" || role == "AXOutline" || role == "AXList") ? 28 : 96
                 for child in children.prefix(childCap) {
-                    queue.append((child, depth + 1))
+                    if isDeferred {
+                        deferredQueue.append((child, depth + 1))
+                    } else {
+                        webQueue.append((child, depth + 1))
+                    }
                 }
             }
         }
 
-        // Walk native chrome/window first (keeping budget reserve if a WebArea is present).
-        stepQueue(maxDepth: 14)
+        // For browsers/Electron apps, locate and walk AXWebArea FIRST (skipping tab strips with 60+ tabs)
+        // so webpage content like YouTube videos is always captured before native browser chrome.
+        var walkedWebFirst = false
+        if isWebHost {
+            let directWeb = findWebAreas(in: rootWindow, displayBounds: bounds)
+            if !directWeb.isEmpty {
+                webAreas = directWeb
+                let webBudgetStop = started + .milliseconds(Int(budgetMs * 0.85))
+                walkWebAreas(webAreas, nodeLimit: Int(Double(maxNodes) * 0.85),
+                             labelLimit: max(180, maxLabels - 35), stopAt: webBudgetStop)
+                walkedWebFirst = true
+            }
+        }
 
-        // Now walk any discovered AXWebArea(s) deeply for webpage links, videos, buttons, search bars.
-        if !webAreas.isEmpty, visited < maxNodes, raw.count < maxLabels, ContinuousClock.now < deadline {
-            var webQueue: [(AXUIElement, Int)] = webAreas.map { ($0, 0) }
-            var webHead = 0
-            while webHead < webQueue.count, visited < maxNodes, raw.count < maxLabels, ContinuousClock.now < deadline {
-                let (el, depth) = webQueue[webHead]
-                webHead += 1
-                visited += 1
+        // Walk native window chrome (capping AXTabGroup so dozens of open tabs don't flood labels).
+        var head = 0
+        while head < queue.count, visited < maxNodes, raw.count < maxLabels, ContinuousClock.now < deadline {
+            let (el, depth) = queue[head]
+            head += 1
+            visited += 1
 
-                let role = stringAttr(el, kAXRoleAttribute) ?? ""
-                if ignoredContainerRoles.contains(role) { continue }
+            let role = stringAttr(el, kAXRoleAttribute) ?? ""
+            if ignoredContainerRoles.contains(role) { continue }
 
-                if depth > 0, let frame = elementFrame(el), frame.width > 1, frame.height > 1,
-                   !frame.intersects(expandedBounds) {
+            // Prune off-screen subtrees early so scrolled-off DOM does not burn budget.
+            if depth > 0, let frame = elementFrame(el), frame.width > 1, frame.height > 1,
+               !frame.intersects(expandedBounds) {
+                continue
+            }
+
+            if role == "AXWebArea" {
+                if !walkedWebFirst {
+                    webAreas.append(el)
+                }
+                continue
+            }
+
+            if let label = extractLabel(from: el, role: role, displayBounds: bounds, allowChildTextPeek: true) {
+                raw.append(label)
+                if role == "AXButton" || role == "AXLink" || role == "AXStaticText" || role == "AXMenuItem" {
                     continue
                 }
-
-                if let label = extractLabel(from: el, role: role, displayBounds: bounds, allowChildTextPeek: true) {
-                    raw.append(label)
-                    if role == "AXLink" || role == "AXButton" || role == "AXStaticText" || role == "AXHeading" {
-                        continue
-                    }
-                }
-
-                guard depth < 20 else { continue }
-                let children = visibleOrAllChildren(of: el)
-                let childCap = (role == "AXTable" || role == "AXOutline" || role == "AXList") ? 20 : 80
-                for child in children.prefix(childCap) {
-                    webQueue.append((child, depth + 1))
-                }
             }
+
+            guard depth < 14 else { continue }
+            let children = visibleOrAllChildren(of: el)
+            let childCap: Int
+            if role == "AXTabGroup" { childCap = 8 }
+            else if role == "AXTable" || role == "AXOutline" || role == "AXList" { childCap = 16 }
+            else { childCap = 48 }
+            for child in children.prefix(childCap) {
+                queue.append((child, depth + 1))
+            }
+        }
+
+        // Fallback: if AXWebArea was only discovered during the native walk, walk it now.
+        if !walkedWebFirst && !webAreas.isEmpty && visited < maxNodes && raw.count < maxLabels && ContinuousClock.now < deadline {
+            walkWebAreas(webAreas, nodeLimit: maxNodes, labelLimit: maxLabels, stopAt: deadline)
         }
 
         return deduplicateAndSort(associateRowLabels(raw))
@@ -393,15 +483,22 @@ enum DesktopAccessibility {
         }
     }
 
+    private static func splitDigitUnitBoundaries(_ s: String) -> String {
+        s.replacingOccurrences(of: #"([0-9])([a-z])"#, with: "$1 $2", options: .regularExpression)
+    }
+
     private static func goalTokens(from goal: String?) -> Set<String> {
         guard let goal, !goal.isEmpty else { return [] }
         let stop: Set<String> = [
             "the", "and", "please", "okay", "ok", "now", "want", "you", "can", "could",
             "click", "tap", "press", "type", "copy", "paste", "box", "text", "field",
+            "open", "play", "watch", "run", "video", "link", "page", "yet", "not", "try",
+            "title", "titled", "called", "named", "name", "about", "has", "have", "had",
+            "was", "were", "are", "is", "been", "being", "will", "would", "should",
             "exists", "exist", "existed", "that", "this", "into", "with", "for", "it", "in", "on", "of", "a", "an"
         ]
         var tokens = Set<String>()
-        let lower = goal.lowercased()
+        let lower = splitDigitUnitBoundaries(goal.lowercased())
         for raw in lower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
             let word = String(raw)
             if word.count >= 2 && !stop.contains(word) {
@@ -415,22 +512,38 @@ enum DesktopAccessibility {
         return tokens
     }
 
-    static func formatCompact(_ labels: [DesktopLabel], goal: String? = nil, maxItems: Int = 28, maxChars: Int = 900) -> String {
+    /// True when at least one visible label has strong keyword overlap with the goal.
+    static func hasGoalMatch(labels: [DesktopLabel], goal: String?) -> Bool {
+        let keywords = goalTokens(from: goal)
+        guard !keywords.isEmpty else { return true }
+        let needed = keywords.count >= 3 ? max(2, Int(ceil(Double(keywords.count) * 0.5))) : 1
+        for item in labels {
+            let hayText = splitDigitUnitBoundaries(item.text.lowercased())
+            let textWords = Set(hayText.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+            if keywords.intersection(textWords).count >= needed { return true }
+        }
+        return false
+    }
+
+    static func formatCompact(_ labels: [DesktopLabel], goal: String? = nil, maxItems: Int = 28, maxChars: Int = 1200) -> String {
         guard !labels.isEmpty else { return "UI: (use vision frame)" }
         let keywords = goalTokens(from: goal)
+        func keywordOverlap(_ item: DesktopLabel) -> Int {
+            guard !keywords.isEmpty else { return 0 }
+            let hayText = splitDigitUnitBoundaries(item.text.lowercased())
+            let hayVal = splitDigitUnitBoundaries((item.value ?? "").lowercased())
+            let textWords = Set(hayText.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+            let wordHits = keywords.intersection(textWords).count
+            if wordHits > 0 { return wordHits }
+            return keywords.contains(where: { $0.count >= 3 && (hayText.contains($0) || hayVal.contains($0)) }) ? 1 : 0
+        }
         func score(_ item: DesktopLabel) -> Int {
             var s = item.rolePriority * 10
             if item.isFocused { s += 200 }
             if item.role == "field" || item.role == "search" { s += 30 }
-            if !keywords.isEmpty {
-                let hayText = item.text.lowercased()
-                let hayVal = (item.value ?? "").lowercased()
-                let textWords = Set(hayText.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
-                if !keywords.isDisjoint(with: textWords) {
-                    s += 120
-                } else if keywords.contains(where: { $0.count >= 3 && (hayText.contains($0) || hayVal.contains($0)) }) {
-                    s += 80
-                }
+            let hits = keywordOverlap(item)
+            if hits > 0 {
+                s += 100 + min(8, hits) * 70
             }
             return s
         }
@@ -448,7 +561,8 @@ enum DesktopAccessibility {
         var lines: [String] = []
         var totalChars = 0
         for item in selected {
-            let line = item.formatted(maxTextLength: 48)
+            let maxLen = keywordOverlap(item) > 0 ? 80 : 48
+            let line = item.formatted(maxTextLength: maxLen)
             if totalChars + line.count + 1 > maxChars, !lines.isEmpty { break }
             lines.append(line)
             totalChars += line.count + 1
@@ -650,6 +764,102 @@ enum DesktopAccessibility {
     }
 }
 
+/// On-demand local Vision OCR fallback used ONLY when macOS Accessibility misses a requested
+/// visible target (e.g. wrapped YouTube video titles, custom web views, or canvas text).
+/// Never runs per-frame in the background; all pixels stay strictly in memory.
+enum DesktopOCR {
+    static func readLabels(_ image: CGImage) -> [DesktopLabel] {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+        request.automaticallyDetectsLanguage = true
+        if let supported = try? request.supportedRecognitionLanguages() {
+            let preferred = ["en-US", "ar-SA"].filter { supported.contains($0) }
+            if !preferred.isEmpty { request.recognitionLanguages = preferred }
+        }
+        do {
+            try VNImageRequestHandler(cgImage: image).perform([request])
+        } catch {
+            return []
+        }
+        var lines: [DesktopLabel] = []
+        for obs in request.results ?? [] {
+            guard let text = obs.topCandidates(1).first?.string
+                .trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { continue }
+            let box = obs.boundingBox
+            guard box.width > 0.002, box.height > 0.002 else { continue }
+            // Convert Vision's bottom-left normalized box to top-left 0...1 and 0...1000 coordinates.
+            let topLeft = CGRect(x: box.minX, y: max(0, 1.0 - box.maxY), width: box.width, height: box.height)
+            let x = max(0, min(1000, Int((topLeft.midX * 1000).rounded())))
+            let y = max(0, min(1000, Int((topLeft.midY * 1000).rounded())))
+            lines.append(DesktopLabel(text: String(text.prefix(120)), x: x, y: y, rect: topLeft, role: "text"))
+        }
+        return DesktopAccessibility.deduplicateAndSort(mergeAdjacentLines(lines))
+    }
+
+    /// Combines vertically stacked lines belonging to the same card/title column
+    /// (e.g. a 2-line YouTube title wrapped under a thumbnail) while retaining
+    /// individual lines so single-line buttons continue to match directly.
+    static func mergeAdjacentLines(_ lines: [DesktopLabel]) -> [DesktopLabel] {
+        guard lines.count >= 2 else { return lines }
+        let sorted = lines.sorted { a, b in
+            let ay = a.rect?.minY ?? (Double(a.y) / 1000.0)
+            let by = b.rect?.minY ?? (Double(b.y) / 1000.0)
+            if abs(ay - by) > 0.008 { return ay < by }
+            let ax = a.rect?.minX ?? (Double(a.x) / 1000.0)
+            let bx = b.rect?.minX ?? (Double(b.x) / 1000.0)
+            return ax < bx
+        }
+        var out = sorted
+        var used = Set<Int>()
+        for i in 0..<sorted.count {
+            guard !used.contains(i), let r0 = sorted[i].rect else { continue }
+            var combinedRect = r0
+            var parts = [sorted[i].text]
+            var lastRect = r0
+            var chainIndices = [i]
+            while parts.count < 3 {
+                var nextMatch: Int?
+                var bestGap = Double.greatestFiniteMagnitude
+                for j in (i + 1)..<sorted.count where !used.contains(j) {
+                    guard let rj = sorted[j].rect else { continue }
+                    let gap = rj.minY - lastRect.maxY
+                    if gap < -0.004 { continue }
+                    let maxAllowedGap = max(lastRect.height, rj.height) * 1.25
+                    if gap > maxAllowedGap { break }
+                    let minH = min(lastRect.height, rj.height)
+                    let maxH = max(lastRect.height, rj.height)
+                    guard minH > 0, maxH <= minH * 1.75 else { continue }
+                    let leftAligned = abs(rj.minX - r0.minX) <= 0.035
+                    let overlapW = min(lastRect.maxX, rj.maxX) - max(lastRect.minX, rj.minX)
+                    let narrowerW = min(lastRect.width, rj.width)
+                    let horizOverlap = narrowerW > 0 && (overlapW / narrowerW) >= 0.55
+                    guard leftAligned || horizOverlap else { continue }
+                    if gap < bestGap {
+                        bestGap = gap
+                        nextMatch = j
+                    }
+                }
+                guard let j = nextMatch, let rj = sorted[j].rect else { break }
+                let candidateText = (parts + [sorted[j].text]).joined(separator: " ")
+                guard candidateText.count <= 140 else { break }
+                parts.append(sorted[j].text)
+                combinedRect = combinedRect.union(rj)
+                lastRect = rj
+                chainIndices.append(j)
+            }
+            if parts.count >= 2 {
+                for idx in chainIndices { used.insert(idx) }
+                let mergedText = parts.joined(separator: " ")
+                let mx = max(0, min(1000, Int((combinedRect.midX * 1000).rounded())))
+                let my = max(0, min(1000, Int((combinedRect.midY * 1000).rounded())))
+                out.append(DesktopLabel(text: mergedText, x: mx, y: my, rect: combinedRect, role: "text"))
+            }
+        }
+        return out
+    }
+}
+
 struct DesktopFrame {
     let stamp: String
     let display: CGDirectDisplayID
@@ -703,7 +913,9 @@ final class LiveDesktop: ObservableObject {
     private let stream = DesktopStream()
     private let sound = DesktopSound()
     private var latest: DesktopEvidence?
-    private var cachedAxLabels: (stamp: String, labels: [DesktopLabel])?
+    private var cachedAxLabels: (stamp: String, sig: UInt64, at: ContinuousClock.Instant, labels: [DesktopLabel])?
+    private var cachedOcrLabels: (stamp: String, sig: UInt64, at: ContinuousClock.Instant, labels: [DesktopLabel])?
+    var ocrFallbackOverride: ((DesktopFrame) -> [DesktopLabel])?
     private var running = false
     private var processing = false
     private var reserved = false
@@ -869,7 +1081,13 @@ final class LiveDesktop: ObservableObject {
         let imgW = frame.image.width
         let imgH = frame.image.height
         let axTarget = DesktopAccessibility.currentTarget(for: frame.display)
-        let precomputedLabels: [DesktopLabel]? = (cachedAxLabels?.stamp == frame.stamp) ? cachedAxLabels?.labels : nil
+        let frameSig = Self.frameSignature(frame.image)
+        let precomputedLabels: [DesktopLabel]? = {
+            guard let cached = cachedAxLabels else { return nil }
+            if cached.stamp == frame.stamp { return cached.labels }
+            if cached.sig == frameSig && cached.at.duration(to: .now) < .seconds(2) { return cached.labels }
+            return nil
+        }()
 
         let (labels, axMs, pixels, resizeMs) = try await Task.detached(priority: .userInitiated) {
             let foundLabels: [DesktopLabel]
@@ -900,7 +1118,7 @@ final class LiveDesktop: ObservableObject {
             VoiceTelemetry.shared.record(stage: "evidence.ax_cache", durationMs: 0, status: "hit",
                                          meta: ["labels": "\(labels.count)"])
         } else {
-            cachedAxLabels = (frame.stamp, labels)
+            cachedAxLabels = (frame.stamp, frameSig, .now, labels)
             VoiceTelemetry.shared.record(stage: "evidence.ax", durationMs: axMs, meta: [
                 "app": axTarget?.bundleID ?? "none",
                 "labels": "\(labels.count)",
@@ -940,7 +1158,9 @@ final class LiveDesktop: ObservableObject {
                                          meta: ["labels": "\(latest.labels.count)"])
             return latest.labels
         }
-        if let cached = cachedAxLabels, cached.stamp == frame.stamp {
+        let frameSig = Self.frameSignature(frame.image)
+        if let cached = cachedAxLabels,
+           (cached.stamp == frame.stamp || (cached.sig == frameSig && cached.at.duration(to: .now) < .seconds(2))) {
             VoiceTelemetry.shared.record(stage: "evidence.ax_cache", durationMs: 0, status: "hit",
                                          meta: ["labels": "\(cached.labels.count)"])
             return cached.labels
@@ -950,9 +1170,35 @@ final class LiveDesktop: ObservableObject {
         let result = await Task.detached(priority: .userInitiated) {
             axTarget.map { DesktopAccessibility.read(target: $0) } ?? []
         }.value
-        cachedAxLabels = (frame.stamp, result)
+        cachedAxLabels = (frame.stamp, frameSig, .now, result)
         VoiceTelemetry.shared.end(span, meta: [
             "app": axTarget?.bundleID ?? "none",
+            "labels": "\(result.count)",
+            "src": "\(frame.image.width)x\(frame.image.height)"
+        ])
+        return result
+    }
+
+    func ocrLabels(for frame: DesktopFrame) async -> [DesktopLabel] {
+        let frameSig = Self.frameSignature(frame.image)
+        if let cached = cachedOcrLabels,
+           (cached.stamp == frame.stamp || (cached.sig == frameSig && cached.at.duration(to: .now) < .seconds(3))) {
+            VoiceTelemetry.shared.record(stage: "evidence.ocr_cache", durationMs: 0, status: "hit",
+                                         meta: ["labels": "\(cached.labels.count)"])
+            return cached.labels
+        }
+        let span = VoiceTelemetry.shared.begin("evidence.ocr_fallback")
+        let result: [DesktopLabel]
+        if let override = ocrFallbackOverride {
+            result = override(frame)
+        } else {
+            let image = frame.image
+            result = await Task.detached(priority: .userInitiated) {
+                DesktopOCR.readLabels(image)
+            }.value
+        }
+        cachedOcrLabels = (frame.stamp, frameSig, .now, result)
+        VoiceTelemetry.shared.end(span, meta: [
             "labels": "\(result.count)",
             "src": "\(frame.image.width)x\(frame.image.height)"
         ])
@@ -1008,6 +1254,7 @@ final class LiveDesktop: ObservableObject {
         newest = nil
         latest = nil
         cachedAxLabels = nil
+        cachedOcrLabels = nil
         preview = nil
         liveFrameCount = 0
         liveFPS = 0

@@ -1884,5 +1884,298 @@ extension VoiceSessionTests {
         XCTAssertEqual(session.lastActionOutcome, .verified("Wrote Hello World."))
         session.end()
     }
+
+    func testYouTubeOpenVideoAXOCRFallbackAndPrematureScrollDoneGuard() async throws {
+        // 1. AgentClickIntent parses "Open <video title>" / "Play <video title>" and handles YouTube AX cards
+        let ytIntent = try XCTUnwrap(AgentClickIntent.parse("Open Apple will never make a Mac like this again."))
+        XCTAssertEqual(ytIntent.label, "Apple will never make a Mac like this again")
+        XCTAssertEqual(AgentClickIntent.parse("Open the video Apple will never make a Mac like this again")?.label,
+                       "Apple will never make a Mac like this again")
+        XCTAssertEqual(AgentClickIntent.parse("Play Apple will never make a Mac like this again")?.label,
+                       "Apple will never make a Mac like this again")
+        XCTAssertEqual(AgentClickIntent.parse("Open Mac and iPad Comparison")?.label, "Mac and iPad Comparison")
+        // Generic targets and multi-step commands must NOT be hijacked by open-item click matching
+        XCTAssertNil(AgentClickIntent.parse("Open the video"))
+        XCTAssertNil(AgentClickIntent.parse("Try to run the video"))
+        XCTAssertNil(AgentClickIntent.parse("Open the second video"))
+        XCTAssertNil(AgentClickIntent.parse("Click Search and type hello"))
+        XCTAssertNil(AgentClickIntent.parse("Open draw.io and draw the pyramids"))
+
+        // YouTube video card often exposes duplicate heading + link + thumbnail link near the same coordinates.
+        let ytLabels = [
+            DesktopLabel(text: "Home", x: 70, y: 180, role: "link"),
+            DesktopLabel(text: "Apple", x: 260, y: 120, role: "button"),
+            DesktopLabel(text: "Apple Will Never Make a Mac Like This Again", x: 420, y: 520, role: "heading"),
+            DesktopLabel(text: "Apple Will Never Make a Mac Like This Again by Luke Miani 14 minutes, 22 seconds 520,123 views",
+                         x: 420, y: 518, role: "link"),
+            DesktopLabel(text: "Apple Will Never Make a Mac Like This Again", x: 420, y: 420, role: "link")
+        ]
+        let resolvedYT = try XCTUnwrap(ytIntent.resolve(in: ytLabels))
+        XCTAssertEqual(resolvedYT.action, .click(x: 420, y: 420, button: .left, clicks: 1))
+
+        // Tolerates minor Whisper slip on a long title ("that" vs "this")
+        let slipIntent = try XCTUnwrap(AgentClickIntent.parse("Open Apple will never make a Mac like that again."))
+        XCTAssertNotNil(slipIntent.resolve(in: ytLabels))
+
+        // Proportional keyword scoring ranks the full video title ahead of a single-word "Apple" chip
+        let compact = DesktopAccessibility.formatCompact(ytLabels, goal: "Open Apple will never make a Mac like this again.", maxItems: 2)
+        XCTAssertTrue(compact.contains("Apple Will Never Make a Mac Like This Again"))
+
+        // 2. Multi-line OCR merging combines wrapped 2-line YouTube titles into one clickable label
+        let wrappedOCR = DesktopOCR.mergeAdjacentLines([
+            DesktopLabel(text: "Apple will never make a Mac", x: 430, y: 490,
+                         rect: CGRect(x: 0.34, y: 0.48, width: 0.18, height: 0.022), role: "text"),
+            DesktopLabel(text: "like this again", x: 395, y: 516,
+                         rect: CGRect(x: 0.34, y: 0.506, width: 0.11, height: 0.022), role: "text"),
+            DesktopLabel(text: "Unrelated Video", x: 720, y: 490,
+                         rect: CGRect(x: 0.64, y: 0.48, width: 0.16, height: 0.022), role: "text")
+        ])
+        let resolvedOCR = try XCTUnwrap(ytIntent.resolve(in: wrappedOCR))
+        if case .click(let x, let y, .left, 1) = resolvedOCR.action {
+            XCTAssertTrue((380...480).contains(x))
+            XCTAssertTrue((490...520).contains(y))
+        } else {
+            XCTFail("Expected click on merged wrapped OCR title, got \(resolvedOCR.action)")
+        }
+
+        // 3. AgentPlanGuard strips premature `done` bundled after `scroll` on non-scroll goals
+        let badScrollDone = AgentStep.parsePlan(#"{"steps":[{"action":"scroll","direction":"down"},{"action":"done","summary":"scroll down"}]}"#)
+        XCTAssertEqual(badScrollDone.count, 2)
+        let sanitized = AgentPlanGuard.sanitizePlan(badScrollDone, goal: "Open Apple will never make a Mac like this again.")
+        XCTAssertEqual(sanitized.count, 1)
+        XCTAssertEqual(sanitized[0].action, .scroll(x: 500, y: 500, dy: -6))
+        // Still allows scroll+done when the user genuinely only asked to scroll
+        XCTAssertEqual(AgentPlanGuard.sanitizePlan(badScrollDone, goal: "Scroll down a bit more").count, 2)
+        // Still allows click+type+done batched sequences
+        let validBatch = AgentStep.parsePlan(#"{"steps":[{"action":"click","x":400,"y":260},{"action":"type_text","text":"Hi","submit":false},{"action":"done","summary":"Done"}]}"#)
+        XCTAssertEqual(AgentPlanGuard.sanitizePlan(validBatch, goal: "Type Hi in the field").count, 3)
+
+        // 4. End-to-end: when AX misses the YouTube title, on-demand OCR fallback clicks it with 0 LLM calls
+        final class NeverCalledForOCRProvider: NSObject, AneesVoiceProvider {
+            var calls = 0
+            func unavailableReason(_ model: String, mode: String) -> String? { nil }
+            func generate(_ text: String, model: String, mode: String, prior: Data,
+                          update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                calls += 1
+                done(nil, "Should not invoke LLM when OCR fallback resolves visible video title")
+            }
+            func cancelGeneration() {}
+        }
+
+        let image = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
+            NSColor.white.setFill(); rect.fill(); return true
+        }
+        let cg = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        VoiceTelemetry.shared.clear()
+        let ocrProvider = NeverCalledForOCRProvider()
+        let ocrSession = VoiceSession(provider: ocrProvider, model: "qwen.iq3", mode: "Hybrid", close: {})
+        ocrSession.muted = true
+        ocrSession.startLiveStream = { desk in
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: cg),
+                                 labels: [DesktopLabel(text: "Reload", x: 80, y: 50, role: "button")])
+            desk.ocrFallbackOverride = { _ in wrappedOCR }
+        }
+        var ocrExecuted: [AgentAction] = []
+        ocrSession.executeAgentAction = { action, _, _ in
+            ocrExecuted.append(action)
+            return action.title
+        }
+        ocrSession.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        try await Task.sleep(for: .milliseconds(50))
+        ocrSession.submitDesktopText("Open Apple will never make a Mac like this again.")
+        for _ in 0..<40 where ocrSession.phase != .idle {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertEqual(ocrProvider.calls, 0)
+        XCTAssertEqual(ocrExecuted.count, 1)
+        XCTAssertEqual(ocrSession.lastActionOutcome?.tag, "Verified")
+        let ocrSummary = try XCTUnwrap(VoiceTelemetry.shared.recentEvents.last { $0.stage == "turn.summary" })
+        XCTAssertEqual(ocrSummary.meta["route"], "ocr_click")
+        ocrSession.end()
+
+        // 5. End-to-end replay of the exact log bug:
+        // Video is initially off-screen, model returns `{"steps":[{"action":"scroll","direction":"down"},{"action":"done","summary":"scroll down"}]}`,
+        // guard strips the fake queued `done`, Step 1 scrolls, video appears on the post-scroll frame,
+        // and Step 2 clicks the video directly without calling Qwen a second time!
+        final class ScrollDoneBugProvider: NSObject, AneesVoiceProvider {
+            var calls = 0
+            func unavailableReason(_ model: String, mode: String) -> String? { nil }
+            func generate(_ text: String, model: String, mode: String, prior: Data,
+                          update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                calls += 1
+                update(#"{"steps":[{"action":"scroll","direction":"down"},{"action":"done","summary":"scroll down"}]}"#)
+                done(Data([1]), nil)
+            }
+            func generateLiveAgent(_ text: String, model: String, mode: String, stamp: String, ocr: String,
+                                   update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                generate(text, model: model, mode: mode, prior: Data(), update: update, done: done)
+            }
+            func cancelGeneration() {}
+        }
+
+        let scrollProvider = ScrollDoneBugProvider()
+        let scrollSession = VoiceSession(provider: scrollProvider, model: "qwen.iq3", mode: "Hybrid", close: {})
+        scrollSession.muted = true
+        scrollSession.startLiveStream = { desk in
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: cg),
+                                 labels: [DesktopLabel(text: "Home", x: 70, y: 180, role: "link")])
+            desk.ocrFallbackOverride = { _ in [] }
+        }
+        var scrollExecuted: [AgentAction] = []
+        scrollSession.executeAgentAction = { action, _, _ in
+            scrollExecuted.append(action)
+            if case .scroll = action {
+                // Video scrolls into view after Step 1!
+                scrollSession.desktop?.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: cg),
+                                                       labels: ytLabels)
+            }
+            return action.title
+        }
+        scrollSession.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        try await Task.sleep(for: .milliseconds(50))
+        scrollSession.submitDesktopText("Open Apple will never make a Mac like this again.")
+        for _ in 0..<60 where scrollSession.phase != .idle {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertEqual(scrollProvider.calls, 1, "Post-scroll AX resolution should click without a 2nd LLM turn")
+        XCTAssertEqual(scrollExecuted, [
+            .scroll(x: 500, y: 500, dy: -6),
+            .click(x: 420, y: 420, button: .left, clicks: 1)
+        ])
+        XCTAssertEqual(scrollSession.lastActionOutcome?.tag, "Verified")
+        scrollSession.end()
+
+        // 6. End-to-end: if model insists on `done` without ever performing any substantive action,
+        // outcome MUST be Sent (unverified), NEVER Verified.
+        final class AlwaysDoneProvider: NSObject, AneesVoiceProvider {
+            var calls = 0
+            func unavailableReason(_ model: String, mode: String) -> String? { nil }
+            func generate(_ text: String, model: String, mode: String, prior: Data,
+                          update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                calls += 1
+                update(#"{"action":"done","summary":"Done"}"#)
+                done(Data([1]), nil)
+            }
+            func generateLiveAgent(_ text: String, model: String, mode: String, stamp: String, ocr: String,
+                                   update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                generate(text, model: model, mode: mode, prior: Data(), update: update, done: done)
+            }
+            func cancelGeneration() {}
+        }
+
+        let alwaysDoneProvider = AlwaysDoneProvider()
+        let unverifiedSession = VoiceSession(provider: alwaysDoneProvider, model: "qwen.iq3", mode: "Hybrid", close: {})
+        unverifiedSession.muted = true
+        unverifiedSession.startLiveStream = { desk in
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: cg),
+                                 labels: [DesktopLabel(text: "Home", x: 70, y: 180, role: "link")])
+            desk.ocrFallbackOverride = { _ in [] }
+        }
+        unverifiedSession.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        try await Task.sleep(for: .milliseconds(50))
+        unverifiedSession.submitDesktopText("It's not opened yet.")
+        for _ in 0..<50 where unverifiedSession.phase != .idle {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertEqual(alwaysDoneProvider.calls, 2, "Should reject premature done once with a nudge before stopping unverified")
+        XCTAssertEqual(unverifiedSession.lastActionOutcome?.tag, "Sent (unverified)")
+        unverifiedSession.end()
+
+        // 7. Exact phrasing & spacing from live YouTube log:
+        // "Open the video with title, This tiny PC has 192 GB of RAM." vs "This Tiny PC Has 192GB of RAM and AMD's New Ryzen AI Max+ 495!"
+        let ramIntent = try XCTUnwrap(AgentClickIntent.parse("Open the video with title, This tiny PC has 192 GB of RAM."))
+        XCTAssertEqual(ramIntent.label, "This tiny PC has 192 GB of RAM")
+        XCTAssertEqual(AgentClickIntent.parse("Open the video with the title This tiny PC has 192 GB of RAM")?.label,
+                       "This tiny PC has 192 GB of RAM")
+        let ramCardLabels = [
+            DesktopLabel(text: "Terminal-Bench: Evaluating AI Agents | Stanford CS329Z Guest Lecture with Alex ...", x: 580, y: 555, role: "link"),
+            DesktopLabel(text: "This Tiny PC Has 192GB of RAM and AMD's New Ryzen AI Max+ 495!", x: 860, y: 555, role: "link")
+        ]
+        XCTAssertEqual(ramIntent.resolve(in: ramCardLabels)?.action,
+                       .click(x: 860, y: 555, button: .left, clicks: 1))
+
+        // Generic stop words like "has" or "title" in browser tabs must NOT trick hasGoalMatch into skipping OCR fallback
+        let chromeTabsOnly = [
+            DesktopLabel(text: "Page title settings", x: 120, y: 40, role: "tab"),
+            DesktopLabel(text: "GitHub - repo has updates", x: 240, y: 40, role: "tab")
+        ]
+        XCTAssertFalse(DesktopAccessibility.hasGoalMatch(labels: chromeTabsOnly,
+                                                         goal: "Open the video with title, This tiny PC has 192 GB of RAM."))
+        XCTAssertTrue(DesktopAccessibility.hasGoalMatch(labels: ramCardLabels,
+                                                        goal: "Open the video with title, This tiny PC has 192 GB of RAM."))
+
+        // Real Vision OCR on a rendered 2-line YouTube card matches "192 GB" against "192GB"
+        let cardImage = NSImage(size: NSSize(width: 1000, height: 600), flipped: false) { rect in
+            NSColor.white.setFill()
+            rect.fill()
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.boldSystemFont(ofSize: 22),
+                .foregroundColor: NSColor.black
+            ]
+            ("This Tiny PC Has 192GB of RAM and AMD's" as NSString).draw(at: NSPoint(x: 520, y: 240), withAttributes: attrs)
+            ("New Ryzen AI Max+ 495!" as NSString).draw(at: NSPoint(x: 520, y: 210), withAttributes: attrs)
+            return true
+        }
+        var cardRect = NSRect(origin: .zero, size: cardImage.size)
+        let cardCG = try XCTUnwrap(cardImage.cgImage(forProposedRect: &cardRect, context: nil, hints: nil))
+        let realOCRLabels = DesktopOCR.readLabels(cardCG)
+        let resolvedFromRealOCR = try XCTUnwrap(ramIntent.resolve(in: realOCRLabels))
+        if case .click(let rx, let ry, .left, 1) = resolvedFromRealOCR.action {
+            XCTAssertTrue((500...960).contains(rx), "Unexpected OCR x=\(rx)")
+            XCTAssertTrue((500...700).contains(ry), "Unexpected OCR y=\(ry)")
+        } else {
+            XCTFail("Expected click from real Vision OCR, got \(resolvedFromRealOCR.action)")
+        }
+
+        // 8. Blind model click on empty white space (`[click(808, 215), done]`) that causes zero screen change
+        // must NOT accept the queued `done` as Verified.
+        final class EmptySpaceClickProvider: NSObject, AneesVoiceProvider {
+            var calls = 0
+            func unavailableReason(_ model: String, mode: String) -> String? { nil }
+            func generate(_ text: String, model: String, mode: String, prior: Data,
+                          update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                calls += 1
+                if calls == 1 {
+                    update(#"{"steps":[{"action":"click","x":808,"y":215},{"action":"done","summary":"Done"}]}"#)
+                } else {
+                    update(#"{"action":"done","summary":"Done"}"#)
+                }
+                done(Data([1]), nil)
+            }
+            func generateLiveAgent(_ text: String, model: String, mode: String, stamp: String, ocr: String,
+                                   update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                generate(text, model: model, mode: mode, prior: Data(), update: update, done: done)
+            }
+            func cancelGeneration() {}
+        }
+
+        let emptyClickProvider = EmptySpaceClickProvider()
+        let emptyClickSession = VoiceSession(provider: emptyClickProvider, model: "qwen.iq3", mode: "Hybrid", close: {})
+        emptyClickSession.muted = true
+        emptyClickSession.startLiveStream = { desk in
+            // Inject two identical frames so liveFrameCount > 1 (simulating live ScreenCaptureKit stream).
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: cg),
+                                 labels: [DesktopLabel(text: "Home", x: 70, y: 180, role: "link")])
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: cg),
+                                 labels: [DesktopLabel(text: "Home", x: 70, y: 180, role: "link")])
+            desk.ocrFallbackOverride = { _ in [] }
+        }
+        emptyClickSession.executeAgentAction = { action, _, _ in
+            // Screen does NOT change after clicking empty space — new frame stamp, identical pixels.
+            emptyClickSession.desktop?.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: cg),
+                                                       labels: [DesktopLabel(text: "Home", x: 70, y: 180, role: "link")])
+            return action.title
+        }
+        emptyClickSession.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        try await Task.sleep(for: .milliseconds(50))
+        emptyClickSession.submitDesktopText("Open the video with title, Nonexistent Video Title")
+        for _ in 0..<80 where emptyClickSession.phase != .idle {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertGreaterThanOrEqual(emptyClickProvider.calls, 2, "Missed click with no screen change must drop queued done")
+        XCTAssertEqual(emptyClickSession.lastActionOutcome?.tag, "Sent (unverified)")
+        emptyClickSession.end()
+    }
 }
 #endif
+

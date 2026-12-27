@@ -849,10 +849,13 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     return labels
                 }
 
-                // Instant local Accessibility click/double-click/right-click/move resolution
-                // (e.g. "Click on New Mail", "Double click and Blank Workbook").
-                if instantPlan.isEmpty, initialHistory.isEmpty, desk.newest != nil {
-                    if let clickIntent = AgentClickIntent.parse(effectiveGoal) {
+                // Instant local Accessibility (with on-demand Vision OCR fallback) click,
+                // open-visible-item, double-click, right-click, and move resolution
+                // (e.g. "Click on New Mail", "Double click and Blank Workbook",
+                // "Open Apple will never make a Mac like this again.").
+                let parsedClickIntent = AgentClickIntent.parse(effectiveGoal)
+                if instantPlan.isEmpty, initialHistory.isEmpty, let frame = desk.newest {
+                    if let clickIntent = parsedClickIntent {
                         let axSpan = VoiceTelemetry.shared.begin("ax_resolve", turnId: metrics.turnId)
                         let labels = await loadInstantLabels()
                         guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
@@ -862,7 +865,21 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         let axMs = VoiceTelemetry.shared.end(axSpan, status: !instantPlan.isEmpty ? "hit" : "miss",
                                                              meta: ["labels": "\(labels.count)"])
                         metrics.axMs += axMs
-                        if !instantPlan.isEmpty { metrics.route = "ax_click" }
+                        if !instantPlan.isEmpty {
+                            metrics.route = "ax_click"
+                        } else {
+                            // On-demand Vision OCR fallback when AX misses a visible title/link
+                            // (e.g. wrapped YouTube video titles or custom web canvases).
+                            let ocrLabels = await desk.ocrLabels(for: frame)
+                            guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
+                            if let resolved = clickIntent.resolve(in: ocrLabels) {
+                                instantPlan = [resolved]
+                                metrics.route = "ocr_click"
+                                VoiceTelemetry.shared.record(stage: "ocr_resolve", status: "hit",
+                                                             turnId: metrics.turnId,
+                                                             meta: ["labels": "\(ocrLabels.count)"])
+                            }
+                        }
                     } else if let intent = DesktopIntent.parse(effectiveGoal), !intent.annotate {
                         let axSpan = VoiceTelemetry.shared.begin("ax_resolve", turnId: metrics.turnId)
                         let labels = await loadInstantLabels()
@@ -1056,14 +1073,26 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 let preferOfflineDrawIO = AgentExecutor.findInstalledApp(named: "draw.io") != nil
                 let simpleOpenApp = AgentPromptBuilder.isSimpleOpenAppGoal(effectiveGoal)
                 let singleClickGoal = AgentPromptBuilder.isSingleClickGoal(effectiveGoal)
+                // Carry prior goal keywords into UI ranking when a follow-up references the previous turn
+                // (e.g. "It's not opened yet." after "Open Apple will never make a Mac like this again.").
+                let uiSearchGoal: String = {
+                    if AgentPromptBuilder.referencesPriorContext(effectiveGoal),
+                       let priorEntry = self.recentAgentContext.last {
+                        let priorGoal = priorEntry.components(separatedBy: " => ").first ?? priorEntry
+                        return "\(effectiveGoal) \(priorGoal)"
+                    }
+                    return effectiveGoal
+                }()
                 var openedURLHosts: Set<String> = []
                 var openedApps: Set<String> = []
                 var recentActionKeys: [String] = []
+                var executedActions: [AgentAction] = []
                 var plannedQueue: [AgentStep] = []
                 var lastEvidence: DesktopEvidence?
                 var executionErrorCount = 0
                 var repeatedClickNudges = 0
                 var oscillationCount = 0
+                var prematureDoneNudges = 0
                 for stepNum in (history.count + 1)...maxSteps {
                     try Task.checkCancellation()
                     guard self.epoch == turn, self.desktop === desk, self.handsFree else { return }
@@ -1075,6 +1104,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     var stepModelMs: Double = 0
                     var fastStructuredStep = false
                     var fastSpreadsheetStep = false
+                    var stepFromDirectResolve = false
                     var evidence: DesktopEvidence?
                     let stepFromQueue = !plannedQueue.isEmpty
                     metrics.steps = stepNum
@@ -1092,6 +1122,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         fastSpreadsheetStep = !fastDiagramStep &&
                             AgentPromptBuilder.isSpreadsheetGoal(effectiveGoal, frontApp: frontApp, visibleApp: visibleApp) && noRealStepYet
                         fastStructuredStep = fastDiagramStep || fastSpreadsheetStep
+                        var directResolvedStep: AgentStep? = nil
                         if fastStructuredStep {
                             evidence = nil
                             self.agentProgress = fastSpreadsheetStep
@@ -1100,133 +1131,213 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         } else {
                             self.agentProgress = "Step \(stepNum)/\(maxSteps) · Reading live screen…"
                             self.phase = .readingScreen
-                            evidence = try await desk.reserve()
-                            lastEvidence = evidence
+                            var reservedEvidence = try await desk.reserve()
                             stepAxMs = desk.lastProcessTimings.axMs
                             stepVisionMs = desk.lastProcessTimings.visionProjectMs
                             metrics.axMs += stepAxMs
                             metrics.pixelResizeMs += desk.lastProcessTimings.resizeMs
                             metrics.visionProjectMs += stepVisionMs
-                        }
-                        guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else {
-                            desk.release(); return
-                        }
-                        let prompt = AgentPromptBuilder.prompt(goal: effectiveGoal, frontApp: frontApp,
-                                                               visibleApp: visibleApp, openApps: openApps,
-                                                               recentContext: self.recentAgentContext,
-                                                               customInstructions: settings.promptContextBlock,
-                                                               step: stepNum, maxSteps: maxSteps,
-                                                               history: history,
-                                                               preferOfflineDrawIO: preferOfflineDrawIO)
-                        self.agentProgress = fastSpreadsheetStep
-                            ? "Step \(stepNum) · Building Excel template…"
-                            : (fastDiagramStep
-                                ? "Step \(stepNum) · Building draw.io diagram…"
-                                : "Step \(stepNum)/\(maxSteps) · Planning next action…")
-                        self.phase = .proposing
-                        self.updateBar()
-
-                        let modelSpan = VoiceTelemetry.shared.begin("model.generate", turnId: metrics.turnId, step: stepNum)
-                        var firstTokenLogged = false
-                        let rawResponse: String = try await withCheckedThrowingContinuation { continuation in
-                            var buffer = ""
-                            var resumed = false
-                            let finishOnce: (Result<String, Error>) -> Void = { result in
-                                guard !resumed else { return }
-                                resumed = true
-                                continuation.resume(with: result)
+                            guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else {
+                                desk.release(); return
                             }
-                            let onChunk: (String) -> Void = { [weak self] chunk in
-                                if !firstTokenLogged && !chunk.isEmpty {
-                                    firstTokenLogged = true
-                                    let ttft = modelSpan.elapsedMs
-                                    Task { @MainActor in
-                                        if stepTtftMs == nil { stepTtftMs = ttft }
-                                        if metrics.firstTokenMs == nil { metrics.firstTokenMs = ttft }
-                                        VoiceTelemetry.shared.record(stage: "model.ttft", durationMs: ttft,
-                                                                     turnId: metrics.turnId, step: stepNum,
-                                                                     meta: ["model": self?.selection ?? ""])
+                            // After scrolling or navigating inside the agent loop, re-check if the requested
+                            // visible target appeared on screen so we can click it immediately without another
+                            // multi-second model turn. Also enrich sparse/unmatched AX trees with on-demand OCR.
+                            var combinedLabels = reservedEvidence.labels
+                            if stepNum > 1, let clickIntent = parsedClickIntent {
+                                directResolvedStep = clickIntent.resolve(in: combinedLabels)
+                            }
+                            let needsOcrEnrichment = directResolvedStep == nil &&
+                                (combinedLabels.count < 8 || !DesktopAccessibility.hasGoalMatch(labels: combinedLabels, goal: uiSearchGoal))
+                            if needsOcrEnrichment {
+                                let ocrLabels = await desk.ocrLabels(for: reservedEvidence.frame)
+                                guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else {
+                                    desk.release(); return
+                                }
+                                if !ocrLabels.isEmpty {
+                                    combinedLabels = DesktopAccessibility.deduplicateAndSort(combinedLabels + ocrLabels)
+                                    reservedEvidence = DesktopEvidence(
+                                        frame: reservedEvidence.frame,
+                                        labels: combinedLabels,
+                                        processed: reservedEvidence.processed,
+                                        audio: reservedEvidence.audio
+                                    )
+                                    if stepNum > 1, let clickIntent = parsedClickIntent {
+                                        directResolvedStep = clickIntent.resolve(in: ocrLabels) ?? clickIntent.resolve(in: combinedLabels)
                                     }
                                 }
-                                if buffer.utf8.count <= 16384 { buffer += chunk }
-                                Task { @MainActor [weak self] in
-                                    guard let self, self.epoch == turn, self.phase == .proposing else { return }
-                                    self.agentProgress = "Step \(stepNum)/\(maxSteps) · Qwen planning (\(buffer.count) chars)…"
-                                    self.updateBar()
+                            }
+                            evidence = reservedEvidence
+                            lastEvidence = reservedEvidence
+                        }
+                        if let resolved = directResolvedStep {
+                            desk.release()
+                            stepFromDirectResolve = true
+                            VoiceTelemetry.shared.record(stage: "ax_resolve", status: "hit",
+                                                         turnId: metrics.turnId, step: stepNum,
+                                                         meta: ["labels": "\(evidence?.labels.count ?? 0)", "post_scroll": "true"])
+                            step = resolved
+                        } else {
+                            let prompt = AgentPromptBuilder.prompt(goal: effectiveGoal, frontApp: frontApp,
+                                                                   visibleApp: visibleApp, openApps: openApps,
+                                                                   recentContext: self.recentAgentContext,
+                                                                   customInstructions: settings.promptContextBlock,
+                                                                   step: stepNum, maxSteps: maxSteps,
+                                                                   history: history,
+                                                                   preferOfflineDrawIO: preferOfflineDrawIO)
+                            self.agentProgress = fastSpreadsheetStep
+                                ? "Step \(stepNum) · Building Excel template…"
+                                : (fastDiagramStep
+                                    ? "Step \(stepNum) · Building draw.io diagram…"
+                                    : "Step \(stepNum)/\(maxSteps) · Planning next action…")
+                            self.phase = .proposing
+                            self.updateBar()
+
+                            let modelSpan = VoiceTelemetry.shared.begin("model.generate", turnId: metrics.turnId, step: stepNum)
+                            var firstTokenLogged = false
+                            let rawResponse: String = try await withCheckedThrowingContinuation { continuation in
+                                var buffer = ""
+                                var resumed = false
+                                let finishOnce: (Result<String, Error>) -> Void = { result in
+                                    guard !resumed else { return }
+                                    resumed = true
+                                    continuation.resume(with: result)
                                 }
-                            }
-                            let onDone: (Data?, String?) -> Void = { ids, error in
-                                if let error { finishOnce(.failure(ScreenFailure(message: error))) }
-                                else if ids == nil { finishOnce(.failure(ScreenFailure(message: "Stopped."))) }
-                                else { finishOnce(.success(buffer)) }
-                            }
-                            if fastStructuredStep {
-                                if let runAgentText = provider.generateAgentText {
-                                    runAgentText(prompt, self.selection, self.mode, onChunk, onDone)
+                                let onChunk: (String) -> Void = { [weak self] chunk in
+                                    if !firstTokenLogged && !chunk.isEmpty {
+                                        firstTokenLogged = true
+                                        let ttft = modelSpan.elapsedMs
+                                        Task { @MainActor in
+                                            if stepTtftMs == nil { stepTtftMs = ttft }
+                                            if metrics.firstTokenMs == nil { metrics.firstTokenMs = ttft }
+                                            VoiceTelemetry.shared.record(stage: "model.ttft", durationMs: ttft,
+                                                                         turnId: metrics.turnId, step: stepNum,
+                                                                         meta: ["model": self?.selection ?? ""])
+                                        }
+                                    }
+                                    if buffer.utf8.count <= 16384 { buffer += chunk }
+                                    Task { @MainActor [weak self] in
+                                        guard let self, self.epoch == turn, self.phase == .proposing else { return }
+                                        self.agentProgress = "Step \(stepNum)/\(maxSteps) · Qwen planning (\(buffer.count) chars)…"
+                                        self.updateBar()
+                                    }
+                                }
+                                let onDone: (Data?, String?) -> Void = { ids, error in
+                                    if let error { finishOnce(.failure(ScreenFailure(message: error))) }
+                                    else if ids == nil { finishOnce(.failure(ScreenFailure(message: "Stopped."))) }
+                                    else { finishOnce(.success(buffer)) }
+                                }
+                                if fastStructuredStep {
+                                    if let runAgentText = provider.generateAgentText {
+                                        runAgentText(prompt, self.selection, self.mode, onChunk, onDone)
+                                    } else {
+                                        provider.generate(prompt, model: self.selection, mode: self.mode, prior: Data(),
+                                                          update: onChunk, done: onDone)
+                                    }
+                                } else if let evidence, desk.visual, let runAgent = provider.generateLiveAgent ?? provider.generateLive {
+                                    runAgent(prompt, self.selection, self.mode, evidence.frame.stamp, evidence.compactText(for: uiSearchGoal), onChunk, onDone)
                                 } else {
-                                    provider.generate(prompt, model: self.selection, mode: self.mode, prior: Data(),
+                                    let body = "\(evidence?.compactText(for: uiSearchGoal) ?? "")\n\(prompt)"
+                                    provider.generate(body, model: self.selection, mode: self.mode, prior: Data(),
                                                       update: onChunk, done: onDone)
                                 }
-                            } else if let evidence, desk.visual, let runAgent = provider.generateLiveAgent ?? provider.generateLive {
-                                runAgent(prompt, self.selection, self.mode, evidence.frame.stamp, evidence.compactText(for: effectiveGoal), onChunk, onDone)
-                            } else {
-                                let body = "\(evidence?.compactText(for: effectiveGoal) ?? "")\n\(prompt)"
-                                provider.generate(body, model: self.selection, mode: self.mode, prior: Data(),
-                                                  update: onChunk, done: onDone)
                             }
-                        }
-                        desk.release()
-                        stepModelMs = VoiceTelemetry.shared.end(modelSpan, meta: [
-                            "model": self.selection,
-                            "mode": self.mode,
-                            "prompt_chars": "\(prompt.count)",
-                            "reply_chars": "\(rawResponse.count)",
-                            "structured": fastStructuredStep ? "true" : "false"
-                        ])
-                        metrics.modelTotalMs += stepModelMs
-                        guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
+                            desk.release()
+                            stepModelMs = VoiceTelemetry.shared.end(modelSpan, meta: [
+                                "model": self.selection,
+                                "mode": self.mode,
+                                "prompt_chars": "\(prompt.count)",
+                                "reply_chars": "\(rawResponse.count)",
+                                "structured": fastStructuredStep ? "true" : "false"
+                            ])
+                            metrics.modelTotalMs += stepModelMs
+                            guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
 
-                        let trimmed = rawResponse.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let parsedPlan = AgentStep.parsePlan(trimmed)
-                        guard let firstStep = parsedPlan.first else {
-                            let preview = String(trimmed.prefix(120))
-                            let stepDur = stepStartedAt.duration(to: .now)
-                            let stepMs = Double(stepDur.components.seconds) * 1000.0 + Double(stepDur.components.attoseconds) / 1e15
-                            VoiceTelemetry.shared.record(stage: "model.parse", status: "error",
-                                                         turnId: metrics.turnId, step: stepNum,
-                                                         meta: ["reply_chars": "\(trimmed.count)", "reply_preview": preview])
-                            VoiceTelemetry.shared.recordStepSummary(
-                                turnId: metrics.turnId, step: stepNum, action: "parse_error",
-                                thought: "", result: "Unparseable: \(preview)", status: "error",
-                                durationMs: stepMs, meta: ["model_ms": VoiceTelemetry.formatMs(stepModelMs)]
-                            )
-                            let lowerTrimmed = trimmed.lowercased()
-                            let looksLikeScaffolding = lowerTrimmed.hasPrefix("thought:") ||
-                                lowerTrimmed.hasPrefix("action:") ||
-                                lowerTrimmed.hasPrefix("step ") ||
-                                lowerTrimmed.hasPrefix("observation:") ||
-                                trimmed.contains("{") || trimmed.contains("```")
-                            if stepNum == 1 && !trimmed.isEmpty && !looksLikeScaffolding && AgentPromptBuilder.isQuestionGoal(effectiveGoal) {
-                                self.recordAgentContext(goal: effectiveGoal, outcome: trimmed)
-                                self.agentProgress = nil
-                                self.finishOutcome(.verified(trimmed), turn: turn)
-                                return
+                            let trimmed = rawResponse.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let rawPlan = AgentStep.parsePlan(trimmed)
+                            let parsedPlan = AgentPlanGuard.sanitizePlan(rawPlan, goal: effectiveGoal)
+                            if parsedPlan.count < rawPlan.count {
+                                VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
+                                                             turnId: metrics.turnId, step: stepNum,
+                                                             meta: ["reason": "stripped_post_scroll_plan",
+                                                                    "dropped": "\(rawPlan.count - parsedPlan.count)"])
                             }
-                            let hint = AgentStep.parseFailureHint(trimmed)
-                            history.append("Step \(stepNum): invalid reply (\(preview.prefix(40))) — \(hint)")
-                            if history.filter({ $0.contains("invalid reply") }).count >= 3 {
-                                throw ScreenFailure(message: "Qwen returned an unreadable action step. Stopped safely.")
+                            guard let firstStep = parsedPlan.first else {
+                                let preview = String(trimmed.prefix(120))
+                                let stepDur = stepStartedAt.duration(to: .now)
+                                let stepMs = Double(stepDur.components.seconds) * 1000.0 + Double(stepDur.components.attoseconds) / 1e15
+                                VoiceTelemetry.shared.record(stage: "model.parse", status: "error",
+                                                             turnId: metrics.turnId, step: stepNum,
+                                                             meta: ["reply_chars": "\(trimmed.count)", "reply_preview": preview])
+                                VoiceTelemetry.shared.recordStepSummary(
+                                    turnId: metrics.turnId, step: stepNum, action: "parse_error",
+                                    thought: "", result: "Unparseable: \(preview)", status: "error",
+                                    durationMs: stepMs, meta: ["model_ms": VoiceTelemetry.formatMs(stepModelMs)]
+                                )
+                                let lowerTrimmed = trimmed.lowercased()
+                                let looksLikeScaffolding = lowerTrimmed.hasPrefix("thought:") ||
+                                    lowerTrimmed.hasPrefix("action:") ||
+                                    lowerTrimmed.hasPrefix("step ") ||
+                                    lowerTrimmed.hasPrefix("observation:") ||
+                                    trimmed.contains("{") || trimmed.contains("```")
+                                if stepNum == 1 && !trimmed.isEmpty && !looksLikeScaffolding && AgentPromptBuilder.isQuestionGoal(effectiveGoal) {
+                                    self.recordAgentContext(goal: effectiveGoal, outcome: trimmed)
+                                    self.agentProgress = nil
+                                    self.finishOutcome(.verified(trimmed), turn: turn)
+                                    return
+                                }
+                                let hint = AgentStep.parseFailureHint(trimmed)
+                                history.append("Step \(stepNum): invalid reply (\(preview.prefix(40))) — \(hint)")
+                                if history.filter({ $0.contains("invalid reply") }).count >= 3 {
+                                    throw ScreenFailure(message: "Qwen returned an unreadable action step. Stopped safely.")
+                                }
+                                continue
                             }
-                            continue
-                        }
-                        step = firstStep
-                        if parsedPlan.count > 1 {
-                            plannedQueue.append(contentsOf: parsedPlan.dropFirst())
+                            step = firstStep
+                            if parsedPlan.count > 1 {
+                                plannedQueue.append(contentsOf: parsedPlan.dropFirst())
+                            }
                         }
                     }
 
                     switch step.action {
                     case .done(let summary):
+                        // Never report Verified if the user asked to open/click/act on something
+                        // and the agent only scrolled/waited/moved (or took zero substantive actions).
+                        if AgentPlanGuard.requiresSubstantiveAction(effectiveGoal) && !AgentPlanGuard.hasSubstantiveAction(executedActions) {
+                            if stepFromQueue {
+                                VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
+                                                             turnId: metrics.turnId, step: stepNum,
+                                                             meta: ["reason": "premature_queued_done"])
+                                continue
+                            }
+                            if prematureDoneNudges == 0 && stepNum < maxSteps {
+                                prematureDoneNudges += 1
+                                VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
+                                                             turnId: metrics.turnId, step: stepNum,
+                                                             meta: ["reason": "premature_done_nudge"])
+                                history.append("Step \(stepNum): rejected premature done (\(summary.prefix(40))) — you have not completed \"\(effectiveGoal.prefix(80))\" yet (no target was clicked or opened). Look at the UI list and click the target, scroll to find it, or use ask_user if not found.")
+                                self.pausedHistory = history
+                                continue
+                            }
+                            let stepDur = stepStartedAt.duration(to: .now)
+                            let stepMs = Double(stepDur.components.seconds) * 1000.0 + Double(stepDur.components.attoseconds) / 1e15
+                            VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
+                                                         turnId: metrics.turnId, step: stepNum,
+                                                         meta: ["reason": "unverified_done"])
+                            VoiceTelemetry.shared.recordStepSummary(
+                                turnId: metrics.turnId, step: stepNum, action: "done",
+                                thought: step.thought, result: "Unverified: \(summary)", status: "unverified",
+                                durationMs: stepMs, meta: ["model_ms": VoiceTelemetry.formatMs(stepModelMs)]
+                            )
+                            self.overlay.clearHighlight()
+                            let unverifiedMsg = "Could not confirm completion: \(summary)"
+                            self.recordAgentContext(goal: goal, outcome: unverifiedMsg)
+                            self.agentProgress = nil
+                            self.pausedGoal = nil
+                            self.finishOutcome(.sentUnverified(unverifiedMsg), turn: turn)
+                            return
+                        }
                         let stepDur = stepStartedAt.duration(to: .now)
                         let stepMs = Double(stepDur.components.seconds) * 1000.0 + Double(stepDur.components.attoseconds) / 1e15
                         VoiceTelemetry.shared.recordStepSummary(
@@ -1435,6 +1546,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     }
 
                     self.phase = .executing
+                    let beforeExecFrame = evidence?.frame ?? desk.newest
                     let priorStamp = desk.newest?.stamp
                     let execStart = ContinuousClock.now
                     let result: String
@@ -1466,6 +1578,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     let execDur = execStart.duration(to: .now)
                     let stepActionMs = Double(execDur.components.seconds) * 1000.0 + Double(execDur.components.attoseconds) / 1e15
                     metrics.actionMs += stepActionMs
+                    executedActions.append(step.action)
                     guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
 
                     @MainActor func logStepSummary(postFrameMs: Double = 0) {
@@ -1515,8 +1628,42 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             self.finishOutcome(.verified(result), turn: turn)
                             return
                         }
-                    case .click:
-                        if singleClickGoal && plannedQueue.isEmpty {
+                    case .click(let cx, let cy, _, _):
+                        let clickedEditable: Bool = {
+                            guard let nearest = evidence?.labels.min(by: {
+                                hypot(Double($0.x - cx), Double($0.y - cy)) < hypot(Double($1.x - cx), Double($1.y - cy))
+                            }), hypot(Double(nearest.x - cx), Double(nearest.y - cy)) <= 45 else { return false }
+                            return nearest.isEditable || nearest.role == "search" || nearest.role == "field"
+                        }()
+                        let queuedDoneNext: Bool = {
+                            if case .done = plannedQueue.first?.action { return true }
+                            return false
+                        }()
+                        // When a model-guessed click is about to finish a turn (either via singleClickGoal
+                        // or a queued `done`), verify on live streams that the screen actually changed so
+                        // clicking empty white space never gets reported as Verified.
+                        var clickHadNoVisibleChange = false
+                        if !stepFromDirectResolve && !clickedEditable &&
+                           (queuedDoneNext || (singleClickGoal && plannedQueue.isEmpty)) &&
+                           desk.liveFrameCount > 1, let beforeFrame = beforeExecFrame {
+                            try await Task.sleep(for: .milliseconds(350))
+                            _ = await desk.waitForFreshFrame(after: priorStamp, timeoutMs: 450)
+                            guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
+                            if let afterFrame = desk.newest, afterFrame.stamp != beforeFrame.stamp,
+                               DesktopChange.stable(beforeFrame, afterFrame, .key("return")) {
+                                clickHadNoVisibleChange = true
+                                plannedQueue.removeAll { if case .done = $0.action { return true }; return false }
+                                if let lastIdx = executedActions.indices.last {
+                                    executedActions.remove(at: lastIdx)
+                                }
+                                VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
+                                                             turnId: metrics.turnId, step: stepNum,
+                                                             meta: ["reason": "click_no_screen_change", "x": "\(cx)", "y": "\(cy)"])
+                                history.append("Step \(stepNum): \(step.action.title) produced no visible screen change — you may have clicked empty space. Use exact coordinates from the UI list.")
+                                self.pausedHistory = history
+                            }
+                        }
+                        if !clickHadNoVisibleChange && singleClickGoal && plannedQueue.isEmpty && !clickedEditable {
                             logStepSummary()
                             VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "ok",
                                                          turnId: metrics.turnId, step: stepNum,

@@ -2231,63 +2231,115 @@ enum DesktopCopyPasteResolver {
     }
 }
 
-/// Agent-mode Accessibility click/double-click/right-click/move intent that handles
-/// natural conversational lead-ins and common Whisper homophones (e.g. "Double click and Blank Workbook").
+/// Agent-mode Accessibility/OCR click, open-visible-item, double-click, right-click, and move intent
+/// handling natural lead-ins, Whisper homophones (e.g. "Double click and Blank Workbook"), and
+/// visible links/video titles (e.g. "Open Apple will never make a Mac like this again.").
 struct AgentClickIntent: Equatable {
     let label: String
     let button: AgentMouseButton
     let clicks: Int
     let moveOnly: Bool
 
+    private static let genericOpenTargets: Set<String> = [
+        "it", "this", "that", "video", "link", "page", "tab", "window", "file", "folder",
+        "document", "email", "mail", "message", "app", "application", "website", "site",
+        "result", "item", "post", "article", "new tab", "new window",
+        "first", "second", "third", "fourth", "fifth", "1st", "2nd", "3rd", "4th", "5th",
+        "next", "last", "top", "previous",
+        "first video", "second video", "third video", "fourth video", "fifth video",
+        "next video", "last video", "top video", "this video", "that video",
+        "first link", "second link", "third link", "first result", "second result", "third result"
+    ]
+
     static func parse(_ raw: String) -> AgentClickIntent? {
         var text = AgentFastPath.deduplicateRepeatedSentence(raw).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, text.count <= 160, !text.contains(where: \.isNewline) else { return nil }
+        guard !text.isEmpty, text.count <= 200, !text.contains(where: \.isNewline) else { return nil }
         while let last = text.last, [".", "!", "?", "؟", "،"].contains(last) { text.removeLast() }
-        let leadIn = #"(?i)^(?:(?:hey\s+anees|anees|okay|ok|now|so|just|well)[,\s]+)*(?:(?:please|police)[,\s]+)*(?:(?:i\s+(?:need|want|would\s+like)\s+(?:you\s+)?to|can\s+you|could\s+you|would\s+you|go\s+ahead\s+and)\s+)*(?:(?:please|police|just)\s+)*"#
+        let leadIn = #"(?i)^(?:(?:hey\s+anees|anees|okay|ok|now|so|just|well|يا\s+أنيس|يا\s+انيس|أنيس|انيس|لو\s+سمحت|من\s+فضلك|ممكن)[,\s]+)*(?:(?:please|police)[,\s]+)*(?:(?:i\s+(?:need|want|would\s+like)\s+(?:you\s+)?to|can\s+you|could\s+you|would\s+you|go\s+ahead\s+and|try\s+to)\s+)*(?:(?:please|police|just)\s+)*"#
         if let r = text.range(of: leadIn, options: .regularExpression), !r.isEmpty {
             text = String(text[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         guard !text.isEmpty else { return nil }
         let lower = text.lowercased()
 
-        let prefixes: [(String, AgentMouseButton, Int, Bool)] = [
-            ("double-click on ", .left, 2, false),
-            ("double click on ", .left, 2, false),
-            ("double-click and ", .left, 2, false),
-            ("double click and ", .left, 2, false),
-            ("double-click ", .left, 2, false),
-            ("double click ", .left, 2, false),
-            ("right-click on ", .right, 1, false),
-            ("right click on ", .right, 1, false),
-            ("right-click ", .right, 1, false),
-            ("right click ", .right, 1, false),
-            ("click on ", .left, 1, false),
-            ("click ", .left, 1, false),
-            ("tap on ", .left, 1, false),
-            ("tap ", .left, 1, false),
-            ("move the cursor to ", .left, 0, true),
-            ("move mouse to ", .left, 0, true),
-            ("move to ", .left, 0, true),
-            ("point to ", .left, 0, true)
+        let prefixes: [(prefix: String, button: AgentMouseButton, clicks: Int, moveOnly: Bool, isOpenVerb: Bool)] = [
+            ("double-click on ", .left, 2, false, false),
+            ("double click on ", .left, 2, false, false),
+            ("double-click and ", .left, 2, false, false),
+            ("double click and ", .left, 2, false, false),
+            ("double-click ", .left, 2, false, false),
+            ("double click ", .left, 2, false, false),
+            ("right-click on ", .right, 1, false, false),
+            ("right click on ", .right, 1, false, false),
+            ("right-click ", .right, 1, false, false),
+            ("right click ", .right, 1, false, false),
+            ("click on ", .left, 1, false, false),
+            ("click ", .left, 1, false, false),
+            ("tap on ", .left, 1, false, false),
+            ("tap ", .left, 1, false, false),
+            ("move the cursor to ", .left, 0, true, false),
+            ("move mouse to ", .left, 0, true, false),
+            ("move to ", .left, 0, true, false),
+            ("point to ", .left, 0, true, false),
+            ("open ", .left, 1, false, true),
+            ("play ", .left, 1, false, true),
+            ("watch ", .left, 1, false, true),
+            ("run ", .left, 1, false, true),
+            ("select ", .left, 1, false, true),
+            ("choose ", .left, 1, false, true),
+            ("اضغط على ", .left, 1, false, false),
+            ("اضغط علي ", .left, 1, false, false),
+            ("دوس على ", .left, 1, false, false),
+            ("دوس علي ", .left, 1, false, false),
+            ("افتح ", .left, 1, false, true),
+            ("أفتح ", .left, 1, false, true),
+            ("شغل ", .left, 1, false, true)
         ]
 
-        for (prefix, button, clicks, moveOnly) in prefixes where lower.hasPrefix(prefix) {
-            var target = String(text.dropFirst(prefix.count)).trimmingCharacters(in: CharacterSet(charactersIn: " \t\"'“”"))
+        for entry in prefixes where lower.hasPrefix(entry.prefix) {
+            if entry.isOpenVerb && (AgentPromptBuilder.isDiagramGoal(text) || AgentPromptBuilder.isSpreadsheetGoal(text)) {
+                return nil
+            }
+            var target = String(text.dropFirst(entry.prefix.count)).trimmingCharacters(in: CharacterSet(charactersIn: " \t\"'“”"))
             if target.lowercased().hasPrefix("the ") { target = String(target.dropFirst(4)) }
-            for suffix in [" button", " icon", " tab", " link", " option", " item"] {
+            if entry.isOpenVerb {
+                if genericOpenTargets.contains(target.lowercased()) { return nil }
+                let itemLeadPat = #"(?i)^(?:(?:video|link|article|result|post|tab|item|episode|clip|song|track)(?:\s+(?:with\s+(?:the\s+)?(?:title|name)(?:\s+(?:of|as))?|whose\s+(?:title|name)\s+is|titled|called|named|about))?[\s,:]+|(?:فيديو|الفيديو|مقطع|المقطع|رابط|الرابط)(?:\s+(?:بعنوان|اسمه|باسم))?[\s,:]+)"#
+                if let r = target.range(of: itemLeadPat, options: .regularExpression) {
+                    let remainder = String(target[r.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: " \t,:;\"'“”"))
+                    if !remainder.isEmpty { target = remainder }
+                }
+            }
+            for suffix in [" button", " icon", " tab", " link", " option", " item", " video"] {
                 if target.lowercased().hasSuffix(suffix) {
-                    target = String(target.dropLast(suffix.count))
+                    let trimmed = String(target.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { target = trimmed }
                     break
                 }
             }
-            target = target.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !target.isEmpty, target.count <= 60,
-                  !target.lowercased().hasPrefix("at "),
-                  target.rangeOfCharacter(from: .letters) != nil,
-                  target.range(of: #"(?i)\b(and|then|type|write|press|paste|copy|scroll)\b|[\p{Cc}\p{Cf};]"#, options: .regularExpression) == nil else {
+            target = target.trimmingCharacters(in: CharacterSet(charactersIn: " \t\"'“”"))
+            let targetLower = target.lowercased()
+            guard !target.isEmpty, target.count <= 120,
+                  !targetLower.hasPrefix("at "),
+                  target.rangeOfCharacter(from: .letters) != nil else {
                 return nil
             }
-            return AgentClickIntent(label: target, button: button, clicks: clicks, moveOnly: moveOnly)
+            if entry.isOpenVerb && genericOpenTargets.contains(targetLower) {
+                return nil
+            }
+            // Reject compound multi-step clauses (e.g. "click Search and type hello", "open X then scroll"),
+            // while allowing ordinary titles that contain the word "and" (e.g. "Mac and iPad").
+            let multiStepPat = #"(?i)\b(?:then|and\s+(?:then|type|write|click|double|right|press|paste|copy|scroll|search|draw|create|make|build|open|close|send|filter|delete|remove|play|watch|run|find|go|navigate|select|choose|download|fill|highlight|circle))\b|[\p{Cc}\p{Cf};]"#
+            if target.range(of: multiStepPat, options: .regularExpression) != nil {
+                return nil
+            }
+            if !entry.isOpenVerb {
+                let bareVerbPat = #"(?i)\b(?:type|write|press|paste|copy|scroll)\b"#
+                if target.range(of: bareVerbPat, options: .regularExpression) != nil {
+                    return nil
+                }
+            }
+            return AgentClickIntent(label: target, button: entry.button, clicks: entry.clicks, moveOnly: entry.moveOnly)
         }
         return nil
     }
@@ -2296,38 +2348,99 @@ struct AgentClickIntent: Equatable {
         guard !labels.isEmpty else { return nil }
         func norm(_ s: String) -> String {
             s.lowercased()
-                .trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r.,!?;:()[]\"'“”"))
+                .replacingOccurrences(of: #"([0-9])([a-z])"#, with: "$1 $2", options: .regularExpression)
+                .replacingOccurrences(of: #"[^\p{L}\p{N}\s]+"#, with: " ", options: .regularExpression)
                 .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        func tokens(_ s: String) -> [String] {
+            norm(s).split(whereSeparator: \.isWhitespace).map(String.init)
         }
         let target = norm(label)
         guard !target.isEmpty else { return nil }
 
         func roleWeight(_ lbl: DesktopLabel) -> Int {
             switch lbl.role ?? "" {
-            case "button", "link", "tab", "menuitem", "checkbox", "radio": return 30
+            case "link", "button", "tab", "menuitem", "checkbox", "radio": return 30
             case "field", "search", "menu", "cell": return 20
             case "heading": return 10
             default: return 5
             }
         }
 
-        // 1. Exact normalized match
-        let exact = labels.filter { norm($0.text) == target }
-        let chosen: DesktopLabel?
-        if exact.count == 1 {
-            chosen = exact[0]
-        } else if exact.count > 1 {
-            let sorted = exact.sorted { roleWeight($0) > roleWeight($1) }
-            chosen = roleWeight(sorted[0]) > roleWeight(sorted[1]) ? sorted[0] : nil
-        } else {
-            // 2. Prefix / word-boundary substring match (e.g. "Blank Workbook" matching "Blank Workbook template")
-            let fuzzy = labels.filter { lbl in
-                let candidate = norm(lbl.text)
-                guard !candidate.isEmpty else { return false }
-                return candidate.hasPrefix(target + " ") || candidate.contains(" " + target + " ") || candidate.hasSuffix(" " + target)
+        // Collapse multiple matching AX elements from the same UI card (e.g., YouTube thumbnail link,
+        // heading, and title link within ~120x140 grid units) before deciding uniqueness.
+        func pickBest(from candidates: [(label: DesktopLabel, score: Int)]) -> DesktopLabel? {
+            guard !candidates.isEmpty else { return nil }
+            let sorted = candidates.sorted { a, b in
+                if a.score != b.score { return a.score > b.score }
+                let wa = roleWeight(a.label), wb = roleWeight(b.label)
+                if wa != wb { return wa > wb }
+                return a.label.text.count < b.label.text.count
             }
-            chosen = fuzzy.count == 1 ? fuzzy[0] : nil
+            var clusters: [(label: DesktopLabel, score: Int)] = []
+            for item in sorted {
+                let sameCard = clusters.contains { existing in
+                    abs(existing.label.x - item.label.x) <= 120 && abs(existing.label.y - item.label.y) <= 140
+                }
+                if !sameCard {
+                    clusters.append(item)
+                }
+            }
+            guard let top = clusters.first else { return nil }
+            if clusters.count == 1 { return top.label }
+            let runnerUp = clusters[1]
+            if top.score > runnerUp.score { return top.label }
+            if roleWeight(top.label) > roleWeight(runnerUp.label) { return top.label }
+            return nil
         }
+
+        // 1. Exact normalized match
+        let exact = labels.filter { norm($0.text) == target }.map { ($0, 1000) }
+        var chosen = pickBest(from: exact)
+
+        // 2. Prefix / word-boundary substring match (e.g. "Blank Workbook" inside "Blank Workbook template"
+        // or YouTube title inside "Apple Will Never Make a Mac Like This Again by Channel 12 minutes 1M views")
+        if chosen == nil {
+            let fuzzy: [(DesktopLabel, Int)] = labels.compactMap { lbl in
+                let candidate = norm(lbl.text)
+                guard !candidate.isEmpty else { return nil }
+                if candidate.hasPrefix(target + " ") {
+                    return (lbl, 900)
+                }
+                if candidate.contains(" " + target + " ") || candidate.hasSuffix(" " + target) {
+                    return (lbl, 820)
+                }
+                return nil
+            }
+            chosen = pickBest(from: fuzzy)
+        }
+
+        // 3. Multi-word token-overlap match for longer titles/labels (tolerates minor Whisper word slips
+        // or truncated AX titles on YouTube/news feeds while refusing short partial matches).
+        if chosen == nil {
+            let queryWords = tokens(label)
+            let stop: Set<String> = ["a", "an", "the", "of", "to", "in", "on", "at", "for", "is", "it"]
+            let sigWords = queryWords.filter { $0.count >= 2 && !stop.contains($0) }
+            let querySet = Set(queryWords)
+            let sigSet = Set(sigWords)
+            if queryWords.count >= 3 || (sigWords.count >= 2 && target.count >= 10) {
+                let minSigHits = max(2, Int(ceil(Double(sigSet.count) * 0.75)))
+                let minAllHits = max(2, Int(ceil(Double(querySet.count) * 0.72)))
+                let scored: [(DesktopLabel, Int)] = labels.compactMap { lbl in
+                    let candWords = Set(tokens(lbl.text))
+                    guard candWords.count >= 2 else { return nil }
+                    let sigHits = sigSet.intersection(candWords).count
+                    let allHits = querySet.intersection(candWords).count
+                    guard sigHits >= minSigHits && allHits >= minAllHits else { return nil }
+                    let coverage = Int((Double(allHits) / Double(max(1, querySet.count))) * 500.0)
+                    let bonus = norm(lbl.text).hasPrefix(queryWords.prefix(2).joined(separator: " ")) ? 40 : 0
+                    return (lbl, 200 + coverage + bonus)
+                }
+                chosen = pickBest(from: scored)
+            }
+        }
+
         guard let hit = chosen else { return nil }
         if moveOnly {
             return AgentStep(thought: "Moving mouse to “\(label)”", action: .move(x: hit.x, y: hit.y))
@@ -2335,6 +2448,61 @@ struct AgentClickIntent: Equatable {
         let verb = button == .right ? "Right-clicking" : (clicks == 2 ? "Double-clicking" : "Clicking")
         return AgentStep(thought: "\(verb) “\(label)”",
                          action: .click(x: hit.x, y: hit.y, button: button, clicks: clicks))
+    }
+}
+
+/// Guards batched multi-step plans and terminal `done` actions against premature completion
+/// (for example, returning `[{"action":"scroll",...},{"action":"done",...}]` on an "Open <video>" goal
+/// before actually finding or clicking the requested item).
+enum AgentPlanGuard {
+    static func isExploratoryAction(_ action: AgentAction) -> Bool {
+        switch action {
+        case .scroll, .wait, .move: return true
+        default: return false
+        }
+    }
+
+    static func hasSubstantiveAction(_ actions: [AgentAction]) -> Bool {
+        actions.contains { !$0.isTerminal && !isExploratoryAction($0) }
+    }
+
+    static func isScrollOrWaitOnlyGoal(_ goal: String) -> Bool {
+        let lower = goal.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r.,!?؟،؛")).lowercased()
+        guard !lower.isEmpty else { return false }
+        let nonScrollIntent = #"\b(?:open|play|watch|run|click|double|right|tap|select|choose|type|write|copy|paste|delete|remove|clear|draw|create|make|search|find|close|minimize|maximize|hide|send)\b"#
+        if lower.range(of: nonScrollIntent, options: .regularExpression) != nil { return false }
+        let scrollOrWait = #"\b(?:scroll|page\s+down|page\s+up|wait|pause|move\s+(?:the\s+)?(?:mouse|cursor|pointer)|hover)\b"#
+        return lower.range(of: scrollOrWait, options: .regularExpression) != nil
+    }
+
+    static func requiresSubstantiveAction(_ goal: String) -> Bool {
+        !AgentPromptBuilder.isQuestionGoal(goal) && !isScrollOrWaitOnlyGoal(goal)
+    }
+
+    /// Strips queued steps predicted after a screen-changing exploratory action (`.scroll` / `.wait`),
+    /// and drops a premature queued `.done` if the plan contains only exploratory actions for a
+    /// goal that requires clicking, opening, typing, or another substantive action.
+    static func sanitizePlan(_ steps: [AgentStep], goal: String) -> [AgentStep] {
+        guard !steps.isEmpty, !isScrollOrWaitOnlyGoal(goal) else { return steps }
+        var kept: [AgentStep] = []
+        for step in steps {
+            switch step.action {
+            case .scroll, .wait:
+                kept.append(step)
+                // Screen contents change after scrolling/waiting — never execute queued
+                // post-scroll clicks or a pre-bundled `done` before re-observing.
+                return kept
+            case .done:
+                if requiresSubstantiveAction(goal) && !hasSubstantiveAction(kept.map(\.action)) && !kept.isEmpty {
+                    return kept
+                }
+                kept.append(step)
+                return kept
+            default:
+                kept.append(step)
+            }
+        }
+        return kept
     }
 }
 
@@ -2683,6 +2851,9 @@ enum AgentPromptBuilder {
     /// "Open the second search result") that are complete as soon as the target click executes,
     /// avoiding a redundant second 15s model turn just to emit `done`.
     static func isSingleClickGoal(_ goal: String) -> Bool {
+        if let clickIntent = AgentClickIntent.parse(goal), !clickIntent.moveOnly {
+            return true
+        }
         var lower = goal.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r.,!?؟،؛")).lowercased()
         let leadIns = #"^(?:(?:okay|ok|alright|hey|hi|please|now|so|um|uh|anees)[,\s]+)+"#
         if let r = lower.range(of: leadIns, options: .regularExpression) {
@@ -2691,8 +2862,12 @@ enum AgentPromptBuilder {
         let multiStep = #"\b(and|then|after|before|search\s+(?:for|on|in|about)|find|type|write|enter|draw|create|make|scroll|fill|copy|paste|download)\b"#
         if lower.range(of: multiStep, options: .regularExpression) != nil { return false }
         if lower.contains(" ثم ") || lower.contains(" وابحث") || lower.contains(" و ") { return false }
-        let clickLead = #"^(?:(?:double|right)[- ]?click|click|tap|press|select|choose|play|run|watch|open\s+(?:the\s+)?(?:first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th|next|last|top)\b|open\s+(?:this|that)\s+(?:video|link|result|item|tab|post|article|email|message)\b)"#
-        return lower.range(of: clickLead, options: .regularExpression) != nil
+        let clickLead = #"^(?:(?:double|right)[- ]?click|click|tap|press|select|choose|play|run|watch|open\s+(?:the\s+)?(?:first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th|next|last|top)\b|open\s+(?:this|that|the)\s+(?:video|link|result|item|tab|post|article|email|message)\b)"#
+        if lower.range(of: clickLead, options: .regularExpression) != nil { return true }
+        if lower.range(of: #"\b(?:try\s+to\s+)?(?:run|play|watch|open)\s+(?:the|this|that)\s+(?:video|link|result)\b"#, options: .regularExpression) != nil {
+            return true
+        }
+        return false
     }
 
     static func prompt(goal: String, frontApp: String, visibleApp: String? = nil, openApps: [String] = [],
@@ -2753,7 +2928,7 @@ enum AgentPromptBuilder {
         if goalLower.contains("remove") || goalLower.contains("delete") || goalLower.contains("clear") || goalLower.contains("erase") {
             lines.append("To clear/delete a table or selection, batch {\"steps\":[{\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]},{\"action\":\"key\",\"key\":\"delete\"},{\"action\":\"done\",\"summary\":\"Cleared.\"}]} (use key backspace in text editors; never key:command).")
         }
-        lines.append("Reply with ONE JSON object only: either one action ({\"action\":\"click\",\"x\":400,\"y\":350}) OR a short batched plan ({\"steps\":[...,{\"action\":\"done\",\"summary\":\"...\"}]}) when 2-5 steps finish the goal cleanly. If already done, return done.")
+        lines.append("Reply with ONE JSON object only: either one action ({\"action\":\"click\",\"x\":400,\"y\":350}) OR a short batched plan ({\"steps\":[...,{\"action\":\"done\",\"summary\":\"...\"}]}) ONLY when those steps complete the goal. NEVER bundle done after scroll or wait — return only {\"action\":\"scroll\",\"direction\":\"down\"} to inspect the new screen next step.")
         return lines.joined(separator: "\n")
     }
 }
