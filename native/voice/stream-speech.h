@@ -192,16 +192,21 @@ struct SpeechStream {
             // without encoding all 30 seconds for a one-second utterance.
             params.language=turn.language;
             params.audio_ctx=std::clamp(int((end-begin)/320+96),384,1500);
-            params.temperature_inc=0;
+            // Keep entropy fallback active so greedy decoding never locks into
+            // a phrase repetition loop (e.g. "Open Outlook, Open Outlook, ...").
+            params.temperature_inc=0.4f;
             if(turn.automatic){
                 if(strcmp(turn.language,"en")==0){
-                    params.initial_prompt="Open Finder, Desktop folder, Downloads, Chrome, Safari, YouTube, Outlook, New Mail, From text box, To text box, Excel, GitHub Desktop, minimize, maximize, scroll down, go back, copy and paste.";
+                    params.initial_prompt="Please help me with Outlook New Mail, From and To text boxes, Finder Desktop, Chrome, Safari, Excel, and GitHub Desktop.";
                 }else if(strcmp(turn.language,"ar")==0){
-                    params.initial_prompt="افتح كروم، يوتيوب، فايندر، سطح المكتب، إكسل، أوتلوك، ابحث عن، صغر النافذة، كبر النافذة، ارجع، انسخ والصق.";
+                    params.initial_prompt="ساعدني في استخدام أوتلوك وكروم ويوتيوب وفايندر وإكسل على سطح المكتب.";
                 }
             }
+            const int durationTokens=std::clamp(int(((end-begin)*14)/rate)+24,32,224);
+            params.max_tokens=preview?std::min(durationTokens,64):durationTokens;
+        }else if(preview){
+            params.max_tokens=64;
         }
-        if(preview) params.max_tokens=64;
         params.new_segment_callback=Caption::append;
         params.new_segment_callback_user_data=&caption;
         params.abort_callback=[](void *p){return static_cast<Turn *>(p)->cancelled.load();};

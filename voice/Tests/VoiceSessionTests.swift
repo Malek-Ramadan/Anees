@@ -1599,6 +1599,23 @@ extension VoiceSessionTests {
                                                    frontApp: "Microsoft Outlook", step: 1, maxSteps: 10, history: [])
         XCTAssertTrue(copyPrompt.contains(#"["command","c"]"#))
         XCTAssertTrue(copyPrompt.contains(#"["command","v"]"#))
+    func testSpeechTranscriptRepetitionSanitizer() throws {
+        // Exact Whisper repetition loop observed in live telemetry logs collapses to "Open Outlook" and hits fast-path.
+        let repeatedLog = Array(repeating: "Open Outlook", count: 14).joined(separator: ", ") + ", Open"
+        let cleaned = VoiceAudio.sanitizeTranscript(repeatedLog)
+        XCTAssertEqual(cleaned, "Open Outlook")
+        XCTAssertEqual(AgentFastPath.parse(cleaned, hasInstalledApp: { _ in true })?.action, .openApp(name: "Outlook"))
+
+        // Period-separated, space-separated, and Arabic repetition loops collapse cleanly.
+        XCTAssertEqual(VoiceAudio.sanitizeTranscript("Click New Mail. Click New Mail. Click New Mail. Click"), "Click New Mail")
+        XCTAssertEqual(VoiceAudio.sanitizeTranscript("Open Outlook Open Outlook Open Outlook Open"), "Open Outlook")
+        XCTAssertEqual(VoiceAudio.sanitizeTranscript("افتح أوتلوك، افتح أوتلوك، افتح أوتلوك، افتح"), "افتح أوتلوك")
+
+        // Legitimate speech (including two-copy phrases and field-to-field copy/paste) is preserved verbatim.
+        let normalCopy = "Okay, now please copy the mail exists in from text box and paste it in two."
+        XCTAssertEqual(VoiceAudio.sanitizeTranscript(normalCopy), normalCopy)
+        XCTAssertEqual(VoiceAudio.sanitizeTranscript("Copy from From field to To field"), "Copy from From field to To field")
+        XCTAssertEqual(VoiceAudio.sanitizeTranscript("Scroll down, scroll down"), "Scroll down, scroll down")
     }
 }
 #endif

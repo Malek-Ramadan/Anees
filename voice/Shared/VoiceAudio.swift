@@ -375,7 +375,7 @@ final class VoiceAudio: VoiceRecorder {
                 onEndpoint?()
                 finish()
             case "partial":
-                let text = event.text ?? ""
+                let text = Self.sanitizeTranscript(event.text ?? "")
                 if !loggedFirstPartial && !text.isEmpty {
                     loggedFirstPartial = true
                     VoiceTelemetry.shared.record(stage: "audio.first_partial",
@@ -384,7 +384,8 @@ final class VoiceAudio: VoiceRecorder {
                 }
                 onCaption?(text)
             case "final" where capture == nil:
-                let text = event.text ?? ""
+                let rawText = event.text ?? ""
+                let text = Self.sanitizeTranscript(rawText)
                 let asrMs = endpointAt.map { msSince($0) }
                 let totalMs = recordingStartedAt.map { msSince($0) }
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -393,6 +394,9 @@ final class VoiceAudio: VoiceRecorder {
                     "words": "\(trimmed.split(whereSeparator: \.isWhitespace).count)",
                     "empty": trimmed.isEmpty ? "true" : "false"
                 ]
+                if trimmed.count < rawText.trimmingCharacters(in: .whitespacesAndNewlines).count {
+                    meta["deduped"] = "true"
+                }
                 if let totalMs { meta["total_utterance_ms"] = VoiceTelemetry.formatMs(totalMs) }
                 VoiceTelemetry.shared.record(stage: "audio.final_transcript", durationMs: asrMs,
                                              status: trimmed.isEmpty ? "miss" : "ok", meta: meta)
@@ -462,6 +466,104 @@ final class VoiceAudio: VoiceRecorder {
         let callback = completion
         if case .failure = result { cancel() } else { resetTurn() }
         callback?(result)
+    }
+
+    /// Collapses degenerate Whisper repetition loops (3+ consecutive copies of a short
+    /// phrase separated by commas, periods, or spaces, plus any trailing truncated copy)
+    /// while leaving normal speech untouched.
+    nonisolated static func sanitizeTranscript(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 6 else { return trimmed }
+
+        func normKey(_ s: String) -> String {
+            s.lowercased()
+                .trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r.,!?;:؟،؛\"'“”"))
+                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        }
+
+        // 1. Clause/punctuation-delimited repetition (e.g. "Open Outlook, Open Outlook, Open Outlook, Open").
+        let clauses = trimmed
+            .components(separatedBy: CharacterSet(charactersIn: ",.;:!؟،؛\n"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if clauses.count >= 3 {
+            var collapsed: [String] = []
+            var changed = false
+            var i = 0
+            while i < clauses.count {
+                let key = normKey(clauses[i])
+                let wordCount = key.split(whereSeparator: \.isWhitespace).count
+                guard !key.isEmpty, wordCount <= 8 else {
+                    collapsed.append(clauses[i])
+                    i += 1
+                    continue
+                }
+                var j = i + 1
+                while j < clauses.count && normKey(clauses[j]) == key { j += 1 }
+                let runLen = j - i
+                if runLen >= 3 {
+                    changed = true
+                    collapsed.append(clauses[i])
+                    // Drop an immediately trailing truncated prefix of the same repeated phrase (e.g. ", Open").
+                    if j < clauses.count {
+                        let tail = normKey(clauses[j])
+                        if !tail.isEmpty && key.hasPrefix(tail) { j += 1 }
+                    }
+                    i = j
+                } else {
+                    collapsed.append(clauses[i])
+                    i += 1
+                }
+            }
+            if changed {
+                return collapsed.joined(separator: ", ")
+            }
+        }
+
+        // 2. Space-delimited n-gram repetition (3+ consecutive copies of a 1..8 word phrase).
+        let words = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard words.count >= 3 else { return trimmed }
+        let normWords = words.map(normKey)
+        var out: [String] = []
+        var changed = false
+        var idx = 0
+        while idx < words.count {
+            var matched = false
+            let maxN = min(8, (words.count - idx) / 3)
+            if maxN >= 1 {
+                for n in 1...maxN {
+                    let pattern = normWords[idx..<(idx + n)]
+                    guard !pattern.contains("") else { continue }
+                    var copies = 1
+                    while idx + (copies + 1) * n <= words.count &&
+                          normWords[(idx + copies * n)..<(idx + (copies + 1) * n)] == pattern {
+                        copies += 1
+                    }
+                    if copies >= 3 {
+                        changed = true
+                        out.append(contentsOf: words[idx..<(idx + n)])
+                        var nextIdx = idx + copies * n
+                        // Drop trailing partial prefix of the repeated n-gram (e.g. trailing "Open").
+                        var rem = 0
+                        while nextIdx + rem < words.count && rem < n &&
+                              normWords[nextIdx + rem] == pattern[pattern.index(pattern.startIndex, offsetBy: rem)] {
+                            rem += 1
+                        }
+                        if nextIdx + rem == words.count {
+                            nextIdx += rem
+                        }
+                        idx = nextIdx
+                        matched = true
+                        break
+                    }
+                }
+            }
+            if !matched {
+                out.append(words[idx])
+                idx += 1
+            }
+        }
+        return changed ? out.joined(separator: " ") : trimmed
     }
 }
 #endif

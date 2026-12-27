@@ -427,7 +427,11 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
             self.caption = ""
             switch result {
             case .success(let value):
+                #if os(macOS)
+                let text = VoiceAudio.sanitizeTranscript(value)
+                #else
                 let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                #endif
                 if text.isEmpty {
                     #if os(macOS)
                     if self.handsFree { self.listenAgain(); return }
