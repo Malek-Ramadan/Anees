@@ -2039,6 +2039,112 @@ enum DesktopCopyPasteResolver {
         }
         return out.sorted { $0.score > $1.score }
     }
+/// Agent-mode Accessibility click/double-click/right-click/move intent that handles
+/// natural conversational lead-ins and common Whisper homophones (e.g. "Double click and Blank Workbook").
+struct AgentClickIntent: Equatable {
+    let label: String
+    let button: AgentMouseButton
+    let clicks: Int
+    let moveOnly: Bool
+
+    static func parse(_ raw: String) -> AgentClickIntent? {
+        var text = AgentFastPath.deduplicateRepeatedSentence(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 160, !text.contains(where: \.isNewline) else { return nil }
+        while let last = text.last, [".", "!", "?", "؟", "،"].contains(last) { text.removeLast() }
+        let leadIn = #"(?i)^(?:(?:hey\s+anees|anees|okay|ok|now|so|just|well)[,\s]+)*(?:(?:please|police)[,\s]+)*(?:(?:i\s+(?:need|want|would\s+like)\s+(?:you\s+)?to|can\s+you|could\s+you|would\s+you|go\s+ahead\s+and)\s+)*(?:(?:please|police|just)\s+)*"#
+        if let r = text.range(of: leadIn, options: .regularExpression), !r.isEmpty {
+            text = String(text[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !text.isEmpty else { return nil }
+        let lower = text.lowercased()
+
+        let prefixes: [(String, AgentMouseButton, Int, Bool)] = [
+            ("double-click on ", .left, 2, false),
+            ("double click on ", .left, 2, false),
+            ("double-click and ", .left, 2, false),
+            ("double click and ", .left, 2, false),
+            ("double-click ", .left, 2, false),
+            ("double click ", .left, 2, false),
+            ("right-click on ", .right, 1, false),
+            ("right click on ", .right, 1, false),
+            ("right-click ", .right, 1, false),
+            ("right click ", .right, 1, false),
+            ("click on ", .left, 1, false),
+            ("click ", .left, 1, false),
+            ("tap on ", .left, 1, false),
+            ("tap ", .left, 1, false),
+            ("move the cursor to ", .left, 0, true),
+            ("move mouse to ", .left, 0, true),
+            ("move to ", .left, 0, true),
+            ("point to ", .left, 0, true)
+        ]
+
+        for (prefix, button, clicks, moveOnly) in prefixes where lower.hasPrefix(prefix) {
+            var target = String(text.dropFirst(prefix.count)).trimmingCharacters(in: CharacterSet(charactersIn: " \t\"'“”"))
+            if target.lowercased().hasPrefix("the ") { target = String(target.dropFirst(4)) }
+            for suffix in [" button", " icon", " tab", " link", " option", " item"] {
+                if target.lowercased().hasSuffix(suffix) {
+                    target = String(target.dropLast(suffix.count))
+                    break
+                }
+            }
+            target = target.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !target.isEmpty, target.count <= 60,
+                  !target.lowercased().hasPrefix("at "),
+                  target.rangeOfCharacter(from: .letters) != nil,
+                  target.range(of: #"(?i)\b(and|then|type|write|press|paste|copy|scroll)\b|[\p{Cc}\p{Cf};]"#, options: .regularExpression) == nil else {
+                return nil
+            }
+            return AgentClickIntent(label: target, button: button, clicks: clicks, moveOnly: moveOnly)
+        }
+        return nil
+    }
+
+    func resolve(in labels: [DesktopLabel]) -> AgentStep? {
+        guard !labels.isEmpty else { return nil }
+        func norm(_ s: String) -> String {
+            s.lowercased()
+                .trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r.,!?;:()[]\"'“”"))
+                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        }
+        let target = norm(label)
+        guard !target.isEmpty else { return nil }
+
+        func roleWeight(_ lbl: DesktopLabel) -> Int {
+            switch lbl.role ?? "" {
+            case "button", "link", "tab", "menuitem", "checkbox", "radio": return 30
+            case "field", "search", "menu", "cell": return 20
+            case "heading": return 10
+            default: return 5
+            }
+        }
+
+        // 1. Exact normalized match
+        let exact = labels.filter { norm($0.text) == target }
+        let chosen: DesktopLabel?
+        if exact.count == 1 {
+            chosen = exact[0]
+        } else if exact.count > 1 {
+            let sorted = exact.sorted { roleWeight($0) > roleWeight($1) }
+            chosen = roleWeight(sorted[0]) > roleWeight(sorted[1]) ? sorted[0] : nil
+        } else {
+            // 2. Prefix / word-boundary substring match (e.g. "Blank Workbook" matching "Blank Workbook template")
+            let fuzzy = labels.filter { lbl in
+                let candidate = norm(lbl.text)
+                guard !candidate.isEmpty else { return false }
+                return candidate.hasPrefix(target + " ") || candidate.contains(" " + target + " ") || candidate.hasSuffix(" " + target)
+            }
+            chosen = fuzzy.count == 1 ? fuzzy[0] : nil
+        }
+        guard let hit = chosen else { return nil }
+        if moveOnly {
+            return AgentStep(thought: "Moving mouse to “\(label)”", action: .move(x: hit.x, y: hit.y))
+        }
+        let verb = button == .right ? "Right-clicking" : (clicks == 2 ? "Double-clicking" : "Clicking")
+        return AgentStep(thought: "\(verb) “\(label)”",
+                         action: .click(x: hit.x, y: hit.y, button: button, clicks: clicks))
+    }
+}
 }
 
 /// Builds concise, structured per-step prompts for Qwen4 during live agent runs.
@@ -2154,7 +2260,7 @@ enum AgentPromptBuilder {
         let multiStep = #"\b(and|then|after|before|search\s+(?:for|on|in|about)|find|type|write|enter|draw|create|make|scroll|fill|copy|paste|download)\b"#
         if lower.range(of: multiStep, options: .regularExpression) != nil { return false }
         if lower.contains(" ثم ") || lower.contains(" وابحث") || lower.contains(" و ") { return false }
-        let clickLead = #"^(?:click|tap|press|select|choose|play|run|watch|open\s+(?:the\s+)?(?:first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th|next|last|top)\b|open\s+(?:this|that)\s+(?:video|link|result|item|tab|post|article|email|message)\b)"#
+        let clickLead = #"^(?:(?:double|right)[- ]?click|click|tap|press|select|choose|play|run|watch|open\s+(?:the\s+)?(?:first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th|next|last|top)\b|open\s+(?:this|that)\s+(?:video|link|result|item|tab|post|article|email|message)\b)"#
         return lower.range(of: clickLead, options: .regularExpression) != nil
     }
 
