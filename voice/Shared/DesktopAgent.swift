@@ -1652,22 +1652,19 @@ enum AgentPromptBuilder {
         var lines = ["Goal: \(goal)"]
         let trimmedInstructions = customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedInstructions.isEmpty {
-            lines.append("User preferences: \(String(trimmedInstructions.prefix(600)))")
+            lines.append("Prefs: \(String(trimmedInstructions.prefix(240)))")
         }
         if !recentContext.isEmpty {
-            lines.append("Recent: " + recentContext.suffix(2).joined(separator: " | "))
+            lines.append("Prev: " + recentContext.suffix(1).joined(separator: " | "))
         }
         var appLine = "App: \(frontApp)"
         if frontApp.lowercased().contains("anees"), let visibleApp, !visibleApp.isEmpty {
-            appLine += " (overlay; visible window: \(visibleApp))"
-        }
-        if !openApps.isEmpty {
-            appLine += " | Open: \(openApps.prefix(6).joined(separator: ", "))"
+            appLine += " (visible: \(visibleApp))"
         }
         appLine += " | Step \(step)/\(maxSteps)"
         lines.append(appLine)
         if !history.isEmpty {
-            lines.append("Done:\n" + history.suffix(6).joined(separator: "\n"))
+            lines.append("Done:\n" + history.suffix(3).joined(separator: "\n"))
         }
         let noRealStepYet = !history.contains(where: { !$0.contains("invalid reply") })
         if isSpreadsheetGoal(goal, frontApp: frontApp, visibleApp: visibleApp) && noRealStepYet {
@@ -1693,10 +1690,7 @@ enum AgentPromptBuilder {
                 """)
             return lines.joined(separator: "\n")
         }
-        lines.append("""
-            Reply with ONLY ONE compact JSON object ({...}, 0-1000 grid).
-            If Goal is already satisfied in Done or on screen, immediately return {"action":"done","summary":"..."}. Never open duplicate tabs or reopen an already-open app.
-            """)
+        lines.append("Reply with ONE JSON object only (e.g. {\"action\":\"click\",\"x\":400,\"y\":350} or {\"action\":\"scroll\",\"direction\":\"down\",\"amount\":6} or {\"action\":\"done\",\"summary\":\"...\"}). If Goal is already done, return done.")
         return lines.joined(separator: "\n")
     }
 }
