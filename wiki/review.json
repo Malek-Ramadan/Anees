@@ -35,10 +35,10 @@
     }
   },
   "engine": {
-    "chapter": "28f6600f3f3fafe9d39c3dfd074d51d2049a9db10226de7b0ab80fb098dd60a1",
+    "chapter": "fa34b689d0972973d64b969e17f86b601f2650b1f4244cda1682b027c94f1f93",
     "sources": {
       "native/attention.metal": "cd85ce04658b7d1f25b6ff6776221ad190b5538e724e20ccbdcc2fe960c7af13",
-      "native/chat.h": "daf826bbb4ec6254d9baa35d3ff21d81902130803410874fe06fa4d5cc3e38c5",
+      "native/chat.h": "31d4a478a9d01542631a4ea82b6c71ec15553af4f4f1e9833efd6258e5409e9f",
       "native/engine.h": "6e11a1f8f9c5c98d6a1c132b457240b10a9fd309ca95a279ef4169c341184388",
       "native/eval.h": "546cc196bf460e161e01795260fafa69cd4e929ca19a47dec2757ac759cb9b37",
       "native/experts.h": "92c3ab3c3fbe4443d2fa341ec74f756572ca19faf81a7c8980e48e19fae73661",
@@ -61,10 +61,10 @@
       "native/test-memory.py": "20b878b55c05f5648b62d6b1d323a20bb1003cfcf900595a723a8de311969124",
       "native/test-paged.mm": "376b433300cbf26c3ab800c22f9318aa0ff8a5bb38212f1c2ae477fb21f5a1cc",
       "native/test-q4-kernel.mm": "65489005fa62969e392a4786594a2cefefda2cb1da7a8a64690f15def1eb688e",
-      "native/test-resume.mm": "03fcc6bfd113501af566e44e7a2de119f65e243b225e2357e6f5f8b8248beb53",
+      "native/test-resume.mm": "eff4cd105a39baf5cd9f5d93aa9467377ef911c19caced4afed97f853630c15a",
       "native/test-ring.mm": "6577ff8e8e2c7caaac7185ef94f98fe531d74b33646eab3cf9186062333b1739",
       "native/test-tokenizer.mm": "1234ef3418415191bead39c92833b6fc03bb52ae4fa305c050d62e65aaf5c5fb",
-      "native/tokenizer.h": "3876c9ac1cc66bbe83ab425008a7419ef437f56dd79187464cc40052fe8f1850"
+      "native/tokenizer.h": "b0e342b432fc53a6140c5fee55ab517ea5b6b22ed8436d76681a7c3c9c176bb1"
     }
   },
   "guide": {
@@ -170,12 +170,13 @@
     }
   },
   "voice": {
-    "chapter": "00e71b24c930bd643f1275ec5f5b1659d5146d2519b5299ed73aea9ce24046e5",
+    "chapter": "d1ffa5c5ffbc47be215812f195b984a00e1e36a0135a3682423ce62d983bcc7a",
+    "review": "Fixed dangling update block reference capture in AVMacVoiceProvider runGenerate main-queue callback and cleared session callbacks after each Voice turn",
     "sources": {
       "AneesVoice.xcodeproj/project.pbxproj": "dc77c64510146fe011bddbeba0cb99b4cb78288b93ab4567fdb466974bed4a17",
       "AneesVoice.xcodeproj/xcshareddata/xcschemes/AneesVoiceKit.xcscheme": "68f97bf5b6ef54a5b0ba8b09d9b2aee6faa985a7b7c84b3b7b2ec832a53b3dc1",
       "AneesVoice.xcodeproj/xcshareddata/xcschemes/AneesVoicePad.xcscheme": "d2760554f03f083c1f09b59c04420de5726afd46566be90ff1b85f6e8ad40877",
-      "native/voice/mac-voice.h": "1f73a0b6ff5f35c556806199e658f78580167f21cfa5aedb533619f4dfa023aa",
+      "native/voice/mac-voice.h": "25a21cc5af0d8072a18fcf93312cc5ac7ba995f6e296a66f695636536acba9f5",
       "native/voice/outlook.swift": "914d15b8c3a9881d79abaffb81e7ccad61fdc838073e2f17b0fd25dbfd06908f",
       "native/voice/stream-speech.h": "1de30e1e5533cd94c083506e642cb752e8b8e31b513b3b2ca5f7b0d4d75cf84e",
       "native/voice/test-stream-speech.py": "1b224aab3a3610600f72ded53f234edb9864e0ecc3fa6507d6217b4adf564af5",
@@ -183,24 +184,24 @@
       "native/voice/test-voice-pipe.swift": "5ae66486a7dc65dcf328a96d899ceac7a303354f610cf9d9bec28a8ec859c94d",
       "voice-service/server.py": "7d3470269bbb67bbbf92a8bf1cc3acccd87d518cccac774a93da21de5e403658",
       "voice-service/test_server.py": "d2e9a843906369c32869bdd5ffe4e8eafb054db517a2a6cbe8a604215a44bf10",
-      "voice/Shared/DesktopAgent.swift": "d4482e4cf59fea58a9c56f0cfee7134eb967d78944f31a8d6d09b7b27a97f243",
+      "voice/Shared/DesktopAgent.swift": "1cb67688d2adde6305debf641246f1a8e9d80623d2e1b3e52980ebf8dd40c256",
       "voice/Shared/DesktopCopilot.swift": "d969c3c5718dd6ef076ab7ae5910f58e39dd8a9218757b39cb8ecb9e0dba407b",
       "voice/Shared/DesktopInput.swift": "82d9a09100a070c4b0ed40d9eeef689d6a9fc75cde418f5ad4d55dd3c7684539",
       "voice/Shared/DesktopOverlay.swift": "96398e9bd558bf2875768e879f9befb3b54e1342174d3db0a8c45b982a2220d6",
       "voice/Shared/DesktopReview.swift": "92d3a4933809fb21aa892da65706f88e85316c785035dcd10b4ce52ee37d7448",
       "voice/Shared/DesktopStream.swift": "51c8ac1609a777b70ba7254793e52b127de37874afac88eea2bbb53fe083b706",
-      "voice/Shared/LiveDesktop.swift": "73b8e2d7ef032bd8478c0ed6c3679a548e49ea16d5aba8869b94b36ae86915dc",
+      "voice/Shared/LiveDesktop.swift": "90fb47dc8b7efbbb998b1a1c5d00c8a83c24b68a69fe114aaf4b74665d59d85e",
       "voice/Shared/MacWorkflow.swift": "7a5c02abf5bc33fd1d6d980bee94e23bdb059a95fb073337a30c4d842697dc82",
       "voice/Shared/SpokenCommand.swift": "f8fa119c680edf489de01335cad300112600f17765a12f66c0de409ec948d85a",
       "voice/Shared/VoiceAction.swift": "99ec52aad63910f2398e033183e653e17a50e08462768c7ec202bbef73ad4eec",
       "voice/Shared/VoiceAudio.swift": "7853a1d12802fb009b4a87ac417f94f80dd5b43d5cfbe61942850836077090e5",
       "voice/Shared/VoiceCloud.swift": "9d6165f0ed76f85805190528900ab6f02b808e33cd94f12932a766972ef060ae",
       "voice/Shared/VoiceScreen.swift": "200357ec8ea2c90dbfa1a64c4e59774b06fae6ac0561da102361f7160868416c",
-      "voice/Shared/VoiceSession.swift": "76e2480b1229094261149da7dd28a9b1d468ed5853fb41b3f92094a9ee0347ee",
+      "voice/Shared/VoiceSession.swift": "c33c39e3951a906bdf2ae0e409311cb88d8201aa90a63e96c425879281ee0dd8",
       "voice/Shared/VoiceTelemetry.swift": "962ca6e53acfe39e8be09446dfc47ce11841dfbf3b3def4dffb04d07399090a1",
       "voice/Shared/VoiceView.swift": "f025aed4033cb487b6bba2aab7d451ed640b88e3f6a49a758992d764a99763d8",
       "voice/Tests/VoicePadUITests.swift": "ddf5b65417918f0824cfd18bd6d7127c1f826f8744ae58f66d74a9fc61ce77df",
-      "voice/Tests/VoiceSessionTests.swift": "956d22a2199e05bcd4a3d8b93fc8e6402123dca5ee56fe323533262c9b6d4c10",
+      "voice/Tests/VoiceSessionTests.swift": "e45dbd7fd0648b9e2ef7ef2da1960b865f5fd6dddbdda2e6f6606ab5b5771b46",
       "voice/iPad/ActionCanvas.swift": "a3cbfda772626eac9c9648ed4e00e5fea88600aaaca068a30f2c56632efc6825",
       "voice/iPad/ActionIntents.swift": "2bc035f8b63b3890fe89f2793bafc5098619e96810128a1e8e3e0431d8f8513c",
       "voice/iPad/AneesVoicePadApp.swift": "0dbfc679e57f94b9c08095d54e03ace04ece1cbdb559a92fecf2e3359b1ad407",

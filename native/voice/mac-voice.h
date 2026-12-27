@@ -128,6 +128,7 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
                         self->warmMuseSession=std::make_unique<MuseSession>(c,*self->warmMuseTokenizer,o);
                     self->warmMuseSession->cancelled=[self]{return self->cancelled.load();};
                     self->warmMuseSession->resume();
+                    self->warmMuseSession->cancelled=[]{return false;};
                 }else{
                     if(!self->warmTokenizer)
                         self->warmTokenizer=std::make_unique<Tokenizer>(tokenizerFile(c.quant).path,"");
@@ -256,7 +257,9 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
 - (void)runGenerate:(NSString *)text model:(NSString *)identifier mode:(NSString *)mode prior:(NSData *)prior
                 rgb:(NSData *)rgb width:(NSInteger)width height:(NSInteger)height stamp:(NSString *)stamp ocr:(NSString *)ocr
               agent:(BOOL)agent update:(void (^)(NSString *))update done:(void (^)(NSData *,NSString *))done {
-    if(working){done(nil,@"The previous turn is still stopping. Try again shortly.");return;}
+    void (^updateBlock)(NSString *)=[update copy];
+    void (^doneBlock)(NSData *,NSString *)=[done copy];
+    if(working){if(doneBlock) doneBlock(nil,@"The previous turn is still stopping. Try again shortly.");return;}
     working=YES;
     cancelled=false;
     const uint64_t epoch=liveEpoch.load();
@@ -483,7 +486,9 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
                         }
                         pending.clear();
                         auto obsolete=stopped;
-                        dispatch_async(dispatch_get_main_queue(),^{if(!obsolete()) update(chunk);});
+                        void (^emitUpdate)(NSString *)=updateBlock;
+                        if(emitUpdate)
+                            dispatch_async(dispatch_get_main_queue(),^{if(!obsolete()) emitUpdate(chunk);});
                     }else if(pending.size()>8) throw runtime_error("Invalid UTF-8 in model answer.");
                 };
                 bool prefixCached=false;
@@ -494,6 +499,8 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
                 }else{
                     session->turn(text.UTF8String,prefix,images);
                 }
+                session->emit={};
+                session->cancelled=[]{ return false; };
                 session->stopNow=[]{ return false; };
                 const double inferMs=(now()-tTurnStart)*1000.0;
                 const double decodeMs=(firstTokenMs>=0.0)?std::max(0.0,inferMs-firstTokenMs):0.0;
@@ -521,6 +528,18 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
                 }
                 accepted=stateless?[NSData data]:[NSData dataWithBytes:session->tokens.data() length:session->tokens.size()*sizeof(int)];
             }catch(const Cancelled &){
+                if(self->warmSession) {
+                    self->warmSession->emit={};
+                    self->warmSession->cancelled=[]{ return false; };
+                    self->warmSession->stopNow=[]{ return false; };
+                    self->warmSession->clear();
+                }
+                if(self->warmMuseSession) {
+                    self->warmMuseSession->emit={};
+                    self->warmMuseSession->cancelled=[]{ return false; };
+                    self->warmMuseSession->stopNow=[]{ return false; };
+                    self->warmMuseSession->clear();
+                }
                 failure=@"Stopped.";
             }
              catch(const std::exception &e){
@@ -529,8 +548,9 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
              }
             dispatch_async(dispatch_get_main_queue(),^{
                 self->working=NO;
-                if(self->cancelled || (stamp && epoch!=self->liveEpoch.load())){done(nil,@"Stopped.");return;}
-                done(accepted,failure);
+                if(!doneBlock) return;
+                if(self->cancelled || (stamp && epoch!=self->liveEpoch.load())){doneBlock(nil,@"Stopped.");return;}
+                doneBlock(accepted,failure);
             });
         }
     });
