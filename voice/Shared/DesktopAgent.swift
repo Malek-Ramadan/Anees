@@ -666,7 +666,69 @@ struct AgentStep: Equatable {
         let cleaned = extracted.replacingOccurrences(of: #",\s*([}\]])"#, with: "$1", options: .regularExpression)
         guard let data = cleaned.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return parseObject(root)
+    }
 
+    /// Extract and validate either a single action object or a batched multi-step plan
+    /// (`{"steps":[...]}` / `{"actions":[...]}` / `{"plan":[...]}` / top-level `[...]`),
+    /// capped at 6 steps so predictable sequences execute in one model turn.
+    static func parsePlan(_ raw: String) -> [AgentStep] {
+        guard raw.utf8.count <= 16384 else { return [] }
+        if let extracted = extractJSONObject(raw) {
+            let cleaned = extracted.replacingOccurrences(of: #",\s*([}\]])"#, with: "$1", options: .regularExpression)
+            if let data = cleaned.data(using: .utf8),
+               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let outerThought = ((root["thought"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if let rawSteps = (root["steps"] as? [[String: Any]])
+                    ?? (root["actions"] as? [[String: Any]])
+                    ?? (root["plan"] as? [[String: Any]]),
+                   !rawSteps.isEmpty {
+                    var parsed: [AgentStep] = []
+                    for item in rawSteps.prefix(6) {
+                        guard let step = parseObject(item, fallbackThought: outerThought) else { continue }
+                        parsed.append(step)
+                        if step.action.isTerminal { break }
+                    }
+                    if !parsed.isEmpty { return parsed }
+                }
+                if let single = parseObject(root) {
+                    return [single]
+                }
+            }
+        }
+        // Fallback: top-level JSON array of action objects `[ {...}, {...} ]`
+        if let arrExtracted = extractJSONArray(raw) {
+            let cleaned = arrExtracted.replacingOccurrences(of: #",\s*([}\]])"#, with: "$1", options: .regularExpression)
+            if let data = cleaned.data(using: .utf8),
+               let items = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                var parsed: [AgentStep] = []
+                for item in items.prefix(6) {
+                    guard let step = parseObject(item) else { continue }
+                    parsed.append(step)
+                    if step.action.isTerminal { break }
+                }
+                return parsed
+            }
+        }
+        return []
+    }
+
+    /// Returns a targeted correction hint when a model reply fails to parse,
+    /// preventing repeated identical parse errors (e.g. `{"action":"key","key":"command"}`).
+    static func parseFailureHint(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        if lower.contains("\"key\"") && (lower.contains("\"command\"") || lower.contains("\"cmd\"") ||
+            lower.contains("\"control\"") || lower.contains("\"ctrl\"") || lower.contains("\"option\"") ||
+            lower.contains("\"alt\"") || lower.contains("\"shift\"")) {
+            return "a modifier alone is invalid; use {\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]} (or [\"command\",\"z\"]) or {\"action\":\"key\",\"key\":\"backspace\"} or batch via {\"steps\":[...]}."
+        }
+        if lower.contains("\"drag\"") {
+            return "drag needs integer 0-1000 coordinates from_x, from_y, to_x, to_y (or use hotkey/key)."
+        }
+        return "return ONLY {\"action\":\"click\",\"x\":400,\"y\":350}, {\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]}, {\"steps\":[...,{\"action\":\"done\",\"summary\":\"...\"}]}, or {\"action\":\"done\",\"summary\":\"...\"}."
+    }
+
+    private static func parseObject(_ root: [String: Any], fallbackThought: String = "") -> AgentStep? {
         // Unwrap nested `arguments` / `params` / `parameters` / `args` or single-key `{"click":{...}}` shapes.
         var object = root
         if let nested = (root["arguments"] as? [String: Any])
@@ -888,16 +950,38 @@ struct AgentStep: Equatable {
             guard let x = coord("x"), let y = coord("y") else { return nil }
             action = .move(x: x, y: y)
         case "drag":
-            guard let fx = coord("from_x") ?? coord("start_x"), let fy = coord("from_y") ?? coord("start_y"),
-                  let tx = coord("to_x") ?? coord("end_x"), let ty = coord("to_y") ?? coord("end_y") else { return nil }
+            func pairCoords(_ key: String) -> (Int, Int)? {
+                guard let arr = object[key] as? [Any], arr.count >= 2,
+                      let x = parseScalarInt(arr[0]), let y = parseScalarInt(arr[1]),
+                      (0...1000).contains(x), (0...1000).contains(y) else { return nil }
+                return (x, y)
+            }
+            let fromPair = pairCoords("from") ?? pairCoords("start")
+            let toPair = pairCoords("to") ?? pairCoords("end")
+            guard let fx = coord("from_x") ?? coord("start_x") ?? coord("x0") ?? fromPair?.0,
+                  let fy = coord("from_y") ?? coord("start_y") ?? coord("y0") ?? fromPair?.1,
+                  let tx = coord("to_x") ?? coord("end_x") ?? coord("x1") ?? toPair?.0,
+                  let ty = coord("to_y") ?? coord("end_y") ?? coord("y1") ?? toPair?.1 else { return nil }
             action = .drag(fromX: fx, fromY: fy, toX: tx, toY: ty)
         case "type":
             guard let text = object["text"] as? String, validAgentText(text) else { return nil }
             action = .type(text: text, submit: boolVal("submit"))
         case "key":
-            guard let name = (object["key"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                  keyCodes[name] != nil, name.count > 1 || ["return", "tab", "space"].contains(name) else { return nil }
-            action = .key(name: name)
+            guard var name = (object["key"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !name.isEmpty else { return nil }
+            if name.contains("+") {
+                let parts = name.split(separator: "+").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                guard parts.count >= 2, parts.count <= 4 else { return nil }
+                let comboKey = normalizeKeyName(parts.last!)
+                let mods = parts.dropLast().map(normalizeModifierName)
+                guard !mods.contains(""), Set(mods).count == mods.count, keyCodes[comboKey] != nil,
+                      !isBlockedHotkey(modifiers: mods, key: comboKey) else { return nil }
+                action = .hotkey(modifiers: mods, key: comboKey)
+            } else {
+                name = normalizeKeyName(name)
+                guard keyCodes[name] != nil, name.count > 1 || ["return", "tab", "space"].contains(name) else { return nil }
+                action = .key(name: name)
+            }
         case "hotkey":
             let rawKeys: [String]
             if let arr = object["keys"] as? [String] {
@@ -909,16 +993,8 @@ struct AgentStep: Equatable {
             }
             guard rawKeys.count >= 2, rawKeys.count <= 4 else { return nil }
             let normalized = rawKeys.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-            let key = normalized.last!
-            let mods = normalized.dropLast().map { mod -> String in
-                switch mod {
-                case "cmd", "command", "meta": return "command"
-                case "ctrl", "control": return "control"
-                case "alt", "opt", "option": return "option"
-                case "shift": return "shift"
-                default: return ""
-                }
-            }
+            let key = normalizeKeyName(normalized.last!)
+            let mods = normalized.dropLast().map(normalizeModifierName)
             guard !mods.contains(""), Set(mods).count == mods.count, keyCodes[key] != nil,
                   !isBlockedHotkey(modifiers: mods, key: key) else { return nil }
             action = .hotkey(modifiers: mods, key: key)
@@ -1054,7 +1130,28 @@ struct AgentStep: Equatable {
         default:
             return nil
         }
-        return AgentStep(thought: boundedThought.isEmpty ? action.title : boundedThought, action: action)
+        let resolvedThought = boundedThought.isEmpty
+            ? (fallbackThought.isEmpty ? action.title : String(fallbackThought.prefix(200)))
+            : boundedThought
+        return AgentStep(thought: resolvedThought, action: action)
+    }
+
+    private static func normalizeKeyName(_ raw: String) -> String {
+        switch raw {
+        case "del", "bksp", "back", "back_space", "clear": return "backspace"
+        case "forward_delete", "fwd_delete", "fn+delete": return "delete"
+        default: return raw
+        }
+    }
+
+    private static func normalizeModifierName(_ mod: String) -> String {
+        switch mod {
+        case "cmd", "command", "meta", "super": return "command"
+        case "ctrl", "control": return "control"
+        case "alt", "opt", "option": return "option"
+        case "shift": return "shift"
+        default: return ""
+        }
     }
 
     static func validateURL(_ raw: String) -> URL? {
@@ -1116,6 +1213,31 @@ struct AgentStep: Equatable {
                 if ch == "\"" { inString = true }
                 else if ch == "{" { depth += 1 }
                 else if ch == "}" {
+                    depth -= 1
+                    if depth == 0 { return String(raw[start...index]) }
+                }
+            }
+            index = raw.index(after: index)
+        }
+        return nil
+    }
+
+    private static func extractJSONArray(_ raw: String) -> String? {
+        guard let start = raw.firstIndex(of: "[") else { return nil }
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var index = start
+        while index < raw.endIndex {
+            let ch = raw[index]
+            if inString {
+                if escaped { escaped = false }
+                else if ch == "\\" { escaped = true }
+                else if ch == "\"" { inString = false }
+            } else {
+                if ch == "\"" { inString = true }
+                else if ch == "[" { depth += 1 }
+                else if ch == "]" {
                     depth -= 1
                     if depth == 0 { return String(raw[start...index]) }
                 }
@@ -2625,11 +2747,12 @@ enum AgentPromptBuilder {
         }
         let goalLower = goal.lowercased()
         if goalLower.contains("copy") || goalLower.contains("paste") || goal.contains("انسخ") || goal.contains("الصق") {
-            lines.append("Copy/paste: prefer {\"action\":\"copy_paste\",\"from_x\":X,\"from_y\":Y,\"to_x\":X2,\"to_y\":Y2} when both fields are visible; otherwise click source -> hotkey [\"command\",\"a\"] -> hotkey [\"command\",\"c\"] -> click target -> hotkey [\"command\",\"v\"].")
+            lines.append("Copy/paste: prefer {\"action\":\"copy_paste\",\"from_x\":X,\"from_y\":Y,\"to_x\":X2,\"to_y\":Y2} when both fields are visible; otherwise batch {\"steps\":[click source, hotkey [\"command\",\"a\"], hotkey [\"command\",\"c\"], click target, hotkey [\"command\",\"v\"], done]}.")
+        }
         if goalLower.contains("remove") || goalLower.contains("delete") || goalLower.contains("clear") || goalLower.contains("erase") {
             lines.append("To clear/delete a table or selection, batch {\"steps\":[{\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]},{\"action\":\"key\",\"key\":\"delete\"},{\"action\":\"done\",\"summary\":\"Cleared.\"}]} (use key backspace in text editors; never key:command).")
         }
-        lines.append("Reply with ONE JSON object only (e.g. {\"action\":\"click\",\"x\":400,\"y\":350} or {\"action\":\"scroll\",\"direction\":\"down\",\"amount\":6} or {\"action\":\"done\",\"summary\":\"...\"}). If Goal is already done, return done.")
+        lines.append("Reply with ONE JSON object only: either one action ({\"action\":\"click\",\"x\":400,\"y\":350}) OR a short batched plan ({\"steps\":[...,{\"action\":\"done\",\"summary\":\"...\"}]}) when 2-5 steps finish the goal cleanly. If already done, return done.")
         return lines.joined(separator: "\n")
     }
 }

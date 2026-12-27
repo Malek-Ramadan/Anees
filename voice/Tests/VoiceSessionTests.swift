@@ -1751,5 +1751,138 @@ extension VoiceSessionTests {
         XCTAssertEqual(VoiceAudio.sanitizeTranscript("Copy from From field to To field"), "Copy from From field to To field")
         XCTAssertEqual(VoiceAudio.sanitizeTranscript("Scroll down, scroll down"), "Scroll down, scroll down")
     }
+
+    func testMultiStepBatchPlansParserFixesAXResolversAndHallucinationGuard() async throws {
+        // 1. Parser fixes for real Qwen failure cases (x0/y0/x1/y1 drag, key aliases, key+modifier auto-upgrade, targeted hints)
+        XCTAssertEqual(
+            AgentStep.parse(#"{"action":"drag","x0":28,"y0":116,"x1":322,"y1":238}"#)?.action,
+            .drag(fromX: 28, fromY: 116, toX: 322, toY: 238)
+        )
+        XCTAssertEqual(
+            AgentStep.parse(#"{"action":"key","key":"command+a"}"#)?.action,
+            .hotkey(modifiers: ["command"], key: "a")
+        )
+        XCTAssertEqual(
+            AgentStep.parse(#"{"action":"key","key":"del"}"#)?.action,
+            .key(name: "backspace")
+        )
+        XCTAssertNil(AgentStep.parse(#"{"action":"key","key":"command"}"#))
+        XCTAssertTrue(AgentStep.parseFailureHint(#"{"action":"key","key":"command"}"#).contains("hotkey"))
+
+        // 2. Duplicate Whisper sentence collapse ("Open Excel. Open Excel.") hits fast-path
+        XCTAssertEqual(AgentFastPath.deduplicateRepeatedSentence("Open Excel. Open Excel."), "Open Excel")
+        XCTAssertEqual(AgentFastPath.parse("Open Excel. Open Excel.", hasInstalledApp: { _ in true })?.action, .openApp(name: "Excel"))
+        XCTAssertEqual(AgentFastPath.deduplicateRepeatedSentence("Scroll down. Scroll down."), "Scroll down. Scroll down.")
+
+        // 3. Explicit dimensioned table honors exact column & row counts immediately; domain templates inject exact counts into prompt
+        if case .createSpreadsheet(_, _, let headers, let rows) = try XCTUnwrap(AgentFastPath.parse("Draw a table of 7 columns and 4 rows.")).action {
+            XCTAssertEqual(headers.count, 7)
+            XCTAssertEqual(rows.count, 4)
+        } else {
+            XCTFail("Expected exact 7x4 createSpreadsheet fast-path")
+        }
+        let budgetPrompt = AgentPromptBuilder.prompt(goal: "Create a monthly budget template with 5 columns and 4 rows",
+                                                     frontApp: "Microsoft Excel", step: 1, maxSteps: 10, history: [])
+        XCTAssertTrue(budgetPrompt.contains("EXACTLY 5 headers and EXACTLY 4 rows"))
+
+        // 4. AX double-click ("Double Click and Blank Workbook.") and AX field-write ("Okay, now write on the subject, Hello World.")
+        let excelLabels = [
+            DesktopLabel(text: "Blank Workbook", x: 138, y: 240, role: "button"),
+            DesktopLabel(text: "Welcome to Excel", x: 340, y: 240, role: "button")
+        ]
+        let dblIntent = try XCTUnwrap(AgentClickIntent.parse("Double Click and Blank Workbook."))
+        XCTAssertEqual(dblIntent.resolve(in: excelLabels)?.action, .click(x: 138, y: 240, button: .left, clicks: 2))
+
+        let mailLabels = [
+            DesktopLabel(text: "Subject", x: 240, y: 263, role: "text"),
+            DesktopLabel(text: "", x: 758, y: 263, role: "field", isEditable: true)
+        ]
+        let writeIntent = try XCTUnwrap(WriteInFieldIntent.parse("Okay, now write on the subject, Hello World."))
+        XCTAssertEqual(writeIntent, WriteInFieldIntent(fieldName: "subject", text: "Hello World", submit: false))
+        let writePlan = try XCTUnwrap(writeIntent.resolvePlan(in: mailLabels))
+        XCTAssertEqual(writePlan.map(\.action), [
+            .click(x: 758, y: 263, button: .left, clicks: 1),
+            .type(text: "Hello World", submit: false)
+        ])
+
+        // 5. DocumentClearPlan handles "Okay, now remove the table again." in Excel cleanly
+        let clearExcel = try XCTUnwrap(DocumentClearPlan.parse("Okay, now remove the table again.", frontApp: "Microsoft Excel"))
+        XCTAssertEqual(clearExcel.map(\.action), [
+            .hotkey(modifiers: ["command"], key: "a"),
+            .hotkey(modifiers: ["command"], key: "a"),
+            .key(name: "delete")
+        ])
+
+        // 6. Speech hallucination guard & context isolation
+        XCTAssertTrue(AgentPromptBuilder.isLikelySpeechHallucination(
+            "If the woman has refused to give a woman, she attacks and ask her if she is there to make her smile."
+        ))
+        XCTAssertTrue(AgentPromptBuilder.isLikelySpeechHallucination("Thank you for watching!"))
+        XCTAssertFalse(AgentPromptBuilder.isLikelySpeechHallucination(
+            "Can you help me write a short email to the team about tomorrow's release?"
+        ))
+        let isolatedPrompt = AgentPromptBuilder.prompt(goal: "Open Safari", frontApp: "Finder",
+                                                       recentContext: ["Write subject -> Hello World"],
+                                                       step: 1, maxSteps: 10, history: [])
+        XCTAssertFalse(isolatedPrompt.contains("Hello World"))
+        let followUpPrompt = AgentPromptBuilder.prompt(goal: "Okay, now remove that again", frontApp: "Microsoft Excel",
+                                                       recentContext: ["Create table -> Done"],
+                                                       step: 1, maxSteps: 10, history: [])
+        XCTAssertTrue(followUpPrompt.contains("Create table -> Done"))
+
+        // 7. Batched multi-step JSON plan (`{"steps":[...]}`) executes all steps in ONE LLM call
+        let batchJSON = #"{"steps":[{"action":"click","x":758,"y":263},{"action":"type_text","text":"Hello World","submit":false},{"action":"done","summary":"Wrote Hello World."}]}"#
+        let parsedBatch = AgentStep.parsePlan(batchJSON)
+        XCTAssertEqual(parsedBatch.count, 3)
+
+        final class BatchedPlanProvider: NSObject, AneesVoiceProvider {
+            var calls = 0
+            let reply: String
+            init(reply: String) { self.reply = reply }
+            func unavailableReason(_ model: String, mode: String) -> String? { nil }
+            func generate(_ text: String, model: String, mode: String, prior: Data,
+                          update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                calls += 1
+                update(reply)
+                done(Data([1]), nil)
+            }
+            func generateLiveAgent(_ text: String, model: String, mode: String, stamp: String, ocr: String,
+                                   update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                generate(text, model: model, mode: mode, prior: Data(), update: update, done: done)
+            }
+            func cancelGeneration() {}
+        }
+
+        let image = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
+            NSColor.white.setFill(); rect.fill(); return true
+        }
+        let cg = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let provider = BatchedPlanProvider(reply: batchJSON)
+        let session = VoiceSession(provider: provider, model: "qwen.iq3", mode: "Hybrid", close: {})
+        session.muted = true
+        session.startLiveStream = { desk in
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: cg))
+        }
+        var executed: [AgentAction] = []
+        session.executeAgentAction = { action, _, _ in
+            executed.append(action)
+            return action.title
+        }
+        session.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        try await Task.sleep(for: .milliseconds(50))
+
+        // Phrasing that bypasses AX field-write so the LLM batched plan loop is exercised directly.
+        session.submitDesktopText("Update the greeting area with a friendly test message")
+        for _ in 0..<50 where session.phase != .idle {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertEqual(provider.calls, 1, "Batched 3-step plan must execute in a single model turn")
+        XCTAssertEqual(executed, [
+            .click(x: 758, y: 263, button: .left, clicks: 1),
+            .type(text: "Hello World", submit: false)
+        ])
+        XCTAssertEqual(session.lastActionOutcome, .verified("Wrote Hello World."))
+        session.end()
+    }
 }
 #endif

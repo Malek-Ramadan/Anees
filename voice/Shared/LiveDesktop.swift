@@ -865,7 +865,7 @@ final class LiveDesktop: ObservableObject {
         defer { processing = false }
         let visual = self.visual
         let isAgent = self.agentMode
-        let maxArea: Double = isAgent ? 32768.0 : 147456.0
+        let maxArea: Double = isAgent ? 49152.0 : 147456.0
         let imgW = frame.image.width
         let imgH = frame.image.height
         let axTarget = DesktopAccessibility.currentTarget(for: frame.display)
