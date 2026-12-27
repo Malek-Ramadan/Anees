@@ -2794,6 +2794,44 @@ enum DocumentClearPlan {
     }
 }
 
+/// Deterministic fast-path for starting a new email in Outlook or Apple Mail
+/// (e.g. "Create a new mail", "Compose a new email", "New mail"), avoiding
+/// multi-step blind clicks and a redundant trailing `done` turn.
+enum ComposeMailPlan {
+    static func matches(_ raw: String, frontApp: String, visibleApp: String? = nil) -> Bool {
+        let activeApps = [frontApp.lowercased(), (visibleApp ?? "").lowercased()]
+        let inMailApp = activeApps.contains { $0.contains("outlook") || $0 == "mail" || $0.contains("apple mail") }
+        guard inMailApp else { return false }
+        var text = AgentFastPath.deduplicateRepeatedSentence(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 120, !text.contains(where: \.isNewline) else { return false }
+        while let last = text.last, [".", "!", "?", "؟", "،"].contains(last) { text.removeLast() }
+        let leadIn = #"(?i)^(?:(?:hey\s+anees|anees|okay|ok|now|so|just|well)[,\s]+)*(?:(?:please|police)[,\s]+)*(?:(?:i\s+(?:need|want|would\s+like)\s+(?:you\s+)?to|can\s+you|could\s+you|would\s+you|go\s+ahead\s+and)\s+)*(?:(?:please|police|just)\s+)*"#
+        if let r = text.range(of: leadIn, options: .regularExpression), !r.isEmpty {
+            text = String(text[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let lower = text.lowercased()
+        let englishMatch = lower.range(
+            of: #"^(?:(?:create|compose|start|open|write|make|draft)\s+)?(?:a\s+)?new\s+(?:e-?mail|mail|message)(?:\s+(?:window|draft))?$"#,
+            options: .regularExpression
+        ) != nil || lower.range(
+            of: #"^compose\s+(?:an?\s+)?(?:e-?mail|mail|message)$"#,
+            options: .regularExpression
+        ) != nil
+        let arabicMatch = ["رسالة جديدة", "رساله جديده", "ايميل جديد", "إيميل جديد", "بريد جديد", "انشاء بريد جديد", "إنشاء بريد جديد"]
+            .contains(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        return englishMatch || arabicMatch
+    }
+
+    static func resolve(in labels: [DesktopLabel]) -> AgentStep {
+        for candidate in ["New Mail", "New Message", "Compose"] {
+            if let hit = AgentClickIntent(label: candidate, button: .left, clicks: 1, moveOnly: false).resolve(in: labels) {
+                return hit
+            }
+        }
+        return AgentStep(thought: "Creating a new mail", action: .hotkey(modifiers: ["command"], key: "n"))
+    }
+}
+
 /// Builds concise, structured per-step prompts for Qwen4 during live agent runs.
 enum AgentPromptBuilder {
     private static func wantsManualMouseControl(_ lower: String) -> Bool {

@@ -972,13 +972,20 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     if !instantPlan.isEmpty { metrics.route = "ax_copy_paste" }
                 }
 
-                // Instant local multi-step plan for clearing/removing tables or sheets in Excel/Numbers/editors.
+                // Instant local multi-step plan for clearing/removing tables or sheets in Excel/Numbers/editors,
+                // or composing a new email in Outlook/Mail.
                 if instantPlan.isEmpty, initialHistory.isEmpty {
                     let frontAppName = NSWorkspace.shared.frontmostApplication?.localizedName ?? "Desktop"
                     let visibleAppName = AgentExecutor.visibleApp()?.localizedName
                     if let clearPlan = DocumentClearPlan.parse(effectiveGoal, frontApp: frontAppName, visibleApp: visibleAppName) {
                         instantPlan = clearPlan
                         metrics.route = "fast_plan"
+                    } else if ComposeMailPlan.matches(effectiveGoal, frontApp: frontAppName, visibleApp: visibleAppName) {
+                        let labels = await loadInstantLabels()
+                        guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
+                        let step = ComposeMailPlan.resolve(in: labels)
+                        instantPlan = [step]
+                        metrics.route = step.action.kindName == "click" ? "ax_click" : "fast_path"
                     }
                 }
 
