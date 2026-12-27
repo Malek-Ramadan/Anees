@@ -608,6 +608,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
         guard handsFree, desktop != nil,
               phase == .executing || phase == .proposing || phase == .readingScreen else { return }
         VoiceTelemetry.shared.record(stage: "hitl.user_takeover", status: "cancelled", meta: ["reason": reason])
+        finishTurnTelemetry(outcome: "Paused")
         epoch &+= 1
         GlobalSafetyMonitor.shared.watchUserInput = false
         desktopTask?.cancel()
@@ -967,6 +968,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 var openedURLHosts: Set<String> = []
                 var openedApps: Set<String> = []
                 var recentActionKeys: [String] = []
+                var executionErrorCount = 0
                 for stepNum in (history.count + 1)...maxSteps {
                     try Task.checkCancellation()
                     guard self.epoch == turn, self.desktop === desk, self.handsFree else { return }
@@ -1187,15 +1189,22 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             return
                         }
                     }
-                    let actionKey = "\(step.action.title)"
+                    let actionKey: String
+                    if case .click(let x, let y, let btn, let clicks) = step.action {
+                        actionKey = "click:\(btn):\(clicks):\(x / 12),\(y / 12)"
+                    } else {
+                        actionKey = step.action.title
+                    }
                     let consecutiveRepeats = recentActionKeys.reversed().prefix(while: { $0 == actionKey }).count
-                    if consecutiveRepeats >= 2 {
+                    let repeatLimit: Int
+                    if case .click = step.action { repeatLimit = 1 } else { repeatLimit = 2 }
+                    if consecutiveRepeats >= repeatLimit {
                         VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
                                                      turnId: metrics.turnId, step: stepNum,
                                                      meta: ["reason": "repeated_action", "action": step.action.kindName])
                         self.overlay.clearHighlight()
                         self.overlay.clearLiveCursor()
-                        let summary = "Stopped repeating “\(actionKey)” to avoid a loop."
+                        let summary = "Stopped repeating “\(step.action.title)” to avoid a loop."
                         self.recordAgentContext(goal: goal, outcome: summary)
                         self.agentProgress = nil
                         self.pausedGoal = nil
@@ -1286,7 +1295,31 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     self.phase = .executing
                     let priorStamp = desk.newest?.stamp
                     let execStart = ContinuousClock.now
-                    let result = try await executor(step.action, displayID, self.overlay)
+                    let result: String
+                    do {
+                        result = try await executor(step.action, displayID, self.overlay)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        executionErrorCount += 1
+                        let execDur = execStart.duration(to: .now)
+                        let stepActionMs = Double(execDur.components.seconds) * 1000.0 + Double(execDur.components.attoseconds) / 1e15
+                        metrics.actionMs += stepActionMs
+                        let stepDur = stepStartedAt.duration(to: .now)
+                        let stepMs = Double(stepDur.components.seconds) * 1000.0 + Double(stepDur.components.attoseconds) / 1e15
+                        VoiceTelemetry.shared.recordStepSummary(
+                            turnId: metrics.turnId, step: stepNum, action: step.action.title,
+                            thought: step.thought, result: "Error: \(error.localizedDescription)", status: "error",
+                            durationMs: stepMs, meta: ["model_ms": VoiceTelemetry.formatMs(stepModelMs),
+                                                       "action_ms": VoiceTelemetry.formatMs(stepActionMs)]
+                        )
+                        if executionErrorCount >= 2 || stepNum >= maxSteps {
+                            throw error
+                        }
+                        history.append("Step \(stepNum): \(step.action.title) failed (\(error.localizedDescription)) — use a different action (e.g. minimize/hotkey) or an interior point.")
+                        self.pausedHistory = history
+                        continue
+                    }
                     let execDur = execStart.duration(to: .now)
                     let stepActionMs = Double(execDur.components.seconds) * 1000.0 + Double(execDur.components.attoseconds) / 1e15
                     metrics.actionMs += stepActionMs
@@ -1318,7 +1351,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         self.overlay.clearHighlight()
                     }
                     switch step.action {
-                    case .drawDiagram, .drawShapes, .createSpreadsheet:
+                    case .drawDiagram, .drawShapes, .createSpreadsheet, .openFolder, .windowAction:
                         logStepSummary()
                         self.recordAgentContext(goal: goal, outcome: result)
                         self.agentProgress = nil
@@ -1401,6 +1434,9 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 self.overlay.clearHighlight()
                 self.overlay.clearLiveCursor()
                 self.agentProgress = nil
+                if self.activeTurn?.turnId == metrics.turnId {
+                    self.finishTurnTelemetry(outcome: "Stopped")
+                }
             } catch {
                 desk.release()
                 self.overlay.clearHighlight()
