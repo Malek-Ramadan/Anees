@@ -2176,6 +2176,147 @@ extension VoiceSessionTests {
         XCTAssertEqual(emptyClickSession.lastActionOutcome?.tag, "Sent (unverified)")
         emptyClickSession.end()
     }
+
+    func testCloseAppComposeMailSpokenEmailWriteOrdinalResultAndReserveCache() async throws {
+        // 1. Named close-window fast-paths (English + Arabic) without hijacking "close tab" or blocked apps.
+        XCTAssertEqual(AgentFastPath.parse("Okay now Close Outlook.")?.action,
+                       .windowAction(operation: "close_window", app: "Outlook"))
+        XCTAssertEqual(AgentFastPath.parse("Close Chrome")?.action,
+                       .windowAction(operation: "close_window", app: "Chrome"))
+        XCTAssertEqual(AgentFastPath.parse("Close it")?.action,
+                       .windowAction(operation: "close_window", app: nil))
+        XCTAssertEqual(AgentFastPath.parse("Close the window")?.action,
+                       .windowAction(operation: "close_window", app: nil))
+        XCTAssertEqual(AgentFastPath.parse("Close tab")?.action,
+                       .hotkey(modifiers: ["command"], key: "w"))
+        XCTAssertNil(AgentFastPath.parse("Close Terminal"))
+        XCTAssertNil(AgentFastPath.parse("Close Anees"))
+        XCTAssertNil(AgentFastPath.parse("Close Outlook and open Chrome"))
+        XCTAssertEqual(AgentFastPath.parse("اقفل أوتلوك")?.action,
+                       .windowAction(operation: "close_window", app: "Microsoft Outlook"))
+        XCTAssertEqual(AgentFastPath.parse("اقفل النافذة")?.action,
+                       .windowAction(operation: "close_window", app: nil))
+
+        // 2. ComposeMailPlan handles "Create a new mail." inside Outlook/Mail (AX click or Cmd+N) and ignores other apps.
+        XCTAssertTrue(ComposeMailPlan.matches("Create a new mail.", frontApp: "Microsoft Outlook"))
+        XCTAssertTrue(ComposeMailPlan.matches("Okay, compose a new email", frontApp: "Mail"))
+        XCTAssertFalse(ComposeMailPlan.matches("Create a new mail.", frontApp: "Google Chrome"))
+        let outlookToolbar = [DesktopLabel(text: "New Mail", x: 118, y: 113, role: "button")]
+        XCTAssertEqual(ComposeMailPlan.resolve(in: outlookToolbar).action,
+                       .click(x: 118, y: 113, button: .left, clicks: 1))
+        XCTAssertEqual(ComposeMailPlan.resolve(in: []).action,
+                       .hotkey(modifiers: ["command"], key: "n"))
+
+        // 3. Spoken email normalization and Whisper "write into <email>" -> To field resolution.
+        XCTAssertEqual(WriteInFieldIntent.normalizeSpokenEmail("Ramadan at gmail.com"), "ramadan@gmail.com")
+        XCTAssertEqual(WriteInFieldIntent.normalizeSpokenEmail("john dot doe at company dot com"), "john.doe@company.com")
+        XCTAssertNil(WriteInFieldIntent.normalizeSpokenEmail("meet me at 5pm"))
+
+        let intoEmail = try XCTUnwrap(WriteInFieldIntent.parse("Okay now write into Ramadan at gmail.com"))
+        XCTAssertEqual(intoEmail, WriteInFieldIntent(fieldName: "to", text: "ramadan@gmail.com", submit: false))
+        let noCommaSubject = try XCTUnwrap(WriteInFieldIntent.parse("Write in subject Project Update"))
+        XCTAssertEqual(noCommaSubject, WriteInFieldIntent(fieldName: "subject", text: "Project Update", submit: false))
+        let toWithComma = try XCTUnwrap(WriteInFieldIntent.parse("Write in To, Ramadan at gmail.com"))
+        XCTAssertEqual(toWithComma, WriteInFieldIntent(fieldName: "to", text: "ramadan@gmail.com", submit: false))
+
+        // 4. Ordinal click resolution skips Google search bar, nav chrome, and Sponsored ads to click the 1st organic result.
+        let googleLabels = [
+            DesktopLabel(text: "Search", x: 320, y: 135, role: "search"),
+            DesktopLabel(text: "All", x: 180, y: 185, role: "link"),
+            DesktopLabel(text: "Images", x: 230, y: 185, role: "link"),
+            DesktopLabel(text: "Search tools", x: 560, y: 185, role: "button"),
+            DesktopLabel(text: "About 1,240,000 results", x: 246, y: 239, role: "text"),
+            DesktopLabel(text: "Sponsored Buy Cheap Models Today", x: 280, y: 270, role: "link"),
+            DesktopLabel(text: "Qwen4 Open Weights Models - Official Release", x: 310, y: 340, role: "heading"),
+            DesktopLabel(text: "Qwen4 Open Weights Models - Official Release", x: 310, y: 342, role: "link"),
+            DesktopLabel(text: "Qwen4 Benchmark & Quantization Guide", x: 310, y: 470, role: "link")
+        ]
+        let firstResultIntent = try XCTUnwrap(OrdinalClickIntent.parse("Click on the first search result."))
+        XCTAssertEqual(firstResultIntent.resolve(in: googleLabels)?.action,
+                       .click(x: 310, y: 342, button: .left, clicks: 1))
+        let secondResultIntent = try XCTUnwrap(OrdinalClickIntent.parse("Open the second search result."))
+        XCTAssertEqual(secondResultIntent.resolve(in: googleLabels)?.action,
+                       .click(x: 310, y: 470, button: .left, clicks: 1))
+        // formatCompact must not let "search"/"result" stop-words crowd out organic links.
+        let compactSearch = DesktopAccessibility.formatCompact(googleLabels, goal: "Click on the first search result.", maxItems: 5)
+        XCTAssertTrue(compactSearch.contains("Qwen4 Open Weights Models"))
+
+        // 5. End-to-end: "Click on the first search result." and "Okay now write into Ramadan at gmail.com" execute with 0 LLM calls.
+        final class ZeroCallProvider: NSObject, AneesVoiceProvider {
+            var generateCalls = 0
+            var projectCalls = 0
+            func unavailableReason(_ model: String, mode: String) -> String? { nil }
+            func projectLiveFrame(_ rgb: Data, width: Int, height: Int, stamp: String, done: @escaping (String?) -> Void) {
+                projectCalls += 1
+                done(nil)
+            }
+            func generate(_ text: String, model: String, mode: String, prior: Data,
+                          update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                generateCalls += 1
+                done(nil, "Unexpected LLM call")
+            }
+            func generateLive(_ text: String, model: String, mode: String, stamp: String, ocr: String,
+                              update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                generateCalls += 1
+                done(nil, "Unexpected LLM call")
+            }
+            func cancelGeneration() {}
+        }
+
+        let image = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
+            NSColor.white.setFill(); rect.fill(); return true
+        }
+        let cg = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let zeroProvider = ZeroCallProvider()
+        let session = VoiceSession(provider: zeroProvider, model: "qwen.iq3", mode: "Hybrid", close: {})
+        session.muted = true
+        session.startLiveStream = { desk in
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: cg), labels: googleLabels)
+        }
+        var actions: [AgentAction] = []
+        session.executeAgentAction = { action, _, _ in
+            actions.append(action)
+            return action.title
+        }
+        session.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        try await Task.sleep(for: .milliseconds(50))
+
+        session.submitDesktopText("Click on the first search result.")
+        for _ in 0..<40 where session.phase != .idle { try await Task.sleep(for: .milliseconds(40)) }
+        XCTAssertEqual(zeroProvider.generateCalls, 0)
+        XCTAssertEqual(actions, [.click(x: 310, y: 342, button: .left, clicks: 1)])
+        XCTAssertEqual(session.lastActionOutcome?.tag, "Verified")
+
+        // Switch frame to Outlook compose form and test "Okay now write into Ramadan at gmail.com".
+        actions.removeAll()
+        let composeLabels = DesktopAccessibility.deduplicateAndSort(DesktopAccessibility.associateRowLabels([
+            DesktopLabel(text: "From", x: 240, y: 180, role: "text"),
+            DesktopLabel(text: "ramadan.a@adappt.ai", x: 400, y: 180, role: "menu"),
+            DesktopLabel(text: "To", x: 240, y: 219, role: "button"),
+            DesktopLabel(text: "", x: 756, y: 219, role: "field", isEditable: true)
+        ]))
+        session.desktop?.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: cg), labels: composeLabels)
+        session.submitDesktopText("Okay now write into Ramadan at gmail.com")
+        for _ in 0..<40 where session.phase != .idle { try await Task.sleep(for: .milliseconds(40)) }
+        XCTAssertEqual(zeroProvider.generateCalls, 0)
+        XCTAssertEqual(actions, [
+            .click(x: 756, y: 219, button: .left, clicks: 1),
+            .type(text: "ramadan@gmail.com", submit: false)
+        ])
+        XCTAssertEqual(session.lastActionOutcome?.tag, "Verified")
+
+        // 6. LiveDesktop.reserve() hits cache when a new DesktopFrame has identical pixel signature.
+        let desk = try XCTUnwrap(session.desktop)
+        let firstEvidence = try await desk.reserve()
+        desk.release()
+        // Inject a fresh frame with a different UUID stamp but identical pixels.
+        desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: cg), labels: composeLabels)
+        let secondEvidence = try await desk.reserve()
+        desk.release()
+        XCTAssertEqual(zeroProvider.projectCalls, 0, "Unchanged pixel signature must hit reserve cache without re-projecting")
+        XCTAssertEqual(firstEvidence.labels.count, secondEvidence.labels.count)
+        session.end()
+    }
 }
 #endif
 
