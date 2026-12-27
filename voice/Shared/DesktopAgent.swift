@@ -1414,7 +1414,13 @@ enum AgentFastPath {
         guard !text.isEmpty else { return nil }
         let lower = text.lowercased()
 
-        // Never fast-path multi-step diagram or spreadsheet template creation — let Qwen design them.
+        // Generic explicitly-dimensioned table (e.g. "Draw a table of 7 columns and 4 rows")
+        // creates the exact requested grid immediately instead of waiting on a 50s template generation.
+        if let tableStep = parseDimensionedTable(text) {
+            return tableStep
+        }
+
+        // Never fast-path multi-step diagram or domain spreadsheet template creation — let Qwen design them.
         if AgentPromptBuilder.isDiagramGoal(text) || AgentPromptBuilder.isSpreadsheetGoal(text) { return nil }
 
         // Detect optional browser preference ("in chrome", "in safari", etc.).
@@ -1671,6 +1677,33 @@ enum AgentFastPath {
             }
         }
         return nil
+    }
+
+    private static func parseDimensionedTable(_ text: String) -> AgentStep? {
+        let lower = text.lowercased()
+        guard lower.contains("table"),
+              lower.range(of: #"\b(draw|create|make|build|insert|add|generate)\b"#, options: .regularExpression) != nil else {
+            return nil
+        }
+        // Leave domain-specific templates (budget, payroll, tracker, etc.) for Qwen to design headers & formulas.
+        let domainKeywords = [
+            "budget", "payroll", "invoice", "tracker", "schedule", "inventory", "expense",
+            "sales", "report", "calendar", "timeline", "gantt", "checklist", "kpi", "template",
+            "employee", "project", "student", "grade", "attendance", "financial", "profit"
+        ]
+        if domainKeywords.contains(where: { lower.contains($0) }) { return nil }
+        guard let dims = AgentPromptBuilder.parseRequestedTableDimensions(text) else { return nil }
+        let cols = max(1, min(16, dims.columns))
+        let rows = max(1, min(60, dims.rows))
+        let headers = (1...cols).map { "Column \($0)" }
+        let dataRows = (1...rows).map { r in
+            ["Row \(r)"] + Array(repeating: "", count: max(0, cols - 1))
+        }
+        let title = "Table (\(cols) Columns x \(rows) Rows)"
+        return AgentStep(
+            thought: "Creating \(cols)-column by \(rows)-row Excel table",
+            action: .createSpreadsheet(title: title, sheetName: "Table", headers: headers, rows: dataRows)
+        )
     }
 
     private static func matchRegex(_ pattern: String, in text: String) -> [String]? {
@@ -2340,6 +2373,31 @@ enum AgentPromptBuilder {
         return fillers.contains(stripped)
     }
 
+    /// Parses explicit table/grid dimensions from a prompt (e.g. "7 columns and 4 rows" or "4x7 table").
+    static func parseRequestedTableDimensions(_ goal: String) -> (columns: Int, rows: Int)? {
+        let lower = goal.lowercased()
+        func firstInt(_ pattern: String) -> Int? {
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                  let match = regex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
+                  match.numberOfRanges > 1,
+                  let range = Range(match.range(at: 1), in: lower) else { return nil }
+            return Int(lower[range])
+        }
+        let cols = firstInt(#"\b([0-9]{1,2})\s*(?:columns?|cols?)\b"#)
+        let rows = firstInt(#"\b([0-9]{1,2})\s*(?:rows?)\b"#)
+        if let cols, let rows, cols > 0, rows > 0 {
+            return (cols, rows)
+        }
+        if let regex = try? NSRegularExpression(pattern: #"\b([0-9]{1,2})\s*(?:x|×|by)\s*([0-9]{1,2})\s*(?:table|grid|spreadsheet)\b"#),
+           let match = regex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
+           let r1 = Range(match.range(at: 1), in: lower),
+           let r2 = Range(match.range(at: 2), in: lower),
+           let a = Int(lower[r1]), let b = Int(lower[r2]), a > 0, b > 0 {
+            return (a, b)
+        }
+        return nil
+    }
+
     static func isSimpleOpenAppGoal(_ goal: String) -> Bool {
         let lower = goal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty, lower.count <= 90 else { return false }
@@ -2405,9 +2463,15 @@ enum AgentPromptBuilder {
         }
         let noRealStepYet = !history.contains(where: { !$0.contains("invalid reply") })
         if isSpreadsheetGoal(goal, frontApp: frontApp, visibleApp: visibleApp) && noRealStepYet {
+            let dimNote: String
+            if let dims = parseRequestedTableDimensions(goal) {
+                dimNote = "EXACT DIMENSIONS REQUIRED: output EXACTLY \(dims.columns) headers and EXACTLY \(dims.rows) rows (do not add extra columns or rows)."
+            } else {
+                dimNote = "Include a clear title, short sheet name, 4-8 descriptive headers, 5-10 realistic template rows, and live Excel formulas (starting with =) such as =SUM(...) or row calculations:"
+            }
             lines.append("""
                 Return ONLY ONE create_spreadsheet JSON object (start with { and end with }) to build this formatted Excel workbook directly. Do NOT output click, move, or type.
-                Include a clear title, short sheet name, 4-8 descriptive headers, 5-10 realistic template rows, and live Excel formulas (starting with =) such as =SUM(...) or row calculations:
+                \(dimNote)
                 {"action":"create_spreadsheet","title":"Monthly Budget Template","sheet":"Budget","headers":["Category","Planned","Actual","Variance"],"rows":[["Housing",1500,1500,"=B3-C3"],["Groceries",500,460,"=B4-C4"],["Utilities",200,185,"=B5-C5"],["Total","=SUM(B3:B5)","=SUM(C3:C5)","=SUM(D3:D5)"]]}
                 Note: Row 1 is the merged title banner, Row 2 is the headers, so data rows start at Row 3!
                 Output ONLY valid JSON starting with {.
