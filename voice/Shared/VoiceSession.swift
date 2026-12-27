@@ -1346,7 +1346,15 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     }
                     history.append(historyDetail)
                     self.pausedHistory = history
-                    let postMs = await desk.waitForFreshFrame(after: priorStamp, timeoutMs: 1200)
+                    let postMs: Double
+                    if desk.liveFrameCount > 1 {
+                        // Allow target UI/browser paint to settle before capturing a post-action frame.
+                        try await Task.sleep(for: .milliseconds(150))
+                        let settledStamp = desk.newest?.stamp ?? priorStamp
+                        postMs = await desk.waitForFreshFrame(after: settledStamp, timeoutMs: 600)
+                    } else {
+                        postMs = await desk.waitForFreshFrame(after: priorStamp, timeoutMs: 300)
+                    }
                     metrics.postFrameWaitMs += postMs
                     logStepSummary(postFrameMs: postMs)
                 }
