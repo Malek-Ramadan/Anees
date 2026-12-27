@@ -1396,10 +1396,38 @@ enum AgentFastPath {
         return nil
     }
 
+    /// Collapses a 2-copy Whisper sentence glitch (e.g. "Open Excel. Open Excel.")
+    /// when the duplicated phrase is not a repeatable motion command like scroll/undo.
+    static func deduplicateRepeatedSentence(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 6 else { return trimmed }
+        let parts = trimmed
+            .components(separatedBy: CharacterSet(charactersIn: ".!?؟\n"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard parts.count >= 2 else { return trimmed }
+        func norm(_ s: String) -> String {
+            s.lowercased()
+                .trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r.,!?;:؟،؛\"'“”"))
+                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        }
+        let first = norm(parts[0])
+        guard !first.isEmpty, first.split(whereSeparator: \.isWhitespace).count <= 8 else { return trimmed }
+        let repeatable: Set<String> = [
+            "scroll down", "scroll up", "page down", "page up", "go back", "back",
+            "forward", "go forward", "undo", "redo", "zoom in", "zoom out"
+        ]
+        guard !repeatable.contains(first) else { return trimmed }
+        if parts.allSatisfy({ norm($0) == first }) {
+            return parts[0]
+        }
+        return trimmed
+    }
+
     static func parse(_ raw: String,
                       preferredBrowser: String = "chrome",
                       hasInstalledApp: (String) -> Bool = { AgentExecutor.findInstalledApp(named: $0) != nil }) -> AgentStep? {
-        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = deduplicateRepeatedSentence(raw).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.count <= 300, !text.contains(where: \.isNewline) else { return nil }
         while let last = text.last, [".", "!", "?", "؟", "،"].contains(last) { text.removeLast() }
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2421,6 +2449,53 @@ enum AgentPromptBuilder {
         return fillers.contains(stripped)
     }
 
+    /// Detects phantom Whisper hallucinations on ambient noise/TV speech (such as YouTube
+    /// outros or long third-person narratives with zero assistant/desktop/question intent)
+    /// so they never trigger autonomous desktop clicks or typing.
+    static func isLikelySpeechHallucination(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let lower = trimmed.lowercased()
+        let knownPhantoms = [
+            "thank you for watching", "thanks for watching", "subscribe to my channel",
+            "please subscribe", "like and subscribe", "subtitles by", "captions by",
+            "amara.org", "see you in the next video", "thank you for listening"
+        ]
+        if knownPhantoms.contains(where: { lower.contains($0) }) { return true }
+
+        // Only apply the narrative heuristic to English-script long utterances without a question mark.
+        if trimmed.contains("?") || trimmed.contains("؟") { return false }
+        if trimmed.unicodeScalars.contains(where: { (0x0600...0x06FF).contains($0.value) }) { return false }
+        let words = lower
+            .replacingOccurrences(of: #"[^a-z0-9'\s]+"#, with: " ", options: .regularExpression)
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
+        guard words.count >= 14 else { return false }
+        let wordSet = Set(words)
+        let strongIndicators: Set<String> = [
+            "i", "me", "my", "you", "your", "we", "us", "please", "anees", "hey",
+            "open", "close", "click", "double", "tap", "type", "write",
+            "search", "scroll", "copy", "paste", "draw", "create",
+            "delete", "remove", "clear", "erase", "undo", "redo", "drag", "press",
+            "highlight", "circle", "arrow", "spotlight", "minimize", "maximize",
+            "excel", "outlook", "chrome", "safari", "finder", "mail", "word", "notes", "browser",
+            "table", "sheet", "spreadsheet", "workbook", "window", "tab", "page", "screen", "file",
+            "folder", "email", "message", "subject", "field", "box", "button", "menu", "link", "video",
+            "app", "website", "document", "text", "cursor", "mouse", "keyboard"
+        ]
+        if !wordSet.isDisjoint(with: strongIndicators) { return false }
+        let leadCommands: Set<String> = [
+            "make", "build", "find", "go", "show", "tell", "read", "explain", "describe",
+            "help", "move", "hide", "enter", "fill", "hit", "what", "where", "how", "who", "why",
+            "can", "could", "would", "switch", "select", "play", "pause", "stop", "start"
+        ]
+        let leadSkip: Set<String> = ["okay", "ok", "now", "so", "well", "just", "um", "uh", "alright"]
+        if let firstContent = words.first(where: { !leadSkip.contains($0) }), leadCommands.contains(firstContent) {
+            return false
+        }
+        return true
+    }
+
     /// Parses explicit table/grid dimensions from a prompt (e.g. "7 columns and 4 rows" or "4x7 table").
     static func parseRequestedTableDimensions(_ goal: String) -> (columns: Int, rows: Int)? {
         let lower = goal.lowercased()
@@ -2444,6 +2519,15 @@ enum AgentPromptBuilder {
             return (a, b)
         }
         return nil
+    }
+
+    /// True when the current goal uses anaphora or continuation words that depend on the previous turn.
+    static func referencesPriorContext(_ goal: String) -> Bool {
+        let lower = goal.lowercased()
+        if lower.range(of: #"\b(it|that|this|them|those|there|again|same|undo|back|more|also|too|instead|previous|last|remove|delete|clear|fix|change|now)\b"#, options: .regularExpression) != nil {
+            return true
+        }
+        return ["تاني", "نفس", "امسح", "احذف", "شيل", "رجع", "كمل", "تعديل"].contains { goal.contains($0) }
     }
 
     static func isSimpleOpenAppGoal(_ goal: String) -> Bool {
@@ -2497,7 +2581,7 @@ enum AgentPromptBuilder {
         if !trimmedInstructions.isEmpty {
             lines.append("Prefs: \(String(trimmedInstructions.prefix(240)))")
         }
-        if !recentContext.isEmpty {
+        if !recentContext.isEmpty && referencesPriorContext(goal) {
             lines.append("Prev: " + recentContext.suffix(1).joined(separator: " | "))
         }
         var appLine = "App: \(frontApp)"
