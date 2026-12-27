@@ -1862,6 +1862,41 @@ enum AgentExecutor {
         return name.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r\"'“”.,!?"))
     }
 
+    private nonisolated(unsafe) static var cachedAppsLock = NSLock()
+    private nonisolated(unsafe) static var cachedAppsTimestamp: TimeInterval = 0
+    private nonisolated(unsafe) static var cachedApps: [(stem: String, display: String, url: URL)] = []
+
+    private nonisolated static func installedAppIndex() -> [(stem: String, display: String, url: URL)] {
+        let now = ProcessInfo.processInfo.systemUptime
+        cachedAppsLock.lock()
+        if !cachedApps.isEmpty && (now - cachedAppsTimestamp) < 60 {
+            let copy = cachedApps
+            cachedAppsLock.unlock()
+            return copy
+        }
+        cachedAppsLock.unlock()
+
+        let roots = [URL(fileURLWithPath: "/Applications"), URL(fileURLWithPath: "/System/Applications"),
+                     FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")]
+        var found: [(stem: String, display: String, url: URL)] = []
+        for root in roots {
+            guard let items = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { continue }
+            for item in items where item.pathExtension.lowercased() == "app" {
+                let stem = item.deletingPathExtension().lastPathComponent.lowercased()
+                let bundle = Bundle(url: item)
+                if let bundleID = bundle?.bundleIdentifier, AgentStep.blockedBundleIDs.contains(bundleID) { continue }
+                if AgentStep.blockedAppNames.contains(stem) { continue }
+                let display = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)?.lowercased() ?? stem
+                found.append((stem: stem, display: display, url: item))
+            }
+        }
+        cachedAppsLock.lock()
+        cachedApps = found
+        cachedAppsTimestamp = now
+        cachedAppsLock.unlock()
+        return found
+    }
+
     nonisolated static func findInstalledApp(named rawName: String) -> URL? {
         let normalized = normalizeAppName(rawName)
         let lower = normalized.lowercased()
@@ -1874,22 +1909,12 @@ enum AgentExecutor {
            let url = workspace.urlForApplication(withBundleIdentifier: bundleID) {
             return url
         }
-        let roots = [URL(fileURLWithPath: "/Applications"), URL(fileURLWithPath: "/System/Applications"),
-                     FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")]
         var bestPrefix: URL?
         var bestContains: URL?
-        for root in roots {
-            guard let items = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { continue }
-            for item in items where item.pathExtension.lowercased() == "app" {
-                let stem = item.deletingPathExtension().lastPathComponent.lowercased()
-                let bundle = Bundle(url: item)
-                if let bundleID = bundle?.bundleIdentifier, AgentStep.blockedBundleIDs.contains(bundleID) { continue }
-                if AgentStep.blockedAppNames.contains(stem) { continue }
-                let display = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)?.lowercased() ?? stem
-                if stem == lower || display == lower { return item }
-                if bestPrefix == nil && (stem.hasPrefix(lower) || display.hasPrefix(lower)) { bestPrefix = item }
-                if bestContains == nil && (stem.contains(lower) || display.contains(lower)) { bestContains = item }
-            }
+        for entry in installedAppIndex() {
+            if entry.stem == lower || entry.display == lower { return entry.url }
+            if bestPrefix == nil && (entry.stem.hasPrefix(lower) || entry.display.hasPrefix(lower)) { bestPrefix = entry.url }
+            if bestContains == nil && (entry.stem.contains(lower) || entry.display.contains(lower)) { bestContains = entry.url }
         }
         return bestPrefix ?? bestContains
     }
