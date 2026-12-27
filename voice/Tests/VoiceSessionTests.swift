@@ -1487,5 +1487,23 @@ extension VoiceSessionTests {
         XCTAssertEqual(logged.steps[0].action, "Open Microsoft Excel")
         session.end()
     }
+
+    func testTolerantJSONParsingScrollDirectionFastPathsAndFillerFiltering() throws {
+        // 1. Tolerant JSON shapes from Qwen4 IQ3 parse on step 1 instead of failing
+        XCTAssertEqual(AgentStep.parse(#"{"name":"click","arguments":{"x":312,"y":185}}"#)?.action,
+                       .click(x: 312, y: 185, button: .left, clicks: 1))
+        XCTAssertEqual(AgentStep.parse(#"{"click":{"x":300,"y":350}}"#)?.action,
+                       .click(x: 300, y: 350, button: .left, clicks: 1))
+        XCTAssertEqual(AgentStep.parse(#"{"action":"click","coordinates":[420,280]}"#)?.action,
+                       .click(x: 420, y: 280, button: .left, clicks: 1))
+        XCTAssertEqual(AgentStep.parse(#"{"action":"click(300, 350)"}"#)?.action,
+                       .click(x: 300, y: 350, button: .left, clicks: 1))
+        XCTAssertEqual(AgentStep.parse(#"{"action":"scroll","direction":"down","amount":6}"#)?.action,
+                       .scroll(x: 500, y: 500, dy: -6))
+        XCTAssertEqual(AgentStep.parse(#"{"action":"scroll","direction":"up","amount":4}"#)?.action,
+                       .scroll(x: 500, y: 500, dy: 4))
+        XCTAssertEqual(AgentStep.parse(#"{"action":"scroll_down"}"#)?.action,
+                       .scroll(x: 500, y: 500, dy: -6))
+
 }
 #endif

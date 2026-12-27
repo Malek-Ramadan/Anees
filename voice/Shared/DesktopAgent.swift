@@ -636,13 +636,74 @@ struct AgentStep: Equatable {
     ]
 
     /// Extract and validate a single JSON action object from model output.
+    /// Accepts canonical `{"action":"..."}` as well as common Qwen variants
+    /// (`tool`/`name` + `arguments`, `coordinates:[x,y]`, `direction:"down"|"up"`,
+    /// or `click(x,y)` strings) so valid model intents never waste retry turns.
     static func parse(_ raw: String) -> AgentStep? {
         guard raw.utf8.count <= 16384, let extracted = extractJSONObject(raw) else { return nil }
         let cleaned = extracted.replacingOccurrences(of: #",\s*([}\]])"#, with: "$1", options: .regularExpression)
         guard let data = cleaned.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rawAction = (object["action"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+
+        // Unwrap nested `arguments` / `params` / `parameters` / `args` or single-key `{"click":{...}}` shapes.
+        var object = root
+        if let nested = (root["arguments"] as? [String: Any])
+            ?? (root["params"] as? [String: Any])
+            ?? (root["parameters"] as? [String: Any])
+            ?? (root["args"] as? [String: Any]) {
+            for (k, v) in nested where object[k] == nil { object[k] = v }
+        }
+        var rawActionCandidate = (object["action"] as? String)
+            ?? (object["tool"] as? String)
+            ?? (object["name"] as? String)
+            ?? (object["type"] as? String)
+        if rawActionCandidate == nil {
+            let knownActionKeys = ["click", "double_click", "right_click", "move", "mouse_move", "drag",
+                                   "type", "type_text", "key", "hotkey", "scroll", "open_app", "open_url",
+                                   "wait", "done", "ask_user", "draw_circle", "draw_box", "draw_arrow",
+                                   "draw_spotlight", "show_text", "clear_overlay"]
+            for k in knownActionKeys {
+                if let sub = root[k] as? [String: Any] {
+                    rawActionCandidate = k
+                    for (sk, sv) in sub where object[sk] == nil { object[sk] = sv }
+                    break
+                }
+            }
+        }
+        guard var rawAction = rawActionCandidate?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !rawAction.isEmpty else { return nil }
+
+        // Handle function-call strings inside action, e.g. {"action": "click(300, 350)"} or {"action": "scroll(500, 500, -5)"}.
+        if let parenStart = rawAction.firstIndex(of: "("), rawAction.hasSuffix(")") {
+            let fnName = String(rawAction[..<parenStart]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let argStr = String(rawAction[rawAction.index(after: parenStart)..<rawAction.index(before: rawAction.endIndex)])
+            let nums = argStr.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            rawAction = fnName
+            if nums.count >= 2 && object["x"] == nil && object["y"] == nil {
+                if fnName == "drag" && nums.count >= 4 {
+                    object["from_x"] = nums[0]; object["from_y"] = nums[1]
+                    object["to_x"] = nums[2]; object["to_y"] = nums[3]
+                } else {
+                    object["x"] = nums[0]; object["y"] = nums[1]
+                    if fnName == "scroll" && nums.count >= 3 && object["dy"] == nil { object["dy"] = nums[2] }
+                }
+            } else if fnName == "scroll" && nums.count == 1 && object["dy"] == nil {
+                object["dy"] = nums[0]
+            }
+        }
+
+        // Unpack `coordinates` / `point` / `pos` / `coordinate` array `[x, y]` if present.
+        if object["x"] == nil || object["y"] == nil {
+            let coordArray = (object["coordinates"] as? [Any])
+                ?? (object["coordinate"] as? [Any])
+                ?? (object["point"] as? [Any])
+                ?? (object["pos"] as? [Any])
+            if let arr = coordArray, arr.count >= 2 {
+                if object["x"] == nil { object["x"] = arr[0] }
+                if object["y"] == nil { object["y"] = arr[1] }
+            }
+        }
+
         let rawKind: String
         switch rawAction {
         case "finish", "complete", "completed": rawKind = "done"
@@ -651,6 +712,8 @@ struct AgentStep: Equatable {
         case "press", "press_key": rawKind = "key"
         case "shortcut", "key_combo", "combo": rawKind = "hotkey"
         case "type_text", "input", "write", "enter_text": rawKind = "type"
+        case "scroll_down": rawKind = "scroll"; if object["direction"] == nil && object["dy"] == nil { object["direction"] = "down" }
+        case "scroll_up": rawKind = "scroll"; if object["direction"] == nil && object["dy"] == nil { object["direction"] = "up" }
         case "create_excel", "draw_excel", "build_spreadsheet", "make_spreadsheet", "excel_template", "create_table":
             rawKind = "create_spreadsheet"
         case "open": rawKind = object["url"] != nil ? "open_url" : "open_app"
@@ -834,8 +897,20 @@ struct AgentStep: Equatable {
         case "scroll":
             let x = coord("x") ?? 500
             let y = coord("y") ?? 500
-            guard let dy = intVal("dy"), dy != 0 else { return nil }
-            action = .scroll(x: x, y: y, dy: max(-12, min(12, dy)))
+            let rawDir = (object["direction"] as? String ?? object["dir"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let dy: Int
+            if let rawDir {
+                let mag = max(1, min(12, abs(intVal("amount") ?? intVal("dy") ?? 6)))
+                if rawDir == "down" { dy = -mag }
+                else if rawDir == "up" { dy = mag }
+                else { return nil }
+            } else if let rawDy = intVal("dy"), rawDy != 0 {
+                dy = max(-12, min(12, rawDy))
+            } else {
+                return nil
+            }
+            action = .scroll(x: x, y: y, dy: dy)
         case "wait":
             let ms = max(200, min(3000, intVal("ms") ?? 1000))
             action = .wait(ms: ms)
