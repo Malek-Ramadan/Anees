@@ -1735,7 +1735,8 @@ enum AgentFastPath {
                     return AgentStep(thought: "Opening \(site.display)",
                                      action: .openURL(url: url, browser: browser))
                 }
-                if !wantsWeb && (wantsLocalApp || hasInstalledApp(target)) {
+                let looksLikeAppName = target.count <= 42 && target.split(whereSeparator: \.isWhitespace).count <= 4
+                if !wantsWeb && (wantsLocalApp || (looksLikeAppName && hasInstalledApp(target))) {
                     if AgentStep.browserBundleIDs[targetLower] != nil ||
                        VoiceAction.applications[targetLower] != nil ||
                        AgentStep.appBundleAliases[targetLower] != nil ||
