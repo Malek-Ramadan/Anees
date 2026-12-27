@@ -2469,6 +2469,117 @@ struct AgentClickIntent: Equatable {
     }
 }
 
+/// Resolves ordinal target requests (e.g. "Click on the first search result",
+/// "Open the second video", "Click the third link") directly against Accessibility
+/// main-content links/headings without burning multi-step vision inference.
+struct OrdinalClickIntent: Equatable {
+    let ordinal: Int // 1-based (1...5)
+    let noun: String // "search result", "result", "link", "video", "article", "post", "item"
+    let button: AgentMouseButton
+    let clicks: Int
+
+    private static let ignoredChromeTexts: Set<String> = [
+        "skip to main content", "accessibility help", "accessibility feedback", "sign in",
+        "google", "all", "images", "videos", "news", "maps", "shopping", "books",
+        "flights", "finance", "tools", "more", "search", "search tools", "settings",
+        "privacy", "terms", "feedback", "filters and topics", "ai mode", "ai overview",
+        "show more", "people also ask", "next", "previous", "home", "shorts",
+        "subscriptions", "library", "history", "watch later", "liked videos", "you",
+        "trending", "music", "gaming", "sports", "podcasts", "courses", "live",
+        "clear search", "search by voice", "search by image", "google apps", "send feedback"
+    ]
+
+    static func parse(_ raw: String) -> OrdinalClickIntent? {
+        var text = AgentFastPath.deduplicateRepeatedSentence(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 140, !text.contains(where: \.isNewline) else { return nil }
+        while let last = text.last, [".", "!", "?", "؟", "،"].contains(last) { text.removeLast() }
+        let leadIn = #"(?i)^(?:(?:hey\s+anees|anees|okay|ok|now|so|just|well)[,\s]+)*(?:(?:please|police)[,\s]+)*(?:(?:i\s+(?:need|want|would\s+like)\s+(?:you\s+)?to|can\s+you|could\s+you|would\s+you|go\s+ahead\s+and|try\s+to)\s+)*(?:(?:please|police|just)\s+)*"#
+        if let r = text.range(of: leadIn, options: .regularExpression), !r.isEmpty {
+            text = String(text[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let lower = text.lowercased()
+        let multiStep = #"\b(?:and|then|after|before)\b"#
+        if lower.range(of: multiStep, options: .regularExpression) != nil { return nil }
+
+        let pattern = #"^(double[- ]?click(?:\s+on)?|right[- ]?click(?:\s+on)?|click(?:\s+on)?|tap(?:\s+on)?|open|play|watch|select|choose)\s+(?:the\s+)?(first|1st|top|second|2nd|third|3rd|fourth|4th|fifth|5th)\s+(search\s+result|result|link|video|article|post|item)$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+              let match = regex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
+              match.numberOfRanges == 4,
+              let verbRange = Range(match.range(at: 1), in: lower),
+              let ordRange = Range(match.range(at: 2), in: lower),
+              let nounRange = Range(match.range(at: 3), in: lower) else { return nil }
+
+        let verb = String(lower[verbRange])
+        let ordWord = String(lower[ordRange])
+        let noun = String(lower[nounRange]).replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        let ordinal: Int
+        switch ordWord {
+        case "first", "1st", "top": ordinal = 1
+        case "second", "2nd": ordinal = 2
+        case "third", "3rd": ordinal = 3
+        case "fourth", "4th": ordinal = 4
+        case "fifth", "5th": ordinal = 5
+        default: return nil
+        }
+        let button: AgentMouseButton = verb.hasPrefix("right") ? .right : .left
+        let clicks = verb.hasPrefix("double") ? 2 : 1
+        return OrdinalClickIntent(ordinal: ordinal, noun: noun, button: button, clicks: clicks)
+    }
+
+    func resolve(in labels: [DesktopLabel]) -> AgentStep? {
+        guard !labels.isEmpty else { return nil }
+        let candidates = labels.filter { lbl in
+            let role = lbl.role ?? ""
+            guard role == "link" || role == "heading" else { return false }
+            // Exclude top browser chrome, tabs, address bar, search bar, and narrow left nav rails.
+            guard lbl.y >= 175 && lbl.y <= 940 && lbl.x >= 95 && lbl.x <= 920 else { return false }
+            let trimmed = lbl.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = trimmed.lowercased()
+            guard trimmed.count >= 10 else { return false }
+            if Self.ignoredChromeTexts.contains(lower) { return false }
+            if lower.hasPrefix("sponsored") || lower.hasPrefix("ad ") || lower.hasPrefix("ad·") ||
+               lower.hasPrefix("about ") && lower.contains(" results") ||
+               lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+                return false
+            }
+            // Skip pure short metadata crumbs or URL breadcrumbs like "www.example.com › ..."
+            if lower.contains(" › ") && !trimmed.contains(" ") { return false }
+            let words = lower.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            guard words.count >= 2 || trimmed.count >= 16 else { return false }
+            return true
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        // Sort top-to-bottom (preferring links over headings at nearly the same position)
+        // and collapse multiple AX nodes belonging to the same result card.
+        let ordered = candidates.sorted { a, b in
+            if abs(a.y - b.y) > 22 { return a.y < b.y }
+            let aIsLink = (a.role == "link")
+            let bIsLink = (b.role == "link")
+            if aIsLink != bIsLink { return aIsLink }
+            return a.x < b.x
+        }
+        var cards: [DesktopLabel] = []
+        for item in ordered {
+            let sameCard = cards.contains { existing in
+                abs(existing.y - item.y) <= 55 && abs(existing.x - item.x) <= 280
+            }
+            if !sameCard {
+                cards.append(item)
+            }
+        }
+        guard ordinal >= 1, ordinal <= cards.count else { return nil }
+        let hit = cards[ordinal - 1]
+        let ordNames = ["first", "second", "third", "fourth", "fifth"]
+        let ordLabel = ordNames[ordinal - 1]
+        let verb = button == .right ? "Right-clicking" : (clicks == 2 ? "Double-clicking" : "Clicking")
+        return AgentStep(
+            thought: "\(verb) \(ordLabel) \(noun) (“\(String(hit.text.prefix(40)))”)",
+            action: .click(x: hit.x, y: hit.y, button: button, clicks: clicks)
+        )
+    }
+}
+
 /// Guards batched multi-step plans and terminal `done` actions against premature completion
 /// (for example, returning `[{"action":"scroll",...},{"action":"done",...}]` on an "Open <video>" goal
 /// before actually finding or clicking the requested item).

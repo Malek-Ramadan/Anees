@@ -491,11 +491,14 @@ enum DesktopAccessibility {
         guard let goal, !goal.isEmpty else { return [] }
         let stop: Set<String> = [
             "the", "and", "please", "okay", "ok", "now", "want", "you", "can", "could",
-            "click", "tap", "press", "type", "copy", "paste", "box", "text", "field",
+            "click", "tap", "press", "type", "write", "copy", "paste", "box", "text", "field",
             "open", "play", "watch", "run", "video", "link", "page", "yet", "not", "try",
             "title", "titled", "called", "named", "name", "about", "has", "have", "had",
             "was", "were", "are", "is", "been", "being", "will", "would", "should",
-            "exists", "exist", "existed", "that", "this", "into", "with", "for", "it", "in", "on", "of", "a", "an"
+            "exists", "exist", "existed", "that", "this", "into", "with", "for", "it", "in", "on", "of", "a", "an",
+            "search", "result", "results", "first", "second", "third", "fourth", "fifth",
+            "1st", "2nd", "3rd", "4th", "5th", "top", "last", "bottom", "item",
+            "button", "icon", "tab", "option", "close", "minimize", "maximize", "window", "create"
         ]
         var tokens = Set<String>()
         let lower = splitDigitUnitBoundaries(goal.lowercased())
@@ -541,6 +544,9 @@ enum DesktopAccessibility {
             var s = item.rolePriority * 10
             if item.isFocused { s += 200 }
             if item.role == "field" || item.role == "search" { s += 30 }
+            if (item.role == "link" || item.role == "heading"), item.y >= 175, item.text.count >= 12 {
+                s += 8
+            }
             let hits = keywordOverlap(item)
             if hits > 0 {
                 s += 100 + min(8, hits) * 70

@@ -879,12 +879,22 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 }
 
                 // Instant local Accessibility (with on-demand Vision OCR fallback) click,
-                // open-visible-item, double-click, right-click, and move resolution
-                // (e.g. "Click on New Mail", "Double click and Blank Workbook",
-                // "Open Apple will never make a Mac like this again.").
+                // open-visible-item, ordinal result/video click, double-click, right-click, and move resolution.
                 let parsedClickIntent = AgentClickIntent.parse(effectiveGoal)
+                let parsedOrdinalIntent = OrdinalClickIntent.parse(effectiveGoal)
                 if instantPlan.isEmpty, initialHistory.isEmpty, let frame = desk.newest {
-                    if let clickIntent = parsedClickIntent {
+                    if let ordinalIntent = parsedOrdinalIntent {
+                        let axSpan = VoiceTelemetry.shared.begin("ax_resolve", turnId: metrics.turnId)
+                        let labels = await loadInstantLabels()
+                        guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
+                        if let resolved = ordinalIntent.resolve(in: labels) {
+                            instantPlan = [resolved]
+                        }
+                        let axMs = VoiceTelemetry.shared.end(axSpan, status: !instantPlan.isEmpty ? "hit" : "miss",
+                                                             meta: ["labels": "\(labels.count)", "ordinal": "\(ordinalIntent.ordinal)"])
+                        metrics.axMs += axMs
+                        if !instantPlan.isEmpty { metrics.route = "ax_click" }
+                    } else if let clickIntent = parsedClickIntent {
                         let axSpan = VoiceTelemetry.shared.begin("ax_resolve", turnId: metrics.turnId)
                         let labels = await loadInstantLabels()
                         guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
@@ -1171,10 +1181,13 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             }
                             // After scrolling or navigating inside the agent loop, re-check if the requested
                             // visible target appeared on screen so we can click it immediately without another
-                            // multi-second model turn. Also enrich sparse/unmatched AX trees with on-demand OCR.
+                            // multi-second model turn. Only run Vision OCR fallback when AX is genuinely sparse
+                            // or when looking for a named literal UI target missing from AX.
                             var combinedLabels = reservedEvidence.labels
                             if stepNum > 1, let clickIntent = parsedClickIntent {
                                 directResolvedStep = clickIntent.resolve(in: combinedLabels)
+                            } else if stepNum > 1, let ordinalIntent = parsedOrdinalIntent {
+                                directResolvedStep = ordinalIntent.resolve(in: combinedLabels)
                             }
                             let needsOcrEnrichment = directResolvedStep == nil &&
                                 (combinedLabels.count < 8 || !DesktopAccessibility.hasGoalMatch(labels: combinedLabels, goal: uiSearchGoal))
