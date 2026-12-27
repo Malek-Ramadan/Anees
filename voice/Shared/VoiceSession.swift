@@ -1638,6 +1638,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     let execDur = execStart.duration(to: .now)
                     let stepActionMs = Double(execDur.components.seconds) * 1000.0 + Double(execDur.components.attoseconds) / 1e15
                     metrics.actionMs += stepActionMs
+                    let afterExecStamp = desk.newest?.stamp ?? priorStamp
                     executedActions.append(step.action)
                     guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
 
@@ -1706,8 +1707,8 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         if !stepFromDirectResolve && !clickedEditable &&
                            (queuedDoneNext || (singleClickGoal && plannedQueue.isEmpty)) &&
                            desk.liveFrameCount > 1, let beforeFrame = beforeExecFrame {
-                            try await Task.sleep(for: .milliseconds(350))
-                            _ = await desk.waitForFreshFrame(after: priorStamp, timeoutMs: 450)
+                            try await Task.sleep(for: .milliseconds(400))
+                            _ = await desk.waitForFreshFrame(after: afterExecStamp, timeoutMs: 500)
                             guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
                             if let afterFrame = desk.newest, afterFrame.stamp != beforeFrame.stamp,
                                DesktopChange.stable(beforeFrame, afterFrame, .key("return")) {
