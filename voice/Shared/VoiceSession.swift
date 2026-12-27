@@ -1444,6 +1444,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         postMs = await desk.waitForFreshFrame(after: priorStamp, timeoutMs: 300)
                     }
                     metrics.postFrameWaitMs += postMs
+                    guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
                     logStepSummary(postFrameMs: postMs)
                 }
                 self.overlay.clearHighlight()
