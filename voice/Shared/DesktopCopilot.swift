@@ -519,7 +519,9 @@ enum SafetyInterceptor {
         // Non-mutating or read-only actions never need safety interception.
         switch step.action {
         case .move, .wait, .annotate, .drawCircle, .drawBox, .drawArrow, .drawSpotlight,
-             .showText, .clearOverlay, .setOverlayStyle, .askUser, .done, .scroll:
+             .showText, .clearOverlay, .setOverlayStyle, .askUser, .done, .scroll, .openFolder:
+            return .allow
+        case .windowAction(let op, _) where op != "close_window":
             return .allow
         default:
             break

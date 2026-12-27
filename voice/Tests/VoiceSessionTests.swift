@@ -1572,6 +1572,26 @@ extension VoiceSessionTests {
         XCTAssertTrue(AgentPromptBuilder.isSingleClickGoal("Click on the second video."))
         XCTAssertTrue(AgentPromptBuilder.isSingleClickGoal("Open the second search result."))
         XCTAssertFalse(AgentPromptBuilder.isSingleClickGoal("Open YouTube and play the second video"))
+
+        // 6. Native window control, Finder folder, and navigation fast-paths handle phrasing from live logs.
+        XCTAssertEqual(AgentFastPath.parse("Minimize GitHub Desktop.")?.action,
+                       .windowAction(operation: "minimize", app: "GitHub Desktop"))
+        XCTAssertEqual(AgentFastPath.parse("You have maximized the window, however I have asked you to minimize it. So please minimize it.")?.action,
+                       .windowAction(operation: "minimize", app: nil))
+        XCTAssertEqual(AgentFastPath.parse("Maximize Chrome")?.action,
+                       .windowAction(operation: "maximize", app: "Chrome"))
+        XCTAssertEqual(AgentFastPath.parse("Open the desktop")?.action,
+                       .openFolder(name: "Desktop"))
+        XCTAssertEqual(AgentFastPath.parse("Now I want you to open finder and then navigate to desktop folder.")?.action,
+                       .openFolder(name: "Desktop"))
+        XCTAssertEqual(AgentFastPath.parse("Go back again.")?.action,
+                       .hotkey(modifiers: ["command"], key: "["))
+        XCTAssertEqual(AgentStep.parse(#"{"action":"minimize","app":"Safari"}"#)?.action,
+                       .windowAction(operation: "minimize", app: "Safari"))
+        XCTAssertEqual(AgentStep.parse(#"{"action":"open_folder","folder":"Downloads"}"#)?.action,
+                       .openFolder(name: "Downloads"))
+        let minStep = AgentStep(thought: "Minimize GitHub Desktop", action: .windowAction(operation: "minimize", app: "GitHub Desktop"))
+        XCTAssertFalse(SafetyInterceptor.evaluate(step: minStep, frontApp: "GitHub Desktop", nearbyLabels: []).requiresConfirmation)
     }
 }
 #endif

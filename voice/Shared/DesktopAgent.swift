@@ -463,6 +463,8 @@ enum ExcelBuilder {
 enum AgentAction: Equatable {
     case openURL(url: URL, browser: String?)
     case openApp(name: String)
+    case openFolder(name: String)
+    case windowAction(operation: String, app: String?)
     case drawDiagram(title: String, nodes: [DiagramNode], edges: [DiagramEdge], browser: String?)
     case drawShapes(title: String, shapes: [DiagramShape], edges: [DiagramEdge], target: String?)
     case createSpreadsheet(title: String, sheetName: String, headers: [String], rows: [[String]])
@@ -492,6 +494,11 @@ enum AgentAction: Equatable {
             if let browser, !browser.isEmpty { return "Open \(host) in \(browser.capitalized)" }
             return "Open \(host)"
         case .openApp(let name): return "Open \(name)"
+        case .openFolder(let name): return "Open \(name) folder"
+        case .windowAction(let op, let app):
+            let verb = op == "close_window" ? "Close window" : op.capitalized
+            if let app, !app.isEmpty { return "\(verb) \(app)" }
+            return "\(verb) active window"
         case .drawDiagram(let title, let nodes, _, let browser):
             let target = (browser == nil || browser == "draw.io") ? "draw.io" : "draw.io (\(browser!.capitalized))"
             return "Draw “\(title)” (\(nodes.count) components) in \(target)"
@@ -556,6 +563,8 @@ enum AgentAction: Equatable {
         switch self {
         case .openURL: return "open_url"
         case .openApp: return "open_app"
+        case .openFolder: return "open_folder"
+        case .windowAction(let op, _): return op
         case .drawDiagram: return "draw_diagram"
         case .drawShapes: return "draw_shapes"
         case .createSpreadsheet: return "create_spreadsheet"
@@ -917,6 +926,33 @@ struct AgentStep: Equatable {
                 return nil
             }
             action = .scroll(x: x, y: y, dy: dy)
+        case "open_folder", "reveal_folder":
+            guard let raw = (object["folder"] as? String ?? object["name"] as? String ?? object["path"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                  let canonical = AgentExecutor.canonicalFolderName(raw) else { return nil }
+            action = .openFolder(name: canonical)
+        case "minimize", "minimize_window":
+            let app = (object["app"] as? String ?? object["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let app, !app.isEmpty, AgentStep.blockedAppNames.contains(app.lowercased()) { return nil }
+            action = .windowAction(operation: "minimize", app: app?.isEmpty == true ? nil : app)
+        case "maximize", "maximize_window", "zoom_window":
+            let app = (object["app"] as? String ?? object["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let app, !app.isEmpty, AgentStep.blockedAppNames.contains(app.lowercased()) { return nil }
+            action = .windowAction(operation: "maximize", app: app?.isEmpty == true ? nil : app)
+        case "hide", "hide_app", "hide_window":
+            let app = (object["app"] as? String ?? object["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let app, !app.isEmpty, AgentStep.blockedAppNames.contains(app.lowercased()) { return nil }
+            action = .windowAction(operation: "hide", app: app?.isEmpty == true ? nil : app)
+        case "close_window":
+            let app = (object["app"] as? String ?? object["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let app, !app.isEmpty, AgentStep.blockedAppNames.contains(app.lowercased()) { return nil }
+            action = .windowAction(operation: "close_window", app: app?.isEmpty == true ? nil : app)
+        case "window_action":
+            let op = ((object["operation"] as? String) ?? (object["op"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard ["minimize", "maximize", "hide", "close_window"].contains(op) else { return nil }
+            let app = (object["app"] as? String ?? object["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let app, !app.isEmpty, AgentStep.blockedAppNames.contains(app.lowercased()) { return nil }
+            action = .windowAction(operation: op, app: app?.isEmpty == true ? nil : app)
         case "wait":
             let ms = max(200, min(3000, intVal("ms") ?? 1000))
             action = .wait(ms: ms)
@@ -1175,6 +1211,26 @@ enum AgentFastPath {
         if ["امسح التحديد", "امسح الاوفرلاي", "اخفي الاوفرلاي", "شيل التحديد"].contains(norm) {
             return AgentStep(thought: "Clearing screen overlay", action: .clearOverlay)
         }
+        if ["ارجع", "ارجع لورا", "رجعني", "ارجع تاني", "رجعني تاني"].contains(norm) {
+            return AgentStep(thought: "Navigating back", action: .hotkey(modifiers: ["command"], key: "["))
+        }
+        if norm == "صغر النافذه" || norm == "صغر الشباك" || norm == "صغرها" {
+            return AgentStep(thought: "Minimizing active window", action: .windowAction(operation: "minimize", app: nil))
+        }
+        if norm == "كبر النافذه" || norm == "كبر الشباك" || norm == "كبرها" {
+            return AgentStep(thought: "Maximizing active window", action: .windowAction(operation: "maximize", app: nil))
+        }
+        let arabicFolders: [(String, String)] = [
+            ("سطح المكتب", "Desktop"), ("الديسكتوب", "Desktop"),
+            ("التنزيلات", "Downloads"), ("الداونلودز", "Downloads"), ("الداونلود", "Downloads"),
+            ("المستندات", "Documents"), ("الملفات", "Documents"),
+            ("التطبيقات", "Applications"), ("الصور", "Pictures")
+        ]
+        for (arName, canonical) in arabicFolders {
+            if norm.range(of: #"^(?:افتح|روح علي|روح ل|ادخل علي)\s+(?:فايندر\s+(?:و|ثم)\s*(?:روح علي|روح ل|ادخل علي|افتح)\s+)?(?:مجلد\s+|فولدر\s+)?"# + NSRegularExpression.escapedPattern(for: arName) + #"$"#, options: .regularExpression) != nil {
+                return AgentStep(thought: "Opening \(canonical) folder in Finder", action: .openFolder(name: canonical))
+            }
+        }
 
         // Detect optional browser mention (e.g. "افتح كروم وابحث عن ...", "في كروم", "على سفاري")
         var browser = AgentStep.browserBundleIDs[preferredBrowser.lowercased()] != nil ? preferredBrowser.lowercased() : "chrome"
@@ -1357,7 +1413,7 @@ enum AgentFastPath {
             )
         }
 
-        // 0b. Natural scroll & browser navigation fast-paths (prevents 25s LLM turns for simple scrolling)
+        // 0b. Natural scroll, navigation, window-control, and Finder folder fast-paths
         if lower.range(of: #"^(?:scroll\s+(?:all\s+the\s+way\s+)?down\s+(?:to|until)\s+(?:the\s+)?(?:end|bottom)(?:\s+of\s+(?:the\s+)?page)?|scroll\s+to\s+(?:the\s+)?(?:bottom|end)(?:\s+of\s+(?:the\s+)?page)?|go\s+to\s+(?:the\s+)?(?:bottom|end)(?:\s+of\s+(?:the\s+)?page)?)$"#, options: .regularExpression) != nil {
             return AgentStep(thought: "Scrolling to bottom of page", action: .hotkey(modifiers: ["command"], key: "down"))
         }
@@ -1370,16 +1426,65 @@ enum AgentFastPath {
         if lower.range(of: #"^scroll\s+up(?:\s+(?:again|more|a\s+bit|a\s+little|further|please|now))*$"#, options: .regularExpression) != nil {
             return AgentStep(thought: "Scrolling up", action: .scroll(x: 500, y: 500, dy: 6))
         }
-        switch lower {
-        case "page down": return AgentStep(thought: "Scrolling page down", action: .key(name: "page_down"))
-        case "page up": return AgentStep(thought: "Scrolling page up", action: .key(name: "page_up"))
-        case "go back", "back": return AgentStep(thought: "Navigating back", action: .hotkey(modifiers: ["command"], key: "["))
-        case "go forward", "forward": return AgentStep(thought: "Navigating forward", action: .hotkey(modifiers: ["command"], key: "]"))
-        case "refresh", "refresh page", "reload", "reload page":
+        if lower.range(of: #"^(?:go\s+)?back(?:\s+(?:again|one\s+more\s+time|please|now))*$"#, options: .regularExpression) != nil {
+            return AgentStep(thought: "Navigating back", action: .hotkey(modifiers: ["command"], key: "["))
+        }
+        if lower.range(of: #"^(?:go\s+)?forward(?:\s+(?:again|one\s+more\s+time|please|now))*$"#, options: .regularExpression) != nil {
+            return AgentStep(thought: "Navigating forward", action: .hotkey(modifiers: ["command"], key: "]"))
+        }
+        if lower.range(of: #"^page\s+down(?:\s+(?:again|more|please|now))*$"#, options: .regularExpression) != nil {
+            return AgentStep(thought: "Scrolling page down", action: .key(name: "page_down"))
+        }
+        if lower.range(of: #"^page\s+up(?:\s+(?:again|more|please|now))*$"#, options: .regularExpression) != nil {
+            return AgentStep(thought: "Scrolling page up", action: .key(name: "page_up"))
+        }
+        if lower.range(of: #"^(?:refresh|reload)(?:\s+(?:the\s+)?page)?(?:\s+(?:again|please|now))*$"#, options: .regularExpression) != nil {
             return AgentStep(thought: "Refreshing page", action: .hotkey(modifiers: ["command"], key: "r"))
+        }
+        switch lower {
         case "new tab", "open new tab": return AgentStep(thought: "Opening new tab", action: .hotkey(modifiers: ["command"], key: "t"))
         case "close tab", "close this tab": return AgentStep(thought: "Closing tab", action: .hotkey(modifiers: ["command"], key: "w"))
         default: break
+        }
+
+        // 0c. Native macOS window management fast-paths (minimize / maximize / hide / close window)
+        // Handles direct ("Minimize GitHub Desktop") and corrective ("... so please minimize it") requests.
+        let windowOpPatterns: [(String, String)] = [
+            ("minimize", #"(?:^|(?:so|please|now|just)\s+)minimize(?:\s+(?:the\s+|this\s+|current\s+|active\s+)?(?:window|it|app|application)|\s+([a-z0-9][a-z0-9 ._-]{0,40}))?(?:\s+window)?$"#),
+            ("maximize", #"(?:^|(?:so|please|now|just)\s+)maximize(?:\s+(?:the\s+|this\s+|current\s+|active\s+)?(?:window|it|app|application)|\s+([a-z0-9][a-z0-9 ._-]{0,40}))?(?:\s+window)?$"#),
+            ("hide", #"^hide(?:\s+(?:the\s+|this\s+|current\s+|active\s+)?(?:window|it|app|application)|\s+([a-z0-9][a-z0-9 ._-]{0,40}))?$"#),
+            ("close_window", #"^close\s+(?:the\s+|this\s+|current\s+|active\s+)?window$"#)
+        ]
+        for (op, pat) in windowOpPatterns {
+            if let regex = try? NSRegularExpression(pattern: pat, options: .caseInsensitive),
+               let match = regex.firstMatch(in: cleaned, range: NSRange(cleaned.startIndex..., in: cleaned)) {
+                var targetApp: String?
+                if match.numberOfRanges > 1, let r = Range(match.range(at: 1), in: cleaned) {
+                    var raw = String(cleaned[r]).trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r.,!?"))
+                    if let lr = raw.range(of: #"(?i)^(?:the|this|that|current|active)\s+"#, options: .regularExpression) {
+                        raw.removeSubrange(lr)
+                    }
+                    if let tr = raw.range(of: #"(?i)\s+(?:window|app|application)$"#, options: .regularExpression) {
+                        raw.removeSubrange(tr)
+                    }
+                    let rawLower = raw.lowercased()
+                    let pronouns: Set<String> = ["it", "this", "that", "window", "app", "application"]
+                    if !raw.isEmpty && !pronouns.contains(rawLower) {
+                        if AgentStep.blockedAppNames.contains(rawLower) { return nil }
+                        targetApp = raw
+                    }
+                }
+                let verb = op == "close_window" ? "Closing window" : "\(op.capitalized)ing"
+                let desc = targetApp.map { "\(verb) \($0)" } ?? "\(verb) active window"
+                return AgentStep(thought: desc, action: .windowAction(operation: op, app: targetApp))
+            }
+        }
+
+        // 0d. Direct Finder folder navigation ("Open the desktop", "Open Finder and navigate to desktop folder", "Open Downloads")
+        let folderRegex = #"^(?:(?:open|launch|go\s+to|switch\s+to)\s+finder\s+(?:and\s+)?(?:then\s+)?)?(?:open|go\s+to|navigate\s+to|show|reveal)\s+(?:the\s+|my\s+)?(desktop|downloads|documents|applications|pictures|movies|music|home)(?:\s+(?:folder|directory))?$"#
+        if let m = matchRegex(folderRegex, in: cleanLower), let rawFolder = m.first,
+           let canonical = AgentExecutor.canonicalFolderName(rawFolder) {
+            return AgentStep(thought: "Opening \(canonical) folder in Finder", action: .openFolder(name: canonical))
         }
 
         // 1. "open <site> and search [for] <query>" / "go to <site> and search [for] <query>"
@@ -1763,6 +1868,10 @@ enum AgentExecutor {
         case .openApp(let name):
             try await openApp(named: name)
             return "Opened \(name)."
+        case .openFolder(let name):
+            return try openFolder(named: name)
+        case .windowAction(let operation, let appName):
+            return try await performWindowAction(operation: operation, appName: appName, display: display)
         case .drawDiagram(let title, let nodes, let edges, let browser):
             return try await openDrawIO(title: title, nodes: nodes, edges: edges, shapes: [], target: browser)
         case .drawShapes(let title, let shapes, let edges, let target):
@@ -2349,6 +2458,150 @@ enum AgentExecutor {
             }
         default: break
         }
+    }
+
+    nonisolated static func canonicalFolderName(_ raw: String) -> String? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "desktop", "the desktop", "desktop folder": return "Desktop"
+        case "downloads", "download", "downloads folder": return "Downloads"
+        case "documents", "document", "documents folder": return "Documents"
+        case "applications", "apps", "applications folder": return "Applications"
+        case "pictures", "photos folder", "pictures folder": return "Pictures"
+        case "movies", "videos", "movies folder": return "Movies"
+        case "music", "music folder": return "Music"
+        case "home", "home folder": return "Home"
+        default: return nil
+        }
+    }
+
+    private static func openFolder(named canonical: String) throws -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let url: URL
+        switch canonical {
+        case "Desktop": url = home.appendingPathComponent("Desktop", isDirectory: true)
+        case "Downloads": url = home.appendingPathComponent("Downloads", isDirectory: true)
+        case "Documents": url = home.appendingPathComponent("Documents", isDirectory: true)
+        case "Applications": url = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        case "Pictures": url = home.appendingPathComponent("Pictures", isDirectory: true)
+        case "Movies": url = home.appendingPathComponent("Movies", isDirectory: true)
+        case "Music": url = home.appendingPathComponent("Music", isDirectory: true)
+        case "Home": url = home
+        default: throw AgentIssue("Unsupported folder “\(canonical)”.")
+        }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw AgentIssue("The \(canonical) folder was not found.")
+        }
+        guard NSWorkspace.shared.open(url) else {
+            throw AgentIssue("Couldn’t open the \(canonical) folder in Finder.")
+        }
+        return "Opened \(canonical) folder in Finder."
+    }
+
+    private static func findRunningApp(named rawName: String?) -> NSRunningApplication? {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        if let rawName, !rawName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let norm = normalizeAppName(rawName).lowercased()
+            let rawLower = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let candidates = NSWorkspace.shared.runningApplications.filter {
+                !$0.isTerminated && $0.processIdentifier != ownPID && $0.activationPolicy == .regular
+            }
+            if let exact = candidates.first(where: {
+                let loc = ($0.localizedName ?? "").lowercased()
+                return loc == norm || loc == rawLower
+            }) { return exact }
+            if let partial = candidates.first(where: {
+                let loc = ($0.localizedName ?? "").lowercased()
+                let bid = ($0.bundleIdentifier ?? "").lowercased()
+                return loc.contains(norm) || norm.contains(loc) || loc.contains(rawLower) || bid.contains(rawLower.replacingOccurrences(of: " ", with: ""))
+            }) { return partial }
+            return nil
+        }
+        if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ownPID {
+            return front
+        }
+        return visibleApp()
+    }
+
+    private static func performWindowAction(operation: String, appName: String?, display: CGDirectDisplayID) async throws -> String {
+        guard let target = findRunningApp(named: appName) else {
+            if let appName { throw AgentIssue("\(appName) is not currently running.") }
+            throw AgentIssue("No active window found to \(operation).")
+        }
+        let bid = target.bundleIdentifier ?? ""
+        let displayName = target.localizedName ?? appName ?? "Window"
+        guard !AgentStep.blockedBundleIDs.contains(bid),
+              !AgentStep.blockedAppNames.contains(displayName.lowercased()) else {
+            throw AgentIssue("\(displayName) is protected and cannot be controlled.")
+        }
+        if operation == "hide" {
+            target.hide()
+            return "Hid \(displayName)."
+        }
+
+        // Prefer native macOS Accessibility window attributes/buttons (zero traffic-light coordinate guessing).
+        let appEl = AXUIElementCreateApplication(target.processIdentifier)
+        AXUIElementSetMessagingTimeout(appEl, 0.2)
+        func axElement(_ parent: AXUIElement, _ attr: String) -> AXUIElement? {
+            var ref: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(parent, attr as CFString, &ref) == .success,
+                  let val = ref, CFGetTypeID(val) == AXUIElementGetTypeID() else { return nil }
+            return (val as! AXUIElement)
+        }
+        func targetWindow() -> AXUIElement? {
+            if let w = axElement(appEl, kAXFocusedWindowAttribute) { return w }
+            if let w = axElement(appEl, kAXMainWindowAttribute) { return w }
+            var ref: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &ref) == .success,
+               let wins = ref as? [AXUIElement] {
+                return wins.first
+            }
+            return nil
+        }
+
+        if AXIsProcessTrusted(), let win = targetWindow() {
+            switch operation {
+            case "minimize":
+                if AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanTrue) == .success {
+                    return "Minimized \(displayName)."
+                }
+                if let btn = axElement(win, kAXMinimizeButtonAttribute),
+                   AXUIElementPerformAction(btn, kAXPressAction as CFString) == .success {
+                    return "Minimized \(displayName)."
+                }
+            case "maximize":
+                if let btn = axElement(win, kAXZoomButtonAttribute),
+                   AXUIElementPerformAction(btn, kAXPressAction as CFString) == .success {
+                    return "Maximized \(displayName)."
+                }
+            case "close_window":
+                if let btn = axElement(win, kAXCloseButtonAttribute),
+                   AXUIElementPerformAction(btn, kAXPressAction as CFString) == .success {
+                    return "Closed \(displayName) window."
+                }
+            default: break
+            }
+        }
+
+        // Fallback: activate the app and send standard macOS window shortcut (Cmd+M / Cmd+W).
+        if operation == "minimize" || operation == "close_window" {
+            target.activate()
+            try await Task.sleep(for: .milliseconds(80))
+            guard let source = CGEventSource(stateID: .hidSystemState) else {
+                throw AgentIssue("Couldn’t create keyboard event source.")
+            }
+            let keyCode = CGKeyCode(operation == "minimize" ? kVK_ANSI_M : kVK_ANSI_W)
+            guard let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
+                throw AgentIssue("Couldn’t create window shortcut event.")
+            }
+            down.flags = .maskCommand
+            up.flags = .maskCommand
+            GlobalSafetyMonitor.shared.markSyntheticKeyboard()
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+            return operation == "minimize" ? "Minimized \(displayName)." : "Closed \(displayName) window."
+        }
+        throw AgentIssue("Couldn’t \(operation) \(displayName). Ensure Accessibility permission is enabled.")
     }
 }
 #endif
