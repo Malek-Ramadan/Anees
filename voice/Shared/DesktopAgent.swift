@@ -2044,14 +2044,24 @@ enum AgentExecutor {
            let url = workspace.urlForApplication(withBundleIdentifier: bundleID) {
             return url
         }
-        var bestPrefix: URL?
-        var bestContains: URL?
+        var bestWordPrefix: URL?
+        var bestWordMatch: URL?
+        func matchesWordBoundary(_ query: String, in candidate: String) -> (prefix: Bool, contained: Bool) {
+            if candidate == query { return (true, true) }
+            if candidate.hasPrefix(query + " ") || candidate.hasPrefix(query + "-") { return (true, true) }
+            let words = candidate.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+            if words.contains(query) { return (false, true) }
+            if query.count >= 5 && candidate.contains(query) { return (false, true) }
+            return (false, false)
+        }
         for entry in installedAppIndex() {
             if entry.stem == lower || entry.display == lower { return entry.url }
-            if bestPrefix == nil && (entry.stem.hasPrefix(lower) || entry.display.hasPrefix(lower)) { bestPrefix = entry.url }
-            if bestContains == nil && (entry.stem.contains(lower) || entry.display.contains(lower)) { bestContains = entry.url }
+            let s = matchesWordBoundary(lower, in: entry.stem)
+            let d = matchesWordBoundary(lower, in: entry.display)
+            if bestWordPrefix == nil && (s.prefix || d.prefix) { bestWordPrefix = entry.url }
+            if bestWordMatch == nil && (s.contained || d.contained) { bestWordMatch = entry.url }
         }
-        return bestPrefix ?? bestContains
+        return bestWordPrefix ?? bestWordMatch
     }
 
     static func visibleApp(at point: CGPoint? = nil) -> NSRunningApplication? {

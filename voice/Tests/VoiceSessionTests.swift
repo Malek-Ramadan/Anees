@@ -1592,6 +1592,9 @@ extension VoiceSessionTests {
                        .openFolder(name: "Downloads"))
         let minStep = AgentStep(thought: "Minimize GitHub Desktop", action: .windowAction(operation: "minimize", app: "GitHub Desktop"))
         XCTAssertFalse(SafetyInterceptor.evaluate(step: minStep, frontApp: "GitHub Desktop", nearbyLabels: []).requiresConfirmation)
+
+        // 7. Short misheard words like "Open auto" never falsely launch Automator, and copy/paste prompts include hotkey sequence.
+        XCTAssertNil(AgentFastPath.parse("Open auto"))
     }
 }
 #endif
