@@ -722,15 +722,21 @@ struct AgentStep: Equatable {
         let thought = ((object["thought"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let boundedThought = String(thought.prefix(200))
 
-        func intVal(_ key: String, in dict: [String: Any] = object) -> Int? {
-            if let num = dict[key] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
+        func parseScalarInt(_ raw: Any?) -> Int? {
+            if let num = raw as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
                 return Int(num.doubleValue.rounded())
             }
-            if let str = dict[key] as? String,
+            if let str = raw as? String,
                let dbl = Double(str.trimmingCharacters(in: .whitespacesAndNewlines)) {
                 return Int(dbl.rounded())
             }
+            if let arr = raw as? [Any], arr.count == 1 {
+                return parseScalarInt(arr[0])
+            }
             return nil
+        }
+        func intVal(_ key: String, in dict: [String: Any] = object) -> Int? {
+            parseScalarInt(dict[key])
         }
         func coord(_ key: String) -> Int? {
             guard let v = intVal(key), (0...1000).contains(v) else { return nil }
