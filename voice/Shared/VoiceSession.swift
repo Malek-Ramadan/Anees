@@ -985,6 +985,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 var openedApps: Set<String> = []
                 var recentActionKeys: [String] = []
                 var executionErrorCount = 0
+                var repeatedClickNudges = 0
                 var oscillationCount = 0
                 for stepNum in (history.count + 1)...maxSteps {
                     try Task.checkCancellation()
@@ -1216,6 +1217,15 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     let repeatLimit: Int
                     if case .click = step.action { repeatLimit = 1 } else { repeatLimit = 2 }
                     if consecutiveRepeats >= repeatLimit {
+                        if case .click = step.action, repeatedClickNudges == 0, stepNum < maxSteps {
+                            repeatedClickNudges += 1
+                            VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
+                                                         turnId: metrics.turnId, step: stepNum,
+                                                         meta: ["reason": "repeated_click_nudge", "action": step.action.kindName])
+                            history.append("Step \(stepNum): avoided repeating \(step.action.title) — you ALREADY clicked there. Do NOT click the same coordinates again; use copy_paste, hotkey (e.g. command+a, command+c, command+v), type_text, click a different target, or done.")
+                            self.pausedHistory = history
+                            continue
+                        }
                         VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
                                                      turnId: metrics.turnId, step: stepNum,
                                                      meta: ["reason": "repeated_action", "action": step.action.kindName])
@@ -1225,7 +1235,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         self.recordAgentContext(goal: goal, outcome: summary)
                         self.agentProgress = nil
                         self.pausedGoal = nil
-                        self.finishOutcome(.verified(summary), turn: turn)
+                        self.finishOutcome(.sentUnverified(summary), turn: turn)
                         return
                     }
                     // Detect ping-pong A -> B -> A click oscillations (e.g. clicking back and forth between two fields).

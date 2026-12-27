@@ -1693,6 +1693,46 @@ extension VoiceSessionTests {
         XCTAssertEqual(summary.meta["route"], "ax_copy_paste")
         session.end()
 
+        // 6. Repeated-click loop guard gives one recovery nudge and reports Sent (unverified) if the model still loops.
+        final class StuckClickProvider: NSObject, AneesVoiceProvider {
+            var calls = 0
+            func unavailableReason(_ model: String, mode: String) -> String? { nil }
+            func generate(_ text: String, model: String, mode: String, prior: Data,
+                          update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                calls += 1
+                update(#"{"action":"click","x":300,"y":191}"#)
+                done(Data([1]), nil)
+            }
+            func generateLiveAgent(_ text: String, model: String, mode: String, stamp: String, ocr: String,
+                                   update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                generate(text, model: model, mode: mode, prior: Data(), update: update, done: done)
+            }
+            func cancelGeneration() {}
+        }
+
+        let stuckProvider = StuckClickProvider()
+        let loopSession = VoiceSession(provider: stuckProvider, model: "qwen.iq3", mode: "Hybrid", close: {})
+        loopSession.muted = true
+        loopSession.startLiveStream = { desk in
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: cg))
+        }
+        var loopClicks = 0
+        loopSession.executeAgentAction = { action, _, _ in
+            if case .click = action { loopClicks += 1 }
+            return action.title
+        }
+        loopSession.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        try await Task.sleep(for: .milliseconds(50))
+        loopSession.submitDesktopText("Inspect the compose area and update both fields")
+        for _ in 0..<50 where loopSession.phase != .idle {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertEqual(loopClicks, 1, "Repeated clicks should not execute twice")
+        XCTAssertEqual(stuckProvider.calls, 3, "Step 1 executes, Step 2 gets a recovery nudge, Step 3 stops the loop")
+        XCTAssertEqual(loopSession.lastActionOutcome?.tag, "Sent (unverified)")
+        loopSession.end()
+    }
+
     func testSpeechTranscriptRepetitionSanitizer() throws {
         // Exact Whisper repetition loop observed in live telemetry logs collapses to "Open Outlook" and hits fast-path.
         let repeatedLog = Array(repeating: "Open Outlook", count: 14).joined(separator: ", ") + ", Open"
