@@ -1599,6 +1599,100 @@ extension VoiceSessionTests {
                                                    frontApp: "Microsoft Outlook", step: 1, maxSteps: 10, history: [])
         XCTAssertTrue(copyPrompt.contains(#"["command","c"]"#))
         XCTAssertTrue(copyPrompt.contains(#"["command","v"]"#))
+        XCTAssertTrue(copyPrompt.contains(#""copy_paste""#))
+    }
+
+    func testCopyPasteIntentAccessibilityResolutionAndLoopRecovery() async throws {
+        // 1. Spoken phrasings (including Whisper homophones from live logs) parse cleanly.
+        let i1 = try XCTUnwrap(CopyPasteIntent.parse("Okay, now please copy the mail exists in from text box and paste it in two."))
+        XCTAssertEqual(i1, CopyPasteIntent(sourceField: "from", targetField: "to", wantsEmail: true))
+
+        let i2 = try XCTUnwrap(CopyPasteIntent.parse("Copy the mail exists in from textbooks and paste it into textbooks."))
+        XCTAssertEqual(i2, CopyPasteIntent(sourceField: "from", targetField: "to", wantsEmail: true))
+
+        let i3 = try XCTUnwrap(CopyPasteIntent.parse("Copy the mail existed in from"))
+        XCTAssertEqual(i3, CopyPasteIntent(sourceField: "from", targetField: nil, wantsEmail: true))
+
+        let i4 = try XCTUnwrap(CopyPasteIntent.parse("Paste it into To text box"))
+        XCTAssertEqual(i4, CopyPasteIntent(sourceField: nil, targetField: "to", wantsEmail: false))
+
+        let i5 = try XCTUnwrap(CopyPasteIntent.parse("Copy the text in Subject field and paste it into Body field"))
+        XCTAssertEqual(i5, CopyPasteIntent(sourceField: "subject", targetField: "body", wantsEmail: false))
+
+        let i6 = try XCTUnwrap(CopyPasteIntent.parse("انسخ الايميل من حقل من والصقه في حقل إلى"))
+        XCTAssertEqual(i6, CopyPasteIntent(sourceField: "from", targetField: "to", wantsEmail: true))
+
+        // Plain shortcuts and cross-app selection transfer must NOT be hijacked.
+        XCTAssertNil(CopyPasteIntent.parse("copy"))
+        XCTAssertNil(CopyPasteIntent.parse("paste it"))
+        XCTAssertNil(CopyPasteIntent.parse("Copy selection to Notes"))
+
+        // 2. Row-label association pairs Outlook-style "From" popup + empty "To" text box,
+        // and goal-aware formatCompact surfaces them even behind 25 toolbar buttons.
+        var outlookLabels: [DesktopLabel] = (0..<25).map { idx in
+            DesktopLabel(text: "Toolbar \(idx)", x: 40 + (idx % 12) * 70, y: 60 + (idx / 12) * 30, role: "button")
+        }
+        outlookLabels += [
+            DesktopLabel(text: "From", x: 240, y: 191, role: "text"),
+            DesktopLabel(text: "Ramadan <ramadan@example.com>", x: 360, y: 191, role: "menu"),
+            DesktopLabel(text: "To", x: 240, y: 236, role: "button"),
+            DesktopLabel(text: "", x: 410, y: 236, role: "field", isEditable: true),
+            DesktopLabel(text: "Subject", x: 410, y: 280, role: "field", isFocused: true, isEditable: true)
+        ]
+        let associated = DesktopAccessibility.deduplicateAndSort(DesktopAccessibility.associateRowLabels(outlookLabels))
+        let compact = DesktopAccessibility.formatCompact(associated, goal: "Okay, now please copy the mail exists in from text box and paste it in two.")
+        XCTAssertTrue(compact.contains("From = Ramadan <ramadan@example.com>"), "Goal-aware UI must surface From field")
+        XCTAssertTrue(compact.contains("field x=410 y=236: To"), "Goal-aware UI must surface empty To field paired with To label")
+        XCTAssertTrue(compact.contains("field* x=410 y=280: Subject"), "Focused element must carry * marker")
+
+        // 3. DesktopCopyPasteResolver produces a direct .copyPaste step targeting the editable To field (not the To button).
+        let resolved = try XCTUnwrap(DesktopCopyPasteResolver.resolve(i1, labels: associated))
+        XCTAssertEqual(resolved.action, .copyPaste(
+            fromX: 360, fromY: 191, toX: 410, toY: 236,
+            sourceLabel: "From", targetLabel: "To",
+            sourceText: "ramadan@example.com"
+        ))
+
+        // 4. Model JSON parser accepts copy_paste directly.
+        XCTAssertEqual(
+            AgentStep.parse(#"{"action":"copy_paste","from_x":360,"from_y":191,"to_x":410,"to_y":236}"#)?.action,
+            .copyPaste(fromX: 360, fromY: 191, toX: 410, toY: 236, sourceLabel: nil, targetLabel: nil, sourceText: nil)
+        )
+
+        // 5. End-to-end VoiceSession routes spoken copy/paste directly through ax_copy_paste without calling Qwen.
+        VoiceTelemetry.shared.clear()
+        let image = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
+            NSColor.white.setFill(); rect.fill(); return true
+        }
+        let cg = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let noLLMProvider = MockActionProvider()
+        let session = VoiceSession(provider: noLLMProvider, model: "qwen.iq3", mode: "Hybrid", close: {})
+        session.muted = true
+        session.startLiveStream = { desk in
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: cg), labels: associated)
+        }
+        var executedActions: [AgentAction] = []
+        session.executeAgentAction = { action, _, _ in
+            executedActions.append(action)
+            return "Copied from From and pasted into To."
+        }
+        session.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        try await Task.sleep(for: .milliseconds(50))
+
+        session.submitDesktopText("Okay, now please copy the mail exists in from text box and paste it in two.")
+        for _ in 0..<40 where session.phase != .idle {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertEqual(executedActions, [.copyPaste(
+            fromX: 360, fromY: 191, toX: 410, toY: 236,
+            sourceLabel: "From", targetLabel: "To",
+            sourceText: "ramadan@example.com"
+        )])
+        XCTAssertEqual(session.lastActionOutcome, .verified("Copied from From and pasted into To."))
+        let summary = try XCTUnwrap(VoiceTelemetry.shared.recentEvents.last { $0.stage == "turn.summary" })
+        XCTAssertEqual(summary.meta["route"], "ax_copy_paste")
+        session.end()
+
     func testSpeechTranscriptRepetitionSanitizer() throws {
         // Exact Whisper repetition loop observed in live telemetry logs collapses to "Open Outlook" and hits fast-path.
         let repeatedLog = Array(repeating: "Open Outlook", count: 14).joined(separator: ", ") + ", Open"

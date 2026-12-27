@@ -474,6 +474,7 @@ enum AgentAction: Equatable {
     case type(text: String, submit: Bool)
     case key(name: String)
     case hotkey(modifiers: [String], key: String)
+    case copyPaste(fromX: Int?, fromY: Int?, toX: Int?, toY: Int?, sourceLabel: String?, targetLabel: String?, sourceText: String?)
     case scroll(x: Int, y: Int, dy: Int)
     case wait(ms: Int)
     case annotate(x: Int, y: Int, style: AnnotationStyle, label: String)
@@ -517,6 +518,13 @@ enum AgentAction: Equatable {
             return submit ? "Type “\(preview)” and press Return" : "Type “\(preview)”"
         case .key(let name): return "Press \(name)"
         case .hotkey(let mods, let key): return "Press \((mods + [key]).joined(separator: "+"))"
+        case .copyPaste(let fx, let fy, let tx, let ty, let srcLabel, let dstLabel, _):
+            let srcDesc = srcLabel.map { "“\($0)”" } ?? ((fx != nil && fy != nil) ? "(\(fx!), \(fy!))" : nil)
+            let dstDesc = dstLabel.map { "“\($0)”" } ?? ((tx != nil && ty != nil) ? "(\(tx!), \(ty!))" : nil)
+            if let srcDesc, let dstDesc { return "Copy from \(srcDesc) and paste into \(dstDesc)" }
+            if let srcDesc { return "Copy text from \(srcDesc)" }
+            if let dstDesc { return "Paste into \(dstDesc)" }
+            return "Copy and paste"
         case .scroll(_, _, let dy): return dy > 0 ? "Scroll up" : "Scroll down"
         case .wait(let ms): return "Wait \(ms) ms"
         case .annotate(_, _, _, let label): return "Annotate “\(label)”"
@@ -543,6 +551,10 @@ enum AgentAction: Equatable {
             return CGPoint(x: Double(tx) / 1000, y: Double(ty) / 1000)
         case .drag(_, _, let tx, let ty):
             return CGPoint(x: Double(tx) / 1000, y: Double(ty) / 1000)
+        case .copyPaste(let fx, let fy, let tx, let ty, _, _, _):
+            if let tx, let ty { return CGPoint(x: Double(tx) / 1000, y: Double(ty) / 1000) }
+            if let fx, let fy { return CGPoint(x: Double(fx) / 1000, y: Double(fy) / 1000) }
+            return nil
         default: return nil
         }
     }
@@ -575,6 +587,7 @@ enum AgentAction: Equatable {
         case .type: return "type_text"
         case .key: return "key"
         case .hotkey: return "hotkey"
+        case .copyPaste: return "copy_paste"
         case .scroll: return "scroll"
         case .wait: return "wait"
         case .annotate: return "annotate"
@@ -668,7 +681,7 @@ struct AgentStep: Equatable {
             ?? (object["type"] as? String)
         if rawActionCandidate == nil {
             let knownActionKeys = ["click", "double_click", "right_click", "move", "mouse_move", "drag",
-                                   "type", "type_text", "key", "hotkey", "scroll", "open_app", "open_url",
+                                   "type", "type_text", "key", "hotkey", "copy_paste", "scroll", "open_app", "open_url",
                                    "wait", "done", "ask_user", "draw_circle", "draw_box", "draw_arrow",
                                    "draw_spotlight", "show_text", "clear_overlay"]
             for k in knownActionKeys {
@@ -909,6 +922,25 @@ struct AgentStep: Equatable {
             guard !mods.contains(""), Set(mods).count == mods.count, keyCodes[key] != nil,
                   !isBlockedHotkey(modifiers: mods, key: key) else { return nil }
             action = .hotkey(modifiers: mods, key: key)
+        case "copy_paste", "copy_and_paste", "transfer_text":
+            let fx = coord("from_x") ?? coord("source_x") ?? coord("start_x")
+            let fy = coord("from_y") ?? coord("source_y") ?? coord("start_y")
+            let tx = coord("to_x") ?? coord("target_x") ?? coord("end_x")
+            let ty = coord("to_y") ?? coord("target_y") ?? coord("end_y")
+            let hasSrc = (fx != nil && fy != nil)
+            let hasDst = (tx != nil && ty != nil)
+            guard hasSrc || hasDst else { return nil }
+            let srcLabel = (object["source_label"] as? String ?? object["from_label"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let dstLabel = (object["target_label"] as? String ?? object["to_label"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            action = .copyPaste(
+                fromX: hasSrc ? fx : nil, fromY: hasSrc ? fy : nil,
+                toX: hasDst ? tx : nil, toY: hasDst ? ty : nil,
+                sourceLabel: srcLabel?.isEmpty == true ? nil : srcLabel.map { String($0.prefix(60)) },
+                targetLabel: dstLabel?.isEmpty == true ? nil : dstLabel.map { String($0.prefix(60)) },
+                sourceText: nil
+            )
         case "scroll":
             let x = coord("x") ?? 500
             let y = coord("y") ?? 500
@@ -1659,6 +1691,356 @@ enum AgentFastPath {
     }
 }
 
+/// Parsed field-level copy/paste request (e.g. "Copy the mail in From text box and paste it in To").
+struct CopyPasteIntent: Equatable {
+    let sourceField: String?
+    let targetField: String?
+    let wantsEmail: Bool
+
+    static func parse(_ raw: String) -> CopyPasteIntent? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 300, !text.contains(where: \.isNewline) else { return nil }
+        while let last = text.last, [".", "!", "?", "؟", "،"].contains(last) { text.removeLast() }
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Arabic copy/paste between named fields:
+        // "انسخ الايميل من حقل من والصقه في حقل إلى" / "انسخ النص الموجود في حقل From والصقه في To"
+        if text.unicodeScalars.contains(where: { (0x0600...0x06FF).contains($0.value) }) {
+            return parseArabic(text)
+        }
+
+        let leadIn = #"(?i)^(?:(?:hey\s+anees|anees|okay|ok|now|so|just|well)[,\s]+)*(?:(?:please|police)[,\s]+)*(?:(?:i\s+(?:need|want|would\s+like)\s+(?:you\s+)?to|can\s+you|could\s+you|would\s+you|help\s+me(?:\s+to)?|go\s+ahead\s+and|let(?:'s|\s+us)|try\s+to)\s+)*(?:(?:please|police|just)\s+)*"#
+        if let range = text.range(of: leadIn, options: .regularExpression), !range.isEmpty {
+            text = String(text[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !text.isEmpty else { return nil }
+        let lower = text.lowercased()
+
+        // Never hijack plain shortcut commands or cross-app selection transfer.
+        if ["copy", "copy that", "copy it", "paste", "paste it", "paste that"].contains(lower) { return nil }
+        if lower.hasPrefix("copy selection to ") || lower.hasPrefix("copy selected text to ") || lower.hasPrefix("copy the selection to ") {
+            return nil
+        }
+
+        // Normalize common Whisper homophones for "text box" ("textbooks", "text book").
+        let normalized = lower
+            .replacingOccurrences(of: #"\btext\s*books?\b"#, with: "text box", options: .regularExpression)
+            .replacingOccurrences(of: #"\btext\s*boxes\b"#, with: "text box", options: .regularExpression)
+            .replacingOccurrences(of: #"\btextbox(?:es)?\b"#, with: "text box", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let wantsEmail = normalized.range(of: #"\b(?:e-?mail|mail|email\s+address|mail\s+address)\b"#, options: .regularExpression) != nil
+
+        // 1. Copy + Paste: "copy ... and paste [it] ..."
+        let pasteSplit = #"(?:,?\s+and\s+(?:then\s+)?|,?\s+then\s+|\s+)paste(?:\s+(?:it|that|this|them|the\s+(?:text|e-?mail|mail|value|content)))?\s+"#
+        if normalized.hasPrefix("copy "),
+           let splitRange = normalized.range(of: pasteSplit, options: .regularExpression) {
+            let copyPart = String(normalized[..<splitRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let pastePart = String(normalized[splitRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let src = extractSourceField(from: copyPart),
+                  let dst = extractTargetField(from: pastePart, sourceHint: src) else { return nil }
+            return CopyPasteIntent(sourceField: src, targetField: dst, wantsEmail: wantsEmail)
+        }
+
+        // 2. Copy from <source> to <target> (without repeating "paste")
+        if normalized.hasPrefix("copy "),
+           let toMatch = firstRegexGroups(#"^copy\s+(?:the\s+)?(?:(?:e-?mail|mail|text|address|value|content|number|name|title|line|message)\s+)?(?:(?:that\s+)?(?:is\s+)?(?:exist(?:s|ed|ing)?|found|located|written|shown)\s+)?(?:from|in|inside)\s+(?:the\s+)?(.+?)\s+(?:into|to)\s+(?:the\s+)?(.+)$"#, in: normalized),
+           toMatch.count == 2 {
+            let src = cleanFieldReference(toMatch[0], isTarget: false, sourceHint: nil)
+            let dst = cleanFieldReference(toMatch[1], isTarget: true, sourceHint: src)
+            if let src, let dst, !dst.isEmpty {
+                return CopyPasteIntent(sourceField: src, targetField: dst, wantsEmail: wantsEmail)
+            }
+        }
+
+        // 3. Copy-only from named field: "copy the mail existed in from [text box]"
+        if normalized.hasPrefix("copy "), !normalized.contains("paste") {
+            if let src = extractSourceField(from: normalized) {
+                return CopyPasteIntent(sourceField: src, targetField: nil, wantsEmail: wantsEmail)
+            }
+        }
+
+        // 4. Paste-only into named field: "paste [it] into to text box" / "paste in two"
+        if normalized.hasPrefix("paste ") {
+            let afterPaste = normalized.replacingOccurrences(
+                of: #"^paste(?:\s+(?:it|that|this|them|the\s+(?:text|e-?mail|mail|value|content)))?\s+"#,
+                with: "", options: .regularExpression
+            )
+            if let dst = extractTargetField(from: afterPaste, sourceHint: nil) {
+                return CopyPasteIntent(sourceField: nil, targetField: dst, wantsEmail: wantsEmail)
+            }
+        }
+
+        return nil
+    }
+
+    private static func parseArabic(_ raw: String) -> CopyPasteIntent? {
+        let wantsEmail = raw.contains("ايميل") || raw.contains("إيميل") || raw.contains("بريد") ||
+            raw.lowercased().contains("mail")
+        let stripFieldNoun: (String) -> String? = { fragment in
+            var s = fragment.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r.,!?؟،؛\"'“”"))
+            let prefixPat = #"^(?:حقل|مربع\s+نص|مربع|خانة|خانه|صندوق|مكان)\s+"#
+            if let r = s.range(of: prefixPat, options: .regularExpression) {
+                s = String(s[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            let lower = s.lowercased()
+            if lower == "من" { return "from" }
+            if lower == "الى" || lower == "إلى" || lower == "ل" { return "to" }
+            if lower == "الموضوع" { return "subject" }
+            return s.isEmpty || s.count > 48 ? nil : lower
+        }
+        let copyPastePat = #"(?:انسخ|انقل)\s+.*?(?:من|في)\s+(.+?)\s+(?:و\s*)?(?:الصق|ألصق|الصقه|ألصقه|حطه|ضعه)\s+(?:في|إلى|الى)\s+(.+)$"#
+        if let g = firstRegexGroups(copyPastePat, in: raw), g.count == 2,
+           let src = stripFieldNoun(g[0]), let dst = stripFieldNoun(g[1]) {
+            return CopyPasteIntent(sourceField: src, targetField: dst, wantsEmail: wantsEmail)
+        }
+        return nil
+    }
+
+    private static func extractSourceField(from copyClause: String) -> String? {
+        // Handles "copy the mail exists in from text box", "copy the text from subject field", "copy from first name".
+        let pat = #"^copy\s+(?:(?:the|what|all|everything)\s+)?(?:(?:is|are|was|were)\s+)?(?:(?:e-?mail|mail|text|address|value|content|number|name|title|line|words?|message|email\s+address|mail\s+address)\s+)?(?:(?:that|which)\s+)?(?:(?:is|are|was|were)\s+)?(?:(?:exist(?:s|ed|ing)?|found|located|written|shown|present)\s+)?(?:in|from|inside)\s+(?:the\s+)?(.+)$"#
+        guard let groups = firstRegexGroups(pat, in: copyClause), let rawField = groups.first else { return nil }
+        return cleanFieldReference(rawField, isTarget: false, sourceHint: nil)
+    }
+
+    private static func extractTargetField(from pasteClause: String, sourceHint: String?) -> String? {
+        let trimmed = pasteClause.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Whisper often merges "in To text box" -> "into text box" / "into textbooks".
+        if sourceHint == "from",
+           trimmed.range(of: #"^into\s+(?:the\s+)?(?:text\s*box|field|box|input|area|bar)$"#, options: .regularExpression) != nil {
+            return "to"
+        }
+        let pat = #"^(?:into|in|to|on|onto|inside)\s+(?:the\s+)?(.+)$"#
+        guard let groups = firstRegexGroups(pat, in: trimmed), let rawField = groups.first else { return nil }
+        return cleanFieldReference(rawField, isTarget: true, sourceHint: sourceHint)
+    }
+
+    private static func cleanFieldReference(_ raw: String, isTarget: Bool, sourceHint: String?) -> String? {
+        var s = raw.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r.,!?\"'“”:"))
+        let suffixPat = #"\s+(?:text\s*box|field|box|input(?:\s+box|\s+field)?|area|bar|dropdown|menu|line)$"#
+        if let r = s.range(of: suffixPat, options: .regularExpression) {
+            s.removeSubrange(r)
+        }
+        s = s.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r.,!?\"'“”:"))
+        if isTarget && (s == "two" || s == "too") {
+            s = "to"
+        }
+        guard !s.isEmpty, s.count <= 48 else { return nil }
+        // Reject pure pronouns / generic nouns with no identifiable field name.
+        let generic: Set<String> = ["it", "that", "this", "here", "there", "box", "field", "text box", "input", "clipboard"]
+        if generic.contains(s) {
+            if isTarget && sourceHint == "from" && s == "text box" { return "to" }
+            return nil
+        }
+        return s
+    }
+
+    private static func firstRegexGroups(_ pattern: String, in text: String) -> [String]? {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              match.numberOfRanges > 1 else { return nil }
+        return (1..<match.numberOfRanges).compactMap { idx in
+            guard let range = Range(match.range(at: idx), in: text) else { return nil }
+            return String(text[range])
+        }
+    }
+}
+
+/// Resolves a `CopyPasteIntent` against live macOS Accessibility labels to produce
+/// an instant, single-step `.copyPaste` action without waiting on vision model inference.
+enum DesktopCopyPasteResolver {
+    private struct Candidate {
+        let x: Int
+        let y: Int
+        let displayLabel: String
+        let textValue: String?
+        let score: Int
+        let isEditable: Bool
+    }
+
+    static func resolve(_ intent: CopyPasteIntent, labels: [DesktopLabel]) -> AgentStep? {
+        guard !labels.isEmpty else { return nil }
+        let sources: [Candidate] = intent.sourceField.map { findSourceCandidates(named: $0, in: labels, wantsEmail: intent.wantsEmail) } ?? []
+        let targets: [Candidate] = intent.targetField.map { findTargetCandidates(named: $0, in: labels) } ?? []
+
+        if intent.sourceField != nil && intent.targetField != nil {
+            var bestPair: (src: Candidate, dst: Candidate, total: Int)?
+            for src in sources {
+                for dst in targets {
+                    let dist = hypot(Double(src.x - dst.x), Double(src.y - dst.y))
+                    guard dist >= 12 else { continue }
+                    var total = src.score + dst.score
+                    // Strongly prefer fields aligned in the same form/compose pane.
+                    if abs(src.x - dst.x) <= 280 && abs(src.y - dst.y) <= 360 {
+                        total += 45
+                    }
+                    if bestPair == nil || total > bestPair!.total {
+                        bestPair = (src, dst, total)
+                    }
+                }
+            }
+            guard let pair = bestPair else { return nil }
+            let action = AgentAction.copyPaste(
+                fromX: pair.src.x, fromY: pair.src.y,
+                toX: pair.dst.x, toY: pair.dst.y,
+                sourceLabel: pair.src.displayLabel,
+                targetLabel: pair.dst.displayLabel,
+                sourceText: pair.src.textValue
+            )
+            return AgentStep(thought: action.title, action: action)
+        }
+
+        if intent.sourceField != nil, let src = sources.first {
+            let action = AgentAction.copyPaste(
+                fromX: src.x, fromY: src.y,
+                toX: nil, toY: nil,
+                sourceLabel: src.displayLabel,
+                targetLabel: nil,
+                sourceText: src.textValue
+            )
+            return AgentStep(thought: action.title, action: action)
+        }
+
+        if intent.targetField != nil, let dst = targets.first {
+            let action = AgentAction.copyPaste(
+                fromX: nil, fromY: nil,
+                toX: dst.x, toY: dst.y,
+                sourceLabel: nil,
+                targetLabel: dst.displayLabel,
+                sourceText: nil
+            )
+            return AgentStep(thought: action.title, action: action)
+        }
+
+        return nil
+    }
+
+    private static func normalizeLabel(_ s: String) -> String {
+        s.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r:.")).lowercased()
+    }
+
+    private static func labelMatchScore(_ fieldName: String, against labelText: String) -> Int {
+        let norm = normalizeLabel(labelText)
+        guard !norm.isEmpty else { return 0 }
+        if norm == fieldName { return 100 }
+        if norm.hasPrefix(fieldName + ":") || norm.hasPrefix(fieldName + " ") { return 80 }
+        let words = norm.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        if words.first == fieldName { return 75 }
+        if fieldName.count >= 3 && words.contains(fieldName) { return 55 }
+        return 0
+    }
+
+    private static func extractValue(from label: DesktopLabel, fieldName: String, wantsEmail: Bool) -> String? {
+        var raw: String?
+        if let val = label.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !val.isEmpty, normalizeLabel(val) != fieldName {
+            raw = val
+        } else {
+            let text = label.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = text.lowercased()
+            if lower.hasPrefix(fieldName + ":") {
+                let suffix = String(text.dropFirst(fieldName.count + 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !suffix.isEmpty { raw = suffix }
+            } else if lower.hasPrefix(fieldName + " ") {
+                let suffix = String(text.dropFirst(fieldName.count + 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !suffix.isEmpty && !["field", "box", "text box", "button"].contains(suffix.lowercased()) {
+                    raw = suffix
+                }
+            } else if normalizeLabel(text) != fieldName {
+                raw = text
+            }
+        }
+        guard let text = raw, !text.isEmpty else { return nil }
+        if wantsEmail, let email = extractEmailAddress(from: text) {
+            return email
+        }
+        return text
+    }
+
+    private static func extractEmailAddress(from text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: #"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}"#, options: .caseInsensitive),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let range = Range(match.range, in: text) else { return nil }
+        return String(text[range])
+    }
+
+    private static func findSourceCandidates(named fieldName: String, in labels: [DesktopLabel], wantsEmail: Bool) -> [Candidate] {
+        var out: [Candidate] = []
+        let prettyName = fieldName.capitalized
+        for lbl in labels {
+            let match = labelMatchScore(fieldName, against: lbl.text)
+            guard match > 0 else { continue }
+            let role = lbl.role ?? ""
+            let directValue = extractValue(from: lbl, fieldName: fieldName, wantsEmail: wantsEmail)
+            if lbl.isEditable || role == "field" || role == "search" || role == "menu" || directValue != nil {
+                var score = match
+                if lbl.isEditable || role == "field" || role == "search" { score += 35 }
+                else if role == "menu" { score += 30 }
+                if directValue != nil { score += 25 }
+                if wantsEmail, let v = directValue, v.contains("@") { score += 25 }
+                out.append(Candidate(x: lbl.x, y: lbl.y, displayLabel: prettyName,
+                                     textValue: directValue, score: score, isEditable: lbl.isEditable))
+            }
+            // If this is a row header label ("From"), also inspect controls immediately to its right.
+            if role == "text" || role == "button" || role == "heading" {
+                let rightNeighbors = labels.filter { other in
+                    abs(other.y - lbl.y) <= 24 && other.x > lbl.x && (other.x - lbl.x) <= 460 &&
+                    normalizeLabel(other.text) != fieldName
+                }
+                for neighbor in rightNeighbors {
+                    let nRole = neighbor.role ?? ""
+                    let val = extractValue(from: neighbor, fieldName: fieldName, wantsEmail: wantsEmail)
+                    if !neighbor.isEditable && nRole != "field" && nRole != "search" && nRole != "menu" && val == nil {
+                        continue
+                    }
+                    var score = match + 15
+                    if neighbor.isEditable || nRole == "field" || nRole == "search" { score += 30 }
+                    else if nRole == "menu" { score += 28 }
+                    else if nRole == "button" || nRole == "text" { score += 12 }
+                    if val != nil { score += 20 }
+                    if wantsEmail, let v = val, v.contains("@") { score += 30 }
+                    // Prefer the closest control to the right of the header.
+                    score -= min(20, (neighbor.x - lbl.x) / 25)
+                    out.append(Candidate(x: neighbor.x, y: neighbor.y, displayLabel: prettyName,
+                                         textValue: val, score: score, isEditable: neighbor.isEditable))
+                }
+            }
+        }
+        return out.sorted { $0.score > $1.score }
+    }
+
+    private static func findTargetCandidates(named fieldName: String, in labels: [DesktopLabel]) -> [Candidate] {
+        var out: [Candidate] = []
+        let prettyName = fieldName.capitalized
+        for lbl in labels {
+            let match = labelMatchScore(fieldName, against: lbl.text)
+            guard match > 0 else { continue }
+            let role = lbl.role ?? ""
+            if lbl.isEditable || role == "field" || role == "search" {
+                out.append(Candidate(x: lbl.x, y: lbl.y, displayLabel: prettyName,
+                                     textValue: nil, score: match + 50, isEditable: true))
+                continue
+            }
+            // If a button/text label ("To") has an editable field directly to its right, target that field
+            // rather than clicking the "To" button (which opens Contacts in Outlook/Mail).
+            if role == "text" || role == "button" || role == "heading" {
+                let rightFields = labels.filter { other in
+                    (other.isEditable || other.role == "field" || other.role == "search") &&
+                    abs(other.y - lbl.y) <= 24 && other.x > lbl.x && (other.x - lbl.x) <= 460
+                }
+                for field in rightFields {
+                    let proximityPenalty = min(20, (field.x - lbl.x) / 25)
+                    out.append(Candidate(x: field.x, y: field.y, displayLabel: prettyName,
+                                         textValue: nil, score: match + 42 - proximityPenalty, isEditable: true))
+                }
+            }
+        }
+        return out.sorted { $0.score > $1.score }
+    }
+}
+
 /// Builds concise, structured per-step prompts for Qwen4 during live agent runs.
 enum AgentPromptBuilder {
     private static func wantsManualMouseControl(_ lower: String) -> Bool {
@@ -1823,7 +2205,7 @@ enum AgentPromptBuilder {
         }
         let goalLower = goal.lowercased()
         if goalLower.contains("copy") || goalLower.contains("paste") || goal.contains("انسخ") || goal.contains("الصق") {
-            lines.append("Copy/paste sequence: click source -> hotkey [\"command\",\"a\"] -> hotkey [\"command\",\"c\"] -> click target -> hotkey [\"command\",\"v\"].")
+            lines.append("Copy/paste: prefer {\"action\":\"copy_paste\",\"from_x\":X,\"from_y\":Y,\"to_x\":X2,\"to_y\":Y2} when both fields are visible; otherwise click source -> hotkey [\"command\",\"a\"] -> hotkey [\"command\",\"c\"] -> click target -> hotkey [\"command\",\"v\"].")
         }
         lines.append("Reply with ONE JSON object only (e.g. {\"action\":\"click\",\"x\":400,\"y\":350} or {\"action\":\"scroll\",\"direction\":\"down\",\"amount\":6} or {\"action\":\"done\",\"summary\":\"...\"}). If Goal is already done, return done.")
         return lines.joined(separator: "\n")
@@ -1928,6 +2310,11 @@ enum AgentExecutor {
             return "Updated overlay styling."
         case .askUser(let q): return q
         case .done(let summary): return summary
+        case .copyPaste(let fx, let fy, let tx, let ty, let srcLabel, let dstLabel, let srcText):
+            return try await executeCopyPaste(fromX: fx, fromY: fy, toX: tx, toY: ty,
+                                              sourceLabel: srcLabel, targetLabel: dstLabel,
+                                              sourceText: srcText, display: display,
+                                              overlay: overlay, speed: speed)
         case .click, .move, .drag, .type, .key, .hotkey, .scroll:
             try await postInput(action, display: display, overlay: overlay, speed: speed)
             return action.title
@@ -2188,6 +2575,9 @@ enum AgentExecutor {
                 targetPoint = try? area.point(x: x, y: y)
             case .drag(let fx, let fy, _, _):
                 targetPoint = try? area.point(x: fx, y: fy)
+            case .copyPaste(let fx, let fy, let tx, let ty, _, _, _):
+                if let fx, let fy { targetPoint = try? area.point(x: fx, y: fy) }
+                else if let tx, let ty { targetPoint = try? area.point(x: tx, y: ty) }
             default:
                 break
             }
@@ -2449,7 +2839,19 @@ enum AgentExecutor {
             let cursor = CGEvent(source: nil)?.location ?? CGPoint(x: area.usable.midX, y: area.usable.midY)
             overlay.showLiveCursor(display: display, quartzPoint: cursor, clicking: true,
                                    label: "Anees · \((mods + [key]).joined(separator: "+"))")
-            try sendKey(code, flags: flags)
+            _ = try validateForeground(display: display)
+            GlobalSafetyMonitor.shared.markSyntheticKeyboard()
+            guard let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(code), keyDown: true),
+                  let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(code), keyDown: false) else {
+                throw AgentIssue("Couldn’t create key event.")
+            }
+            down.flags = flags
+            up.flags = flags
+            down.post(tap: .cghidEventTap)
+            try await Task.sleep(for: .milliseconds(20))
+            GlobalSafetyMonitor.shared.markSyntheticKeyboard()
+            up.post(tap: .cghidEventTap)
+            try await Task.sleep(for: .milliseconds(45))
         case .scroll(let x, let y, let dy):
             let pt = try area.point(x: x, y: y)
             try await smoothMoveMouse(to: pt, source: source, display: display, overlay: overlay,
@@ -2471,6 +2873,154 @@ enum AgentExecutor {
                 if idx + 1 < ticks { try await Task.sleep(for: .milliseconds(max(12, speed.keyDelayMs + 10))) }
             }
         default: break
+        }
+    }
+
+    private static func inspectAXControl(at quartzPoint: CGPoint) -> (isSecure: Bool, isEditable: Bool, text: String?) {
+        guard AXIsProcessTrusted() else { return (false, true, nil) }
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.15)
+        var hitRef: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(system, Float(quartzPoint.x), Float(quartzPoint.y), &hitRef) == .success,
+              let el = hitRef else { return (false, true, nil) }
+        func str(_ key: String) -> String? {
+            var ref: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(el, key as CFString, &ref) == .success,
+                  let s = ref as? String else { return nil }
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        var protRef: CFTypeRef?
+        let isProtected = AXUIElementCopyAttributeValue(el, "AXProtectedContent" as CFString, &protRef) == .success && (protRef as? Bool) == true
+        let role = str(kAXRoleAttribute) ?? ""
+        let subrole = str(kAXSubroleAttribute) ?? ""
+        let isSecure = role == "AXSecureTextField" || subrole == "AXSecureTextField" || isProtected
+        if isSecure { return (true, false, nil) }
+        var settable = DarwinBoolean(false)
+        let selectedSettable = AXUIElementIsAttributeSettable(el, kAXSelectedTextAttribute as CFString, &settable) == .success && settable.boolValue
+        let isEditable = selectedSettable || ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role)
+        let text = str(kAXValueAttribute) ?? (isEditable ? nil : (str(kAXTitleAttribute) ?? str(kAXDescriptionAttribute)))
+        return (false, isEditable, text)
+    }
+
+    private static func executeCopyPaste(fromX: Int?, fromY: Int?, toX: Int?, toY: Int?,
+                                         sourceLabel: String?, targetLabel: String?, sourceText: String?,
+                                         display: CGDirectDisplayID, overlay: DesktopOverlay,
+                                         speed: CopilotActionSpeed) async throws -> String {
+        let action = AgentAction.copyPaste(fromX: fromX, fromY: fromY, toX: toX, toY: toY,
+                                           sourceLabel: sourceLabel, targetLabel: targetLabel, sourceText: sourceText)
+        try await ensureTargetForeground(display: display, action: action)
+        let (_, area) = try validateForeground(display: display)
+        guard let source = CGEventSource(stateID: .hidSystemState) else {
+            throw AgentIssue("Couldn’t create input event source.")
+        }
+        source.localEventsSuppressionInterval = 0
+
+        func postClick(at pt: CGPoint, clicks: Int = 1, label: String) async throws {
+            try await smoothMoveMouse(to: pt, source: source, display: display, overlay: overlay,
+                                      label: label, speed: speed)
+            try await Task.sleep(for: .milliseconds(speed.clickSettleMs))
+            for count in 1...clicks {
+                _ = try validateForeground(display: display)
+                GlobalSafetyMonitor.shared.markSyntheticMouse(at: pt)
+                guard let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
+                      let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) else {
+                    throw AgentIssue("Couldn’t create mouse click.")
+                }
+                down.setIntegerValueField(.mouseEventClickState, value: Int64(count))
+                up.setIntegerValueField(.mouseEventClickState, value: Int64(count))
+                overlay.showLiveCursor(display: display, quartzPoint: pt, clicking: true, label: label)
+                down.post(tap: .cghidEventTap)
+                try await Task.sleep(for: .milliseconds(speed.clickHoldMs))
+                up.post(tap: .cghidEventTap)
+                if count < clicks { try await Task.sleep(for: .milliseconds(max(25, speed.clickSettleMs))) }
+            }
+            overlay.showLiveCursor(display: display, quartzPoint: pt, clicking: false, label: label)
+        }
+
+        func postCmd(_ keyCode: Int, label: String) async throws {
+            _ = try validateForeground(display: display)
+            let cursor = CGEvent(source: nil)?.location ?? CGPoint(x: area.usable.midX, y: area.usable.midY)
+            overlay.showLiveCursor(display: display, quartzPoint: cursor, clicking: true, label: label)
+            GlobalSafetyMonitor.shared.markSyntheticKeyboard()
+            guard let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(keyCode), keyDown: true),
+                  let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(keyCode), keyDown: false) else {
+                throw AgentIssue("Couldn’t create shortcut event.")
+            }
+            down.flags = .maskCommand
+            up.flags = .maskCommand
+            down.post(tap: .cghidEventTap)
+            try await Task.sleep(for: .milliseconds(22))
+            GlobalSafetyMonitor.shared.markSyntheticKeyboard()
+            up.post(tap: .cghidEventTap)
+            try await Task.sleep(for: .milliseconds(60))
+        }
+
+        // 1. Copy phase
+        if let fx = fromX, let fy = fromY {
+            let srcPt = try area.point(x: fx, y: fy)
+            let axInfo = inspectAXControl(at: srcPt)
+            if axInfo.isSecure {
+                throw AgentIssue("Paused: secure password field is active.")
+            }
+            let nonSecureText = (sourceText?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? axInfo.text
+
+            if !axInfo.isEditable, let direct = nonSecureText {
+                // Non-editable source (e.g. Outlook "From" popup/menu or static value):
+                // point to it visibly without clicking open a dropdown menu, then copy its value.
+                try await smoothMoveMouse(to: srcPt, source: source, display: display, overlay: overlay,
+                                          label: "Anees · Reading source", speed: speed)
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(direct, forType: .string)
+                try await Task.sleep(for: .milliseconds(40))
+            } else {
+                try await postClick(at: srcPt, clicks: 1, label: "Anees · Selecting source")
+                try await Task.sleep(for: .milliseconds(max(80, speed.clickSettleMs)))
+                let beforeCount = NSPasteboard.general.changeCount
+                try await postCmd(kVK_ANSI_A, label: "Anees · Select All")
+                try await postCmd(kVK_ANSI_C, label: "Anees · Copying")
+                try await Task.sleep(for: .milliseconds(70))
+                var copied = NSPasteboard.general.changeCount != beforeCount
+                if !copied {
+                    // Fallback: triple-click to select field text, then copy again.
+                    try await postClick(at: srcPt, clicks: 3, label: "Anees · Selecting text")
+                    try await Task.sleep(for: .milliseconds(60))
+                    try await postCmd(kVK_ANSI_C, label: "Anees · Copying")
+                    try await Task.sleep(for: .milliseconds(70))
+                    copied = NSPasteboard.general.changeCount != beforeCount
+                }
+                if !copied {
+                    if let fallback = nonSecureText {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(fallback, forType: .string)
+                    } else {
+                        throw AgentIssue("Couldn’t copy text from \(sourceLabel ?? "the source field").")
+                    }
+                }
+            }
+        }
+
+        // 2. Paste phase
+        if let tx = toX, let ty = toY {
+            let dstPt = try area.point(x: tx, y: ty)
+            let axInfo = inspectAXControl(at: dstPt)
+            if axInfo.isSecure {
+                throw AgentIssue("Paused: secure password field is active.")
+            }
+            try await postClick(at: dstPt, clicks: 1, label: "Anees · Focusing target")
+            try await Task.sleep(for: .milliseconds(max(100, speed.clickSettleMs)))
+            try await postCmd(kVK_ANSI_V, label: "Anees · Pasting")
+            try await Task.sleep(for: .milliseconds(60))
+        }
+
+        let srcDesc = sourceLabel ?? "source field"
+        let dstDesc = targetLabel ?? "target field"
+        if fromX != nil && toX != nil {
+            return "Copied from \(srcDesc) and pasted into \(dstDesc)."
+        } else if fromX != nil {
+            return "Copied text from \(srcDesc)."
+        } else {
+            return "Pasted into \(dstDesc)."
         }
     }
 

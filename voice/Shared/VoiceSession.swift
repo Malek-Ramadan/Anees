@@ -852,6 +852,18 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     metrics.axMs += axMs
                     if instantStep != nil { metrics.route = "ax_click" }
                 }
+                // Instant local Accessibility copy/paste between named fields (e.g. "Copy the email in From text box and paste it in To").
+                if instantStep == nil, initialHistory.isEmpty, let copyIntent = CopyPasteIntent.parse(goal), let frame = desk.newest {
+                    let axSpan = VoiceTelemetry.shared.begin("ax_copy_paste", turnId: metrics.turnId)
+                    let labels = await desk.labels(for: frame)
+                    instantLabels = labels
+                    guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
+                    instantStep = DesktopCopyPasteResolver.resolve(copyIntent, labels: labels)
+                    let axMs = VoiceTelemetry.shared.end(axSpan, status: instantStep != nil ? "hit" : "miss",
+                                                         meta: ["labels": "\(labels.count)"])
+                    metrics.axMs += axMs
+                    if instantStep != nil { metrics.route = "ax_copy_paste" }
+                }
                 if let instant = instantStep {
                     let instantStepStart = ContinuousClock.now
                     metrics.steps = 1
@@ -1068,9 +1080,9 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                                   update: onChunk, done: onDone)
                             }
                         } else if let evidence, desk.visual, let runAgent = provider.generateLiveAgent ?? provider.generateLive {
-                            runAgent(prompt, self.selection, self.mode, evidence.frame.stamp, evidence.compactText, onChunk, onDone)
+                            runAgent(prompt, self.selection, self.mode, evidence.frame.stamp, evidence.compactText(for: goal), onChunk, onDone)
                         } else {
-                            let body = "\(evidence?.compactText ?? "")\n\(prompt)"
+                            let body = "\(evidence?.compactText(for: goal) ?? "")\n\(prompt)"
                             provider.generate(body, model: self.selection, mode: self.mode, prior: Data(),
                                               update: onChunk, done: onDone)
                         }
@@ -1377,7 +1389,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         self.overlay.clearHighlight()
                     }
                     switch step.action {
-                    case .drawDiagram, .drawShapes, .createSpreadsheet, .openFolder, .windowAction:
+                    case .drawDiagram, .drawShapes, .createSpreadsheet, .openFolder, .windowAction, .copyPaste:
                         logStepSummary()
                         self.recordAgentContext(goal: goal, outcome: result)
                         self.agentProgress = nil
@@ -1433,6 +1445,12 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     let historyDetail: String
                     if case .openURL(let url, _) = step.action {
                         historyDetail = "Step \(stepNum): \(step.action.title) (\(url.absoluteString.prefix(120))) -> \(result)"
+                    } else if case .click(let x, let y, _, _) = step.action,
+                              let nearest = evidence?.labels.min(by: {
+                                  hypot(Double($0.x - x), Double($0.y - y)) < hypot(Double($1.x - x), Double($1.y - y))
+                              }),
+                              hypot(Double(nearest.x - x), Double(nearest.y - y)) <= 40 {
+                        historyDetail = "Step \(stepNum): \(step.action.title) [\(nearest.text.prefix(32))] -> \(result)"
                     } else {
                         historyDetail = "Step \(stepNum): \(step.action.title) -> \(result)"
                     }

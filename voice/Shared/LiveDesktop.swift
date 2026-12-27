@@ -84,18 +84,29 @@ struct DesktopLabel {
     let rect: CGRect?
     /// Short semantic Accessibility role (e.g. "link", "button", "search", "field", "tab").
     let role: String?
+    /// Non-secure control value (e.g. text inside a field or selected popup item). Never populated for password/protected fields.
+    let value: String?
+    /// True when this element currently holds keyboard focus.
+    let isFocused: Bool
+    /// True for editable text fields, text areas, combo boxes, and search inputs.
+    let isEditable: Bool
 
-    init(text: String, x: Int, y: Int, rect: CGRect? = nil, role: String? = nil) {
+    init(text: String, x: Int, y: Int, rect: CGRect? = nil, role: String? = nil,
+         value: String? = nil, isFocused: Bool = false, isEditable: Bool = false) {
         self.text = text
         self.x = x
         self.y = y
         self.rect = rect
         self.role = role
+        self.value = value
+        self.isFocused = isFocused
+        self.isEditable = isEditable
     }
 
     var rolePriority: Int {
         switch role {
-        case "search", "field", "link", "button": return 3
+        case "search", "field": return 4
+        case "link", "button": return 3
         case "tab", "menu", "toggle", "item", "cell": return 2
         case "heading": return 1
         default: return 0
@@ -104,10 +115,19 @@ struct DesktopLabel {
 
     func formatted(maxTextLength: Int = 52) -> String {
         let trimmed = text.count > maxTextLength ? String(text.prefix(maxTextLength - 1)) + "…" : text
-        if let role, !role.isEmpty {
-            return "\(role) x=\(x) y=\(y): \(trimmed)"
+        let focusMark = isFocused ? "*" : ""
+        let valueSuffix: String
+        if let value, !value.isEmpty, value.localizedCaseInsensitiveCompare(text) != .orderedSame {
+            let maxVal = 42
+            let trimmedVal = value.count > maxVal ? String(value.prefix(maxVal - 1)) + "…" : value
+            valueSuffix = " = \(trimmedVal)"
+        } else {
+            valueSuffix = ""
         }
-        return "x=\(x) y=\(y): \(trimmed)"
+        if let role, !role.isEmpty {
+            return "\(role)\(focusMark) x=\(x) y=\(y): \(trimmed)\(valueSuffix)"
+        }
+        return "x=\(x) y=\(y): \(trimmed)\(valueSuffix)"
     }
 }
 
@@ -155,7 +175,7 @@ enum DesktopAccessibility {
         )
     }
 
-    static func read(target: SnapshotTarget, maxNodes: Int = 500, maxLabels: Int = 70, budgetMs: Double = 55.0) -> [DesktopLabel] {
+    static func read(target: SnapshotTarget, maxNodes: Int = 900, maxLabels: Int = 140, budgetMs: Double = 110.0) -> [DesktopLabel] {
         guard AXIsProcessTrusted() else { return [] }
         let appEl = AXUIElementCreateApplication(target.pid)
         AXUIElementSetMessagingTimeout(appEl, 0.04)
@@ -168,17 +188,27 @@ enum DesktopAccessibility {
         var raw: [DesktopLabel] = []
         var visited = 0
 
-        // Capture focused element first so the model knows what currently holds focus.
-        if let focused = elementAttr(appEl, kAXFocusedUIElementAttribute),
-           let label = extractLabel(from: focused, displayBounds: bounds, allowChildTextPeek: true) {
-            raw.append(label)
-        }
-
         // Find the active window on the target display.
         let rootWindow = activeWindow(of: appEl, displayBounds: bounds) ?? appEl
 
+        // Capture focused element first (plus its immediate form container siblings)
+        // so compose/form fields are never starved by large sidebars or toolbars.
+        var queue: [(AXUIElement, Int)] = []
+        if let focused = elementAttr(appEl, kAXFocusedUIElementAttribute) {
+            if let label = extractLabel(from: focused, displayBounds: bounds, allowChildTextPeek: true, isFocused: true) {
+                raw.append(label)
+            }
+            if let parent = elementAttr(focused, kAXParentAttribute), !CFEqual(parent, rootWindow), !CFEqual(parent, appEl) {
+                if let grandParent = elementAttr(parent, kAXParentAttribute), !CFEqual(grandParent, rootWindow), !CFEqual(grandParent, appEl) {
+                    queue.append((grandParent, 1))
+                } else {
+                    queue.append((parent, 1))
+                }
+            }
+        }
+        queue.append((rootWindow, 0))
+
         // Two-pass bounded walk: explore the window shallowly and prioritize AXWebArea content.
-        var queue: [(AXUIElement, Int)] = [(rootWindow, 0)]
         var webAreas: [AXUIElement] = []
         var head = 0
 
@@ -212,14 +242,15 @@ enum DesktopAccessibility {
 
                 guard depth < maxDepth else { continue }
                 let children = visibleOrAllChildren(of: el)
-                for child in children.prefix(64) {
+                let childCap = (role == "AXTable" || role == "AXOutline" || role == "AXList") ? 16 : 64
+                for child in children.prefix(childCap) {
                     queue.append((child, depth + 1))
                 }
             }
         }
 
         // Walk native chrome/window first (keeping budget reserve if a WebArea is present).
-        stepQueue(maxDepth: 12)
+        stepQueue(maxDepth: 14)
 
         // Now walk any discovered AXWebArea(s) deeply for webpage links, videos, buttons, search bars.
         if !webAreas.isEmpty, visited < maxNodes, raw.count < maxLabels, ContinuousClock.now < deadline {
@@ -247,13 +278,59 @@ enum DesktopAccessibility {
 
                 guard depth < 20 else { continue }
                 let children = visibleOrAllChildren(of: el)
-                for child in children.prefix(80) {
+                let childCap = (role == "AXTable" || role == "AXOutline" || role == "AXList") ? 20 : 80
+                for child in children.prefix(childCap) {
                     webQueue.append((child, depth + 1))
                 }
             }
         }
 
-        return deduplicateAndSort(raw)
+        return deduplicateAndSort(associateRowLabels(raw))
+    }
+
+    /// Pairs unlabeled/value-only text fields and popup controls with an adjacent
+    /// left-hand row label on the same horizontal band (e.g. Outlook's "From" +
+    /// email dropdown, or "To" button + empty text box).
+    static func associateRowLabels(_ labels: [DesktopLabel]) -> [DesktopLabel] {
+        let rowHeaders = labels.filter { item in
+            let r = item.role ?? ""
+            guard r == "text" || r == "button" || r == "heading" else { return false }
+            let clean = cleanText(item.text)
+            return !clean.isEmpty && clean.count <= 32 && !clean.contains("@")
+        }
+        return labels.map { item in
+            let clean = cleanText(item.text)
+            let role = item.role ?? ""
+            let needsFieldName = (role == "field" || role == "search") &&
+                (clean.isEmpty || (item.value != nil && clean.localizedCaseInsensitiveCompare(item.value!) == .orderedSame))
+            let needsMenuName = role == "menu" && !clean.isEmpty &&
+                (clean.contains("@") || (item.value == nil && clean.count > 12))
+            if needsFieldName || needsMenuName {
+                let leftCandidate = rowHeaders
+                    .filter { hdr in
+                        abs(hdr.y - item.y) <= 24 && hdr.x < item.x && (item.x - hdr.x) <= 280
+                    }
+                    .max { a, b in
+                        if a.x != b.x { return a.x < b.x }
+                        return abs(a.y - item.y) > abs(b.y - item.y)
+                    }
+                if let hdr = leftCandidate {
+                    let name = cleanText(hdr.text).trimmingCharacters(in: CharacterSet(charactersIn: ": \t"))
+                    if !name.isEmpty {
+                        let preservedValue = item.value ?? (clean.isEmpty ? nil : clean)
+                        return DesktopLabel(text: name, x: item.x, y: item.y, rect: item.rect,
+                                            role: item.role, value: preservedValue,
+                                            isFocused: item.isFocused, isEditable: item.isEditable)
+                    }
+                }
+            }
+            if clean.isEmpty && (role == "field" || role == "search") {
+                return DesktopLabel(text: "Text field", x: item.x, y: item.y, rect: item.rect,
+                                    role: item.role, value: item.value,
+                                    isFocused: item.isFocused, isEditable: item.isEditable)
+            }
+            return item
+        }
     }
 
     static func normalizeRect(_ frame: CGRect, in displayBounds: CGRect) -> (x: Int, y: Int, rect: CGRect)? {
@@ -287,12 +364,22 @@ enum DesktopAccessibility {
         for item in labels {
             let clean = cleanText(item.text)
             guard !clean.isEmpty else { continue }
+            let cleanVal = item.value.map { cleanText($0) }.flatMap { $0.isEmpty ? nil : $0 }
             let key = DedupKey(text: clean.lowercased(), bx: item.x / 20, by: item.y / 20)
-            let candidate = DesktopLabel(text: clean, x: item.x, y: item.y, rect: item.rect, role: item.role)
+            let candidate = DesktopLabel(text: clean, x: item.x, y: item.y, rect: item.rect,
+                                         role: item.role, value: cleanVal,
+                                         isFocused: item.isFocused, isEditable: item.isEditable)
             if let existing = bestByKey[key] {
-                if candidate.rolePriority > existing.rolePriority {
-                    bestByKey[key] = candidate
-                }
+                let mergedFocus = existing.isFocused || candidate.isFocused
+                let mergedEditable = existing.isEditable || candidate.isEditable
+                let winner = candidate.rolePriority > existing.rolePriority ? candidate : existing
+                let loser = candidate.rolePriority > existing.rolePriority ? existing : candidate
+                bestByKey[key] = DesktopLabel(
+                    text: winner.text, x: winner.x, y: winner.y,
+                    rect: winner.rect ?? loser.rect, role: winner.role ?? loser.role,
+                    value: winner.value ?? loser.value,
+                    isFocused: mergedFocus, isEditable: mergedEditable
+                )
             } else {
                 bestByKey[key] = candidate
             }
@@ -306,20 +393,57 @@ enum DesktopAccessibility {
         }
     }
 
-    static func formatCompact(_ labels: [DesktopLabel], maxItems: Int = 18, maxChars: Int = 440) -> String {
-        guard !labels.isEmpty else { return "UI: (use vision frame)" }
-        let interactive = labels.filter { $0.rolePriority >= 1 }
-        let plain = labels.filter { $0.rolePriority == 0 }
-        let selected: [DesktopLabel]
-        if interactive.count >= maxItems {
-            selected = Array(interactive.prefix(maxItems))
-        } else {
-            let combined = interactive + plain.prefix(maxItems - interactive.count)
-            selected = combined.sorted { a, b in
-                let bandA = a.y / 16
-                let bandB = b.y / 16
-                return bandA != bandB ? bandA < bandB : a.x < b.x
+    private static func goalTokens(from goal: String?) -> Set<String> {
+        guard let goal, !goal.isEmpty else { return [] }
+        let stop: Set<String> = [
+            "the", "and", "please", "okay", "ok", "now", "want", "you", "can", "could",
+            "click", "tap", "press", "type", "copy", "paste", "box", "text", "field",
+            "exists", "exist", "existed", "that", "this", "into", "with", "for", "it", "in", "on", "of", "a", "an"
+        ]
+        var tokens = Set<String>()
+        let lower = goal.lowercased()
+        for raw in lower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
+            let word = String(raw)
+            if word.count >= 2 && !stop.contains(word) {
+                tokens.insert(word)
             }
+        }
+        if tokens.contains("two") || (tokens.contains("from") && (lower.contains("into ") || lower.contains("in to"))) {
+            tokens.insert("to")
+        }
+        if tokens.contains("meal") { tokens.insert("mail") }
+        return tokens
+    }
+
+    static func formatCompact(_ labels: [DesktopLabel], goal: String? = nil, maxItems: Int = 28, maxChars: Int = 900) -> String {
+        guard !labels.isEmpty else { return "UI: (use vision frame)" }
+        let keywords = goalTokens(from: goal)
+        func score(_ item: DesktopLabel) -> Int {
+            var s = item.rolePriority * 10
+            if item.isFocused { s += 200 }
+            if item.role == "field" || item.role == "search" { s += 30 }
+            if !keywords.isEmpty {
+                let hayText = item.text.lowercased()
+                let hayVal = (item.value ?? "").lowercased()
+                let textWords = Set(hayText.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+                if !keywords.isDisjoint(with: textWords) {
+                    s += 120
+                } else if keywords.contains(where: { $0.count >= 3 && (hayText.contains($0) || hayVal.contains($0)) }) {
+                    s += 80
+                }
+            }
+            return s
+        }
+        let ranked = labels.enumerated().sorted { a, b in
+            let sa = score(a.element)
+            let sb = score(b.element)
+            if sa != sb { return sa > sb }
+            return a.offset < b.offset
+        }
+        let selected = ranked.prefix(maxItems).map(\.element).sorted { a, b in
+            let bandA = a.y / 16
+            let bandB = b.y / 16
+            return bandA != bandB ? bandA < bandB : a.x < b.x
         }
         var lines: [String] = []
         var totalChars = 0
@@ -392,7 +516,8 @@ enum DesktopAccessibility {
     }
 
     private static func extractLabel(from el: AXUIElement, role knownRole: String? = nil,
-                                     displayBounds: CGRect, allowChildTextPeek: Bool) -> DesktopLabel? {
+                                     displayBounds: CGRect, allowChildTextPeek: Bool,
+                                     isFocused: Bool = false) -> DesktopLabel? {
         let role = knownRole ?? stringAttr(el, kAXRoleAttribute) ?? ""
         let subrole = stringAttr(el, kAXSubroleAttribute)
         guard let tag = shortRole(role: role, subrole: subrole) else { return nil }
@@ -400,20 +525,45 @@ enum DesktopAccessibility {
               let norm = normalizeRect(frame, in: displayBounds) else { return nil }
 
         let isSecure = (subrole == "AXSecureTextField" || role == "AXSecureTextField")
-        var text = firstNonEmpty(
+        let isProtected = boolAttr(el, "AXProtectedContent") == true
+        let isFieldRole = (tag == "field" || tag == "search")
+        let editable = isFieldRole && !isSecure && !isProtected
+
+        let linkedTitle: String? = elementAttr(el, kAXTitleUIElementAttribute).flatMap { titleEl in
+            firstNonEmpty(
+                stringAttr(titleEl, kAXTitleAttribute),
+                stringAttr(titleEl, kAXValueAttribute),
+                stringAttr(titleEl, kAXDescriptionAttribute)
+            )
+        }
+        let rawValue: String? = (isSecure || isProtected) ? nil : stringAttr(el, kAXValueAttribute).map { cleanText($0) }.flatMap { $0.isEmpty ? nil : String($0.prefix(160)) }
+        var name = firstNonEmpty(
             stringAttr(el, kAXTitleAttribute),
             stringAttr(el, kAXDescriptionAttribute),
-            isSecure ? nil : stringAttr(el, kAXValueAttribute),
+            linkedTitle,
             stringAttr(el, kAXPlaceholderValueAttribute),
             stringAttr(el, kAXHelpAttribute)
         )
-        if text == nil && allowChildTextPeek && (tag == "link" || tag == "button" || tag == "tab" || tag == "heading" || tag == "cell") {
-            text = peekChildText(of: el, depth: 2)
+        if name == nil && allowChildTextPeek && (tag == "link" || tag == "button" || tag == "tab" || tag == "heading" || tag == "cell" || tag == "menu") {
+            name = peekChildText(of: el, depth: 2)
         }
-        guard let rawText = text else { return nil }
-        let cleaned = cleanText(rawText)
-        guard !cleaned.isEmpty else { return nil }
-        return DesktopLabel(text: String(cleaned.prefix(120)), x: norm.x, y: norm.y, rect: norm.rect, role: tag)
+
+        let displayText = name ?? rawValue
+        if let displayText {
+            let cleaned = cleanText(displayText)
+            if !cleaned.isEmpty {
+                let valForLabel: String? = (tag == "field" || tag == "search" || tag == "menu") ? rawValue : nil
+                return DesktopLabel(text: String(cleaned.prefix(120)), x: norm.x, y: norm.y,
+                                    rect: norm.rect, role: tag, value: valForLabel,
+                                    isFocused: isFocused, isEditable: editable)
+            }
+        }
+        // Keep visible non-secure empty fields so associateRowLabels can pair them with left-hand labels (e.g. "To").
+        if editable {
+            return DesktopLabel(text: "", x: norm.x, y: norm.y, rect: norm.rect, role: tag,
+                                value: nil, isFocused: isFocused, isEditable: true)
+        }
+        return nil
     }
 
     private static func peekChildText(of el: AXUIElement, depth: Int) -> String? {
@@ -458,6 +608,13 @@ enum DesktopAccessibility {
         guard AXUIElementCopyAttributeValue(el, key as CFString, &ref) == .success,
               let s = ref as? String, !s.isEmpty else { return nil }
         return s
+    }
+
+    private static func boolAttr(_ el: AXUIElement, _ key: String) -> Bool? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, key as CFString, &ref) == .success,
+              let b = ref as? Bool else { return nil }
+        return b
     }
 
     private static func elementAttr(_ el: AXUIElement, _ key: String) -> AXUIElement? {
@@ -519,6 +676,10 @@ struct DesktopEvidence {
 
     var compactText: String {
         DesktopAccessibility.formatCompact(labels)
+    }
+
+    func compactText(for goal: String) -> String {
+        DesktopAccessibility.formatCompact(labels, goal: goal)
     }
 }
 
