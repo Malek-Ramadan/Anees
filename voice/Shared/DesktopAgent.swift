@@ -1986,7 +1986,7 @@ enum DesktopCopyPasteResolver {
             // If this is a row header label ("From"), also inspect controls immediately to its right.
             if role == "text" || role == "button" || role == "heading" {
                 let rightNeighbors = labels.filter { other in
-                    abs(other.y - lbl.y) <= 24 && other.x > lbl.x && (other.x - lbl.x) <= 460 &&
+                    abs(other.y - lbl.y) <= 24 && other.x > lbl.x && (other.x - lbl.x) <= 720 &&
                     normalizeLabel(other.text) != fieldName
                 }
                 for neighbor in rightNeighbors {
@@ -2028,7 +2028,7 @@ enum DesktopCopyPasteResolver {
             if role == "text" || role == "button" || role == "heading" {
                 let rightFields = labels.filter { other in
                     (other.isEditable || other.role == "field" || other.role == "search") &&
-                    abs(other.y - lbl.y) <= 24 && other.x > lbl.x && (other.x - lbl.x) <= 460
+                    abs(other.y - lbl.y) <= 24 && other.x > lbl.x && (other.x - lbl.x) <= 720
                 }
                 for field in rightFields {
                     let proximityPenalty = min(20, (field.x - lbl.x) / 25)
@@ -2039,6 +2039,14 @@ enum DesktopCopyPasteResolver {
         }
         return out.sorted { $0.score > $1.score }
     }
+
+    /// Resolves a named editable field (e.g. "Subject", "To", "Search") to its best click coordinate.
+    static func resolveEditableField(named fieldName: String, in labels: [DesktopLabel]) -> (x: Int, y: Int, displayLabel: String)? {
+        guard let best = findTargetCandidates(named: fieldName.lowercased(), in: labels).first else { return nil }
+        return (best.x, best.y, best.displayLabel)
+    }
+}
+
 /// Agent-mode Accessibility click/double-click/right-click/move intent that handles
 /// natural conversational lead-ins and common Whisper homophones (e.g. "Double click and Blank Workbook").
 struct AgentClickIntent: Equatable {
@@ -2143,6 +2151,116 @@ struct AgentClickIntent: Equatable {
         let verb = button == .right ? "Right-clicking" : (clicks == 2 ? "Double-clicking" : "Clicking")
         return AgentStep(thought: "\(verb) “\(label)”",
                          action: .click(x: hit.x, y: hit.y, button: button, clicks: clicks))
+    }
+}
+
+/// Parsed field-targeted typing intent (e.g. "Okay, now write on the subject, Hello World"
+/// or "Type Hello World in the Subject field") resolved directly via Accessibility.
+struct WriteInFieldIntent: Equatable {
+    let fieldName: String
+    let text: String
+    let submit: Bool
+
+    static func parse(_ raw: String) -> WriteInFieldIntent? {
+        var cleaned = AgentFastPath.deduplicateRepeatedSentence(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, cleaned.count <= 320, !cleaned.contains(where: \.isNewline) else { return nil }
+        while let last = cleaned.last, [".", "!", "?", "؟", "،"].contains(last) { cleaned.removeLast() }
+        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Arabic: "اكتب <text> في [حقل] <field>"
+        if cleaned.unicodeScalars.contains(where: { (0x0600...0x06FF).contains($0.value) }) {
+            let pat = #"^(?:(?:يا\s+)?(?:أنيس|انيس)[،,\s]+)*(?:ممكن\s+)?(?:اكتب|أكتب|ادخل|أدخل)\s+(.+?)\s+(?:في|على|علي)\s+(?:حقل\s+|خانة\s+|خانه\s+|مربع\s+)?(.+)$"#
+            if let g = firstGroups(pat, in: cleaned), g.count == 2 {
+                let text = g[0].trimmingCharacters(in: CharacterSet(charactersIn: " \t\"'“”"))
+                let rawField = g[1].trimmingCharacters(in: CharacterSet(charactersIn: " \t\"'“”"))
+                let mappedField: String
+                switch rawField {
+                case "الموضوع": mappedField = "subject"
+                case "إلى", "الى": mappedField = "to"
+                case "البحث": mappedField = "search"
+                default: mappedField = rawField.lowercased()
+                }
+                if !mappedField.isEmpty, AgentStep.validAgentText(text) {
+                    return WriteInFieldIntent(fieldName: mappedField, text: text, submit: false)
+                }
+            }
+            return nil
+        }
+
+        let leadIn = #"(?i)^(?:(?:hey\s+anees|anees|okay|ok|now|so|just|well)[,\s]+)*(?:(?:please|police)[,\s]+)*(?:(?:i\s+(?:need|want|would\s+like)\s+(?:you\s+)?to|can\s+you|could\s+you|would\s+you|go\s+ahead\s+and)\s+)*(?:(?:please|police|just)\s+)*"#
+        if let r = cleaned.range(of: leadIn, options: .regularExpression), !r.isEmpty {
+            cleaned = String(cleaned[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !cleaned.isEmpty else { return nil }
+
+        var submit = false
+        if let r = cleaned.range(of: #"(?i)\s+(?:and\s+)?press\s+(?:enter|return)$"#, options: .regularExpression) {
+            submit = true
+            cleaned.removeSubrange(r)
+            cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        func cleanField(_ rawField: String) -> String? {
+            var f = rawField.trimmingCharacters(in: CharacterSet(charactersIn: " \t.,!?:;\"'“”")).lowercased()
+            f = f.replacingOccurrences(of: #"\btext\s*books?\b"#, with: "text box", options: .regularExpression)
+            if let r = f.range(of: #"\s+(?:text\s*box|field|box|input(?:\s+box|\s+field)?|area|bar|line)$"#, options: .regularExpression) {
+                f.removeSubrange(r)
+            }
+            f = f.trimmingCharacters(in: CharacterSet(charactersIn: " \t.,!?:;\"'“”"))
+            if f == "two" || f == "too" { f = "to" }
+            guard !f.isEmpty, f.count <= 40, !["it", "this", "that", "here", "there"].contains(f) else { return nil }
+            return f
+        }
+
+        func cleanText(_ rawText: String) -> String? {
+            let t = rawText.trimmingCharacters(in: CharacterSet(charactersIn: " \t\"'“”"))
+            guard !t.isEmpty, AgentStep.validAgentText(t) else { return nil }
+            return t
+        }
+
+        // Pattern 1: "write/type/enter/put on/in/into [the] <field>[,|:|that|saying] <text>"
+        // e.g. "write on the subject, Hello World" / "type in the search box: Swift"
+        let fieldFirstPat = #"(?i)^(?:write|type|enter|put|input)\s+(?:on|in|into|inside)\s+(?:the\s+)?([a-z0-9][a-z0-9\s\-]{0,36}?)(?:\s*(?:,|:)\s*|\s+(?:saying|that|text)\s+)(.+)$"#
+        if let g = firstGroups(fieldFirstPat, in: cleaned), g.count == 2,
+           let field = cleanField(g[0]), let text = cleanText(g[1]) {
+            return WriteInFieldIntent(fieldName: field, text: text, submit: submit)
+        }
+
+        // Pattern 2: "fill/set [the] <field> [field/box] with/to <text>"
+        let fillPat = #"(?i)^(?:fill|set)\s+(?:in\s+)?(?:the\s+)?(.+?)\s+(?:with|to|as)\s+(.+)$"#
+        if let g = firstGroups(fillPat, in: cleaned), g.count == 2,
+           let field = cleanField(g[0]), let text = cleanText(g[1]) {
+            return WriteInFieldIntent(fieldName: field, text: text, submit: submit)
+        }
+
+        // Pattern 3: "write/type/enter/put <text> in/into/on [the] <field> [field/box]"
+        let textFirstPat = #"(?i)^(?:write|type|enter|put|input)\s+(.+?)\s+(?:in|into|on|inside)\s+(?:the\s+)?([a-z0-9][a-z0-9\s\-]{0,36})$"#
+        if let g = firstGroups(textFirstPat, in: cleaned), g.count == 2,
+           let field = cleanField(g[1]), let text = cleanText(g[0]) {
+            return WriteInFieldIntent(fieldName: field, text: text, submit: submit)
+        }
+
+        return nil
+    }
+
+    func resolvePlan(in labels: [DesktopLabel]) -> [AgentStep]? {
+        guard let target = DesktopCopyPasteResolver.resolveEditableField(named: fieldName, in: labels) else { return nil }
+        return [
+            AgentStep(thought: "Focusing \(target.displayLabel) field",
+                      action: .click(x: target.x, y: target.y, button: .left, clicks: 1)),
+            AgentStep(thought: "Typing “\(text)” in \(target.displayLabel)",
+                      action: .type(text: text, submit: submit))
+        ]
+    }
+
+    private static func firstGroups(_ pattern: String, in text: String) -> [String]? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              match.numberOfRanges > 1 else { return nil }
+        return (1..<match.numberOfRanges).compactMap { idx in
+            guard let range = Range(match.range(at: idx), in: text) else { return nil }
+            return String(text[range])
+        }
     }
 }
 }
