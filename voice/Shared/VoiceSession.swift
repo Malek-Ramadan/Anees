@@ -941,8 +941,8 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     "speed": settings.actionSpeed.rawValue
                 ])
                 let preferOfflineDrawIO = AgentExecutor.findInstalledApp(named: "draw.io") != nil
-                let needsAccurateOCR = goal.unicodeScalars.contains { (0x0600...0x06FF).contains($0.value) }
                 let simpleOpenApp = AgentPromptBuilder.isSimpleOpenAppGoal(goal)
+                let singleClickGoal = AgentPromptBuilder.isSingleClickGoal(goal)
                 var openedURLHosts: Set<String> = []
                 var openedApps: Set<String> = []
                 var recentActionKeys: [String] = []
@@ -1311,6 +1311,18 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "ok",
                                                          turnId: metrics.turnId, step: stepNum,
                                                          meta: ["reason": "open_app_completed", "app": appName])
+                            self.recordAgentContext(goal: goal, outcome: result)
+                            self.agentProgress = nil
+                            self.pausedGoal = nil
+                            self.finishOutcome(.verified(result), turn: turn)
+                            return
+                        }
+                    case .click:
+                        if singleClickGoal {
+                            logStepSummary()
+                            VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "ok",
+                                                         turnId: metrics.turnId, step: stepNum,
+                                                         meta: ["reason": "click_completed"])
                             self.recordAgentContext(goal: goal, outcome: result)
                             self.agentProgress = nil
                             self.pausedGoal = nil

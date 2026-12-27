@@ -1655,6 +1655,22 @@ enum AgentPromptBuilder {
         return questionStarts.contains { lower.hasPrefix($0) }
     }
 
+    /// True for single-action click/select/play-item goals (e.g. "Click on the second video",
+    /// "Open the second search result") that are complete as soon as the target click executes,
+    /// avoiding a redundant second 15s model turn just to emit `done`.
+    static func isSingleClickGoal(_ goal: String) -> Bool {
+        var lower = goal.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r.,!?؟،؛")).lowercased()
+        let leadIns = #"^(?:(?:okay|ok|alright|hey|hi|please|now|so|um|uh|anees)[,\s]+)+"#
+        if let r = lower.range(of: leadIns, options: .regularExpression) {
+            lower = String(lower[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let multiStep = #"\b(and|then|after|before|search\s+(?:for|on|in|about)|find|type|write|enter|draw|create|make|scroll|fill|copy|paste|download)\b"#
+        if lower.range(of: multiStep, options: .regularExpression) != nil { return false }
+        if lower.contains(" ثم ") || lower.contains(" وابحث") || lower.contains(" و ") { return false }
+        let clickLead = #"^(?:click|tap|press|select|choose|play|run|watch|open\s+(?:the\s+)?(?:first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th|next|last|top)\b|open\s+(?:this|that)\s+(?:video|link|result|item|tab|post|article|email|message)\b)"#
+        return lower.range(of: clickLead, options: .regularExpression) != nil
+    }
+
     static func prompt(goal: String, frontApp: String, visibleApp: String? = nil, openApps: [String] = [],
                        recentContext: [String] = [], customInstructions: String = "",
                        step: Int, maxSteps: Int, history: [String],

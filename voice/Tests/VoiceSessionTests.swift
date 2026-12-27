@@ -1524,5 +1524,9 @@ extension VoiceSessionTests {
         // 5. Single-element array coordinates from Qwen4 IQ3 parse cleanly and single-click goals finish in 1 step.
         XCTAssertEqual(AgentStep.parse(#"{"action": "click", "x": [293], "y": [300]}"#)?.action,
                        .click(x: 293, y: 300, button: .left, clicks: 1))
+        XCTAssertTrue(AgentPromptBuilder.isSingleClickGoal("Click on the second video."))
+        XCTAssertTrue(AgentPromptBuilder.isSingleClickGoal("Open the second search result."))
+        XCTAssertFalse(AgentPromptBuilder.isSingleClickGoal("Open YouTube and play the second video"))
+    }
 }
 #endif
