@@ -193,6 +193,13 @@ struct SpeechStream {
             params.language=turn.language;
             params.audio_ctx=std::clamp(int((end-begin)/320+96),384,1500);
             params.temperature_inc=0;
+            if(turn.automatic){
+                if(strcmp(turn.language,"en")==0){
+                    params.initial_prompt="Open Finder, Desktop folder, Downloads, Chrome, Safari, YouTube, Outlook, New Mail, From text box, To text box, Excel, GitHub Desktop, minimize, maximize, scroll down, go back, copy and paste.";
+                }else if(strcmp(turn.language,"ar")==0){
+                    params.initial_prompt="افتح كروم، يوتيوب، فايندر، سطح المكتب، إكسل، أوتلوك، ابحث عن، صغر النافذة، كبر النافذة، ارجع، انسخ والصق.";
+                }
+            }
         }
         if(preview) params.max_tokens=64;
         params.new_segment_callback=Caption::append;
