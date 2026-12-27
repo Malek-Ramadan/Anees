@@ -944,12 +944,21 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 // Instant local Accessibility field-write resolution
                 // (e.g. "Okay, now write on the subject, Hello World" -> click Subject + type Hello World).
                 if instantPlan.isEmpty, initialHistory.isEmpty,
-                   let writeIntent = WriteInFieldIntent.parse(effectiveGoal), desk.newest != nil {
+                   let writeIntent = WriteInFieldIntent.parse(effectiveGoal), let frame = desk.newest {
                     let axSpan = VoiceTelemetry.shared.begin("ax_field_write", turnId: metrics.turnId)
                     let labels = await loadInstantLabels()
                     guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
                     if let resolvedPlan = writeIntent.resolvePlan(in: labels) {
                         instantPlan = resolvedPlan
+                    } else {
+                        let ocrLabels = await desk.ocrLabels(for: frame)
+                        guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
+                        if !ocrLabels.isEmpty {
+                            let merged = DesktopAccessibility.deduplicateAndSort(labels + ocrLabels)
+                            if let resolvedPlan = writeIntent.resolvePlan(in: merged) {
+                                instantPlan = resolvedPlan
+                            }
+                        }
                     }
                     let axMs = VoiceTelemetry.shared.end(axSpan, status: !instantPlan.isEmpty ? "hit" : "miss",
                                                          meta: ["labels": "\(labels.count)"])

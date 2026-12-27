@@ -2693,35 +2693,86 @@ struct WriteInFieldIntent: Equatable {
             return f
         }
 
-        func cleanText(_ rawText: String) -> String? {
-            let t = rawText.trimmingCharacters(in: CharacterSet(charactersIn: " \t\"'“”"))
+        func cleanText(_ rawText: String, isEmailField: Bool = false) -> String? {
+            var t = rawText.trimmingCharacters(in: CharacterSet(charactersIn: " \t\"'“”"))
+            if isEmailField, let normalizedEmail = Self.normalizeSpokenEmail(t) {
+                t = normalizedEmail
+            }
             guard !t.isEmpty, AgentStep.validAgentText(t) else { return nil }
             return t
+        }
+
+        let emailFields: Set<String> = ["to", "cc", "bcc", "email", "recipient", "from"]
+
+        // Pattern 0: Whisper often merges spoken "write in To, <email>" into "write into <email>"
+        // (e.g. "Okay now write into Ramadan at gmail.com" -> field "to", text "ramadan@gmail.com").
+        let intoEmailPat = #"(?i)^(?:write|type|enter|put|input)\s+(?:into|in\s+to)\s+(.+)$"#
+        if let g = firstGroups(intoEmailPat, in: cleaned), g.count == 1 {
+            let rawTarget = g[0].trimmingCharacters(in: CharacterSet(charactersIn: " \t\"'“”"))
+            if let email = Self.normalizeSpokenEmail(rawTarget), AgentStep.validAgentText(email) {
+                return WriteInFieldIntent(fieldName: "to", text: email, submit: submit)
+            }
         }
 
         // Pattern 1: "write/type/enter/put on/in/into [the] <field>[,|:|that|saying] <text>"
         // e.g. "write on the subject, Hello World" / "type in the search box: Swift"
         let fieldFirstPat = #"(?i)^(?:write|type|enter|put|input)\s+(?:on|in|into|inside)\s+(?:the\s+)?([a-z0-9][a-z0-9\s\-]{0,36}?)(?:\s*(?:,|:)\s*|\s+(?:saying|that|text)\s+)(.+)$"#
         if let g = firstGroups(fieldFirstPat, in: cleaned), g.count == 2,
-           let field = cleanField(g[0]), let text = cleanText(g[1]) {
+           let field = cleanField(g[0]),
+           let text = cleanText(g[1], isEmailField: emailFields.contains(field)) {
+            return WriteInFieldIntent(fieldName: field, text: text, submit: submit)
+        }
+
+        // Pattern 1b: Known common fields without comma/colon separator
+        // (e.g. "write in subject Hello World", "type in to ramadan at gmail.com").
+        let knownFieldPat = #"(?i)^(?:write|type|enter|put|input)\s+(?:on|in|into|inside)\s+(?:the\s+)?(to|cc|bcc|subject|body|message|search|title|name|email|recipient)(?:\s+(?:text\s*box|field|box|input|line|bar))?\s+(.+)$"#
+        if let g = firstGroups(knownFieldPat, in: cleaned), g.count == 2,
+           let field = cleanField(g[0]),
+           let text = cleanText(g[1], isEmailField: emailFields.contains(field)) {
             return WriteInFieldIntent(fieldName: field, text: text, submit: submit)
         }
 
         // Pattern 2: "fill/set [the] <field> [field/box] with/to <text>"
         let fillPat = #"(?i)^(?:fill|set)\s+(?:in\s+)?(?:the\s+)?(.+?)\s+(?:with|to|as)\s+(.+)$"#
         if let g = firstGroups(fillPat, in: cleaned), g.count == 2,
-           let field = cleanField(g[0]), let text = cleanText(g[1]) {
+           let field = cleanField(g[0]),
+           let text = cleanText(g[1], isEmailField: emailFields.contains(field)) {
             return WriteInFieldIntent(fieldName: field, text: text, submit: submit)
         }
 
         // Pattern 3: "write/type/enter/put <text> in/into/on [the] <field> [field/box]"
         let textFirstPat = #"(?i)^(?:write|type|enter|put|input)\s+(.+?)\s+(?:in|into|on|inside)\s+(?:the\s+)?([a-z0-9][a-z0-9\s\-]{0,36})$"#
         if let g = firstGroups(textFirstPat, in: cleaned), g.count == 2,
-           let field = cleanField(g[1]), let text = cleanText(g[0]) {
+           let field = cleanField(g[1]),
+           let text = cleanText(g[0], isEmailField: emailFields.contains(field)) {
             return WriteInFieldIntent(fieldName: field, text: text, submit: submit)
         }
 
         return nil
+    }
+
+    /// Normalizes a spoken or literal email address (e.g. "Ramadan at gmail.com" -> "ramadan@gmail.com",
+    /// "john dot doe at company dot com" -> "john.doe@company.com"). Returns nil if not an email.
+    static func normalizeSpokenEmail(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r.,!?:;\"'“”"))
+        guard !trimmed.isEmpty, trimmed.count <= 120 else { return nil }
+        if trimmed.range(of: #"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,10}$"#, options: .regularExpression) != nil {
+            return trimmed.lowercased()
+        }
+        let spokenPat = #"(?i)^([a-z0-9][a-z0-9._%+\-]*(?:\s+(?:dot|underscore|dash|hyphen)\s+[a-z0-9._%+\-]+)*)\s+at\s+([a-z0-9][a-z0-9.\-]*(?:(?:\s*\.\s*|\s+dot\s+)[a-z0-9\-]+)+)$"#
+        guard let groups = firstGroups(spokenPat, in: trimmed), groups.count == 2 else { return nil }
+        let local = groups[0].lowercased()
+            .replacingOccurrences(of: #"\s+dot\s+"#, with: ".", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+underscore\s+"#, with: "_", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+(?:dash|hyphen)\s+"#, with: "-", options: .regularExpression)
+        let domain = groups[1].lowercased()
+            .replacingOccurrences(of: #"\s+dot\s+"#, with: ".", options: .regularExpression)
+            .replacingOccurrences(of: #"\s*\.\s*"#, with: ".", options: .regularExpression)
+        let candidate = "\(local)@\(domain)"
+        guard candidate.range(of: #"^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,10}$"#, options: .regularExpression) != nil else {
+            return nil
+        }
+        return candidate
     }
 
     func resolvePlan(in labels: [DesktopLabel]) -> [AgentStep]? {
