@@ -969,6 +969,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 var openedApps: Set<String> = []
                 var recentActionKeys: [String] = []
                 var executionErrorCount = 0
+                var oscillationCount = 0
                 for stepNum in (history.count + 1)...maxSteps {
                     try Task.checkCancellation()
                     guard self.epoch == turn, self.desktop === desk, self.handsFree else { return }
@@ -1209,6 +1210,27 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         self.agentProgress = nil
                         self.pausedGoal = nil
                         self.finishOutcome(.verified(summary), turn: turn)
+                        return
+                    }
+                    // Detect ping-pong A -> B -> A click oscillations (e.g. clicking back and forth between two fields).
+                    if case .click = step.action, recentActionKeys.count >= 2,
+                       recentActionKeys[recentActionKeys.count - 2] == actionKey {
+                        oscillationCount += 1
+                        VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
+                                                     turnId: metrics.turnId, step: stepNum,
+                                                     meta: ["reason": "click_oscillation", "count": "\(oscillationCount)"])
+                        if oscillationCount == 1 && stepNum < maxSteps {
+                            history.append("Step \(stepNum): avoided repeating \(step.action.title) — you already clicked there. Use hotkey (e.g. command+a, command+c, command+v), type_text, or done instead.")
+                            self.pausedHistory = history
+                            continue
+                        }
+                        self.overlay.clearHighlight()
+                        self.overlay.clearLiveCursor()
+                        let summary = "Stopped alternating between the same clicks to avoid a loop."
+                        self.recordAgentContext(goal: goal, outcome: summary)
+                        self.agentProgress = nil
+                        self.pausedGoal = nil
+                        self.finishOutcome(.sentUnverified(summary), turn: turn)
                         return
                     }
 
