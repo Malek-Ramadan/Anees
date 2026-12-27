@@ -919,6 +919,7 @@ final class LiveDesktop: ObservableObject {
     private let stream = DesktopStream()
     private let sound = DesktopSound()
     private var latest: DesktopEvidence?
+    private var latestFrameSignature: UInt64?
     private var cachedAxLabels: (stamp: String, sig: UInt64, at: ContinuousClock.Instant, labels: [DesktopLabel])?
     private var cachedOcrLabels: (stamp: String, sig: UInt64, at: ContinuousClock.Instant, labels: [DesktopLabel])?
     var ocrFallbackOverride: ((DesktopFrame) -> [DesktopLabel])?
@@ -948,6 +949,7 @@ final class LiveDesktop: ObservableObject {
         running = true
         newest = frame
         latest = DesktopEvidence(frame: frame, labels: labels, processed: .now, audio: "")
+        latestFrameSignature = Self.frameSignature(frame.image)
         preview = frame.image
         liveFrameCount += 1
     }
@@ -1154,6 +1156,7 @@ final class LiveDesktop: ObservableObject {
         }
         lastProcessTimings = ProcessTimings(axMs: axMs, resizeMs: resizeMs, visionProjectMs: visionMs)
         latest = DesktopEvidence(frame: frame, labels: labels, processed: .now, audio: "")
+        latestFrameSignature = frameSig
         preview = frame.image
         projectionCount += 1
     }
@@ -1223,7 +1226,10 @@ final class LiveDesktop: ObservableObject {
         do {
             while processing && running { try await Task.sleep(for: .milliseconds(20)) }
             guard running, !Task.isCancelled else { throw CancellationError() }
-            let cacheHit = latest?.frame.stamp == frame.stamp && (latest?.processed.duration(to: .now) ?? .seconds(60)) <= .seconds(15)
+            let currentSig = Self.frameSignature(frame.image)
+            let cacheHit = latest != nil &&
+                (latest!.frame.stamp == frame.stamp || latestFrameSignature == currentSig) &&
+                latest!.processed.duration(to: .now) <= .seconds(12)
             if !cacheHit {
                 try await process(frame)
             } else {
@@ -1246,6 +1252,7 @@ final class LiveDesktop: ObservableObject {
 
     func invalidateProjection() {
         latest = nil
+        latestFrameSignature = nil
         reserved = false
     }
 
@@ -1259,6 +1266,7 @@ final class LiveDesktop: ObservableObject {
         sound.stop()
         newest = nil
         latest = nil
+        latestFrameSignature = nil
         cachedAxLabels = nil
         cachedOcrLabels = nil
         preview = nil
