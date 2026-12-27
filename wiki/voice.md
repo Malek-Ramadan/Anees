@@ -102,7 +102,7 @@ Start the HTTPS gateway in paired mode using a rebuilt Mac Anees executable. Cho
 
 ## Optional OpenAI text mode
 
-Configure the HTTPS gateway and choose OpenAI in Connect remote mode. Sending a message shares its text and recent cloud conversation with the gateway and the GPT-6.1 Terra Responses API. The Mac or qualified iPad can transcribe and speak locally. Screen sharing and action proposals are disabled in remote modes. The OpenAI key belongs on the gateway server. The app's gateway token stays in memory. API charges and provider retention rules apply. Live OpenAI audio and video are not enabled.
+Configure the HTTPS gateway and choose OpenAI in Connect remote mode. Sending a message shares its text and recent cloud conversation with the gateway and the GPT-6.1 Terra Responses API. The Mac or qualified iPad can transcribe and speak locally, including hands-free audio conversation without screen sharing or desktop actions. The OpenAI key belongs on the gateway server. The app's gateway token stays in memory. API charges and provider retention rules apply. Live OpenAI audio and video are not enabled.
 
 ## Optional Gemini API key mode
 

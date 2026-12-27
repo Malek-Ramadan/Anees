@@ -111,14 +111,18 @@ public struct VoiceView: View {
                 } else if session.busy { ProgressView().controlSize(.small) }
                 Text(activity).font(.subheadline)
                 Spacer()
-                if session.recorderAvailable && session.cloud == nil && !session.isDemo {
+                if session.recorderAvailable && !session.isDemo {
                     #if os(macOS)
                     Button {
-                        session.toggleHandsFree(allowOutlook: allowOutlook, shareDesktop: shareDesktop,
-                                                includeAudio: shareDesktop && systemAudio,
-                                                controls: shareDesktop && desktopControls,
-                                                agentMode: shareDesktop && desktopControls && agentMode,
-                                                agentAutoRun: shareDesktop && desktopControls && agentMode && agentAutoRun)
+                        if session.cloud != nil {
+                            session.toggleHandsFree()
+                        } else {
+                            session.toggleHandsFree(allowOutlook: allowOutlook, shareDesktop: shareDesktop,
+                                                    includeAudio: shareDesktop && systemAudio,
+                                                    controls: shareDesktop && desktopControls,
+                                                    agentMode: shareDesktop && desktopControls && agentMode,
+                                                    agentAutoRun: shareDesktop && desktopControls && agentMode && agentAutoRun)
+                        }
                     } label: {
                         Label(session.handsFree ? "Stop conversation" : "Start conversation",
                               systemImage: session.handsFree ? "stop.fill" : "mic.fill")
@@ -136,8 +140,19 @@ public struct VoiceView: View {
                     .disabled(session.isDemo)
             }
             #if os(macOS)
-            if session.recorderAvailable && session.cloud == nil && !session.isDemo {
-                if !session.handsFree {
+            if session.recorderAvailable && !session.isDemo {
+                if session.cloud != nil {
+                    if !session.handsFree {
+                        HStack {
+                            Picker("Speech", selection: $session.speechLanguage) {
+                                Text("English").tag("en")
+                                Text("Arabic").tag("ar")
+                                Text("Auto").tag("auto")
+                            }.frame(maxWidth: 190)
+                            Spacer()
+                        }.disabled(session.isEnded || session.busy)
+                    }
+                } else if !session.handsFree {
                     if !permissions.allGranted {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {

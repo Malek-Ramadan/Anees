@@ -354,16 +354,21 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                          controls: Bool = false, typedOnly: Bool = false,
                          agentMode: Bool = false, agentAutoRun: Bool = false) {
         if handsFree { stop(); return }
-        guard !isDemo, !isEnded, !busy, cloud == nil, recorderAvailable,
+        guard !isDemo, !isEnded, !busy, recorderAvailable,
               draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, screenText.isEmpty, screenImage == nil else {
             status = "Clear or send the draft and screen text before starting hands-free."
+            return
+        }
+        let remote = cloud != nil
+        if remote && (shareDesktop || allowOutlook || controls || typedOnly || agentMode) {
+            status = "Live desktop and Mac actions are unavailable in remote mode."
             return
         }
         if let error = reason(selection, mode) { status = error; return }
         draft = ""
         #if os(macOS)
         guard !typedOnly || (shareDesktop && provider != nil) else { return }
-        outlookAllowed = allowOutlook && !typedOnly
+        outlookAllowed = !remote && allowOutlook && !typedOnly
         #else
         guard !typedOnly else { return }
         #endif
@@ -372,11 +377,13 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
         microphoneEnabled = !typedOnly
         handsFree = true
         #if os(macOS)
-        provider?.warmModel?(selection, mode: mode)
-        if shareDesktop, let provider {
-            beginDesktop(provider, includeAudio: includeAudio, controls: controls,
-                         agentMode: controls && agentMode, agentAutoRun: controls && agentMode && agentAutoRun)
-            return
+        if !remote {
+            provider?.warmModel?(selection, mode: mode)
+            if shareDesktop, let provider {
+                beginDesktop(provider, includeAudio: includeAudio, controls: controls,
+                             agentMode: controls && agentMode, agentAutoRun: controls && agentMode && agentAutoRun)
+                return
+            }
         }
         #endif
         record()
@@ -388,6 +395,8 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
         if phase == .generating {
             if !messages.isEmpty { messages[messages.count - 1].interrupted = true }
             provider?.cancelGeneration()
+            cloudTask?.cancel()
+            cloudTask = nil
         }
         silence()
         phase = .idle
@@ -395,7 +404,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
     }
 
     private func listenAgain() {
-        if handsFree && microphoneEnabled && !busy && !isEnded && cloud == nil && approval == nil { record() }
+        if handsFree && microphoneEnabled && !busy && !isEnded && approval == nil { record() }
     }
 
     /// Manual recording returns editable text. The deliberately enabled
@@ -419,14 +428,14 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
         #endif
         caption = ""
         #if os(macOS)
-        provider?.warmModel?(selection, mode: mode)
+        if cloud == nil { provider?.warmModel?(selection, mode: mode) }
         if let microphone = audio as? VoiceAudio {
             microphone.language = speechLanguage
             microphone.onCaption = { [weak self] text in
                 guard let self, self.epoch == turn, self.phase == .listening || self.phase == .transcribing else { return }
                 let wasEmpty = self.caption.isEmpty
                 self.caption = text
-                if wasEmpty && !text.isEmpty {
+                if wasEmpty && !text.isEmpty && self.cloud == nil {
                     // Speculative preparation while user is still speaking: ramp FPS and pre-warm frame/OCR.
                     self.desktop?.prepareSpeculatively()
                     self.provider?.warmModel?(self.selection, mode: self.mode)
@@ -458,20 +467,22 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     self.status = "No speech detected. Try again."
                     return
                 }
-                if self.handsFree && self.cloud == nil && self.draft.isEmpty && self.screenText.isEmpty && self.screenImage == nil {
+                if self.handsFree && self.draft.isEmpty && self.screenText.isEmpty && self.screenImage == nil {
                     if SpokenCommand.parse(text) == .stopListening {
                         self.stop()
                         self.status = "Conversation stopped."
                         return
                     }
                     #if os(macOS)
-                    if let desk = self.desktop {
-                        self.routeDesktop(text, desk: desk, speech: true)
-                        return
-                    }
-                    if let action = VoiceAction.direct(text) {
-                        self.startDirectAction(action, request: text, fromSpeech: true)
-                        return
+                    if self.cloud == nil {
+                        if let desk = self.desktop {
+                            self.routeDesktop(text, desk: desk, speech: true)
+                            return
+                        }
+                        if let action = VoiceAction.direct(text) {
+                            self.startDirectAction(action, request: text, fromSpeech: true)
+                            return
+                        }
                     }
                     #endif
                     self.send(text)
