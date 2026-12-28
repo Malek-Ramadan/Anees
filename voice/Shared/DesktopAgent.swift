@@ -1433,6 +1433,7 @@ enum AgentAction: Equatable {
     case windowAction(operation: String, app: String?)
     case systemControl(category: String, operation: String, target: String?, value: String?)
     case systemQuery(topic: String)
+    case tileWindows(targets: [TileTarget], count: Int?, layout: TileLayoutMode, displayIndex: Int?, swapIndices: TileSwapPair?, restore: Bool)
     case openSystemSetting(pane: String, targetApp: String?, settingQuery: String?, desiredState: String?, autoClose: Bool)
     case drawDiagram(title: String, nodes: [DiagramNode], edges: [DiagramEdge], browser: String?)
     case drawShapes(title: String, shapes: [DiagramShape], edges: [DiagramEdge], target: String?)
@@ -1478,6 +1479,12 @@ enum AgentAction: Equatable {
             return extra.isEmpty ? "System \(category): \(operation)" : "System \(category): \(operation) (\(extra))"
         case .systemQuery(let topic):
             return "Check system \(topic)"
+        case .tileWindows(let targets, let count, _, _, let swap, let restore):
+            if restore { return "Restore previous window layout" }
+            if let swap { return "Swap pane \(swap.first) and pane \(swap.second)" }
+            let n = count ?? max(2, targets.count)
+            if targets.isEmpty { return "Split screen into \(n) sections" }
+            return "Tile \(targets.map(\.displayLabel).joined(separator: ", ")) (\(n) sections)"
         case .openSystemSetting(let pane, let targetApp, _, let desiredState, _):
             if let targetApp, !targetApp.isEmpty, let desiredState, !desiredState.isEmpty {
                 return "System Settings (\(pane)): \(targetApp) → \(desiredState)"
@@ -1568,6 +1575,7 @@ enum AgentAction: Equatable {
         case .windowAction(let op, _): return op
         case .systemControl: return "system_control"
         case .systemQuery: return "system_query"
+        case .tileWindows: return "tile_windows"
         case .openSystemSetting: return "open_system_setting"
         case .drawDiagram: return "draw_diagram"
         case .drawShapes: return "draw_shapes"
@@ -1933,6 +1941,7 @@ struct AgentStep: Equatable {
         case "select_tool", "pick_tool", "use_tool", "choose_tool": rawKind = "select_tool"
         case "system_control", "sys_control", "set_system", "system": rawKind = "system_control"
         case "system_query", "system_status", "get_system_status", "query_system": rawKind = "system_query"
+        case "tile_windows", "split_screen", "tile_screen", "arrange_windows", "split_windows": rawKind = "tile_windows"
         case "open_system_setting", "system_setting", "system_settings", "open_setting", "configure_setting": rawKind = "open_system_setting"
         case "open": rawKind = object["url"] != nil ? "open_url" : "open_app"
         default: rawKind = rawAction
@@ -2431,6 +2440,57 @@ struct AgentStep: Equatable {
         case "system_query":
             let topic = ((object["topic"] as? String) ?? (object["category"] as? String) ?? (object["query"] as? String) ?? "overview").trimmingCharacters(in: .whitespacesAndNewlines)
             action = .systemQuery(topic: topic.isEmpty ? "overview" : String(topic.prefix(48)))
+        case "tile_windows":
+            let restore = boolVal("restore") || boolVal("undo")
+            var swapPair: TileSwapPair? = nil
+            if let swapArr = object["swap"] as? [Any], swapArr.count == 2,
+               let a = parseScalarInt(swapArr[0]), let b = parseScalarInt(swapArr[1]), a >= 1, b >= 1 {
+                swapPair = TileSwapPair(first: a, second: b)
+            }
+            var parsedTargets: [TileTarget] = []
+            if let rawTargets = object["targets"] as? [Any] {
+                for item in rawTargets.prefix(16) {
+                    if let s = item as? String {
+                        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if t.lowercased().hasPrefix("folder:") {
+                            let f = String(t.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !f.isEmpty { parsedTargets.append(.folder(f)) }
+                        } else if t.lowercased().hasPrefix("app:") {
+                            let a = String(t.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !a.isEmpty { parsedTargets.append(.app(a)) }
+                        } else if !t.isEmpty {
+                            let low = t.lowercased()
+                            if ["desktop", "downloads", "documents", "applications", "pictures", "movies", "music", "home"].contains(low) {
+                                parsedTargets.append(.folder(t))
+                            } else {
+                                parsedTargets.append(.app(t))
+                            }
+                        }
+                    } else if let dict = item as? [String: Any] {
+                        let kind = (dict["kind"] as? String ?? dict["type"] as? String ?? "app").lowercased()
+                        if let name = (dict["name"] as? String ?? dict["folder"] as? String ?? dict["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !name.isEmpty {
+                            parsedTargets.append(kind == "folder" ? .folder(name) : .app(name))
+                        }
+                    }
+                }
+            }
+            if let rawFolders = object["folders"] as? [String] {
+                for f in rawFolders.prefix(16) {
+                    let clean = f.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty { parsedTargets.append(.folder(clean)) }
+                }
+            }
+            if let rawApps = object["apps"] as? [String] {
+                for a in rawApps.prefix(16) {
+                    let clean = a.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty { parsedTargets.append(.app(clean)) }
+                }
+            }
+            let count = intVal("count") ?? intVal("sections") ?? intVal("panes")
+            let layout = TileLayoutMode.parse(object["layout"] as? String)
+            let displayIdx = intVal("display") ?? intVal("display_index") ?? intVal("monitor")
+            action = .tileWindows(targets: parsedTargets, count: count, layout: layout, displayIndex: displayIdx, swapIndices: swapPair, restore: restore)
         case "open_system_setting":
             let pane = ((object["pane"] as? String) ?? (object["category"] as? String) ?? (object["setting"] as? String) ?? "general").trimmingCharacters(in: .whitespacesAndNewlines)
             let targetApp = ((object["target_app"] as? String) ?? (object["app"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2716,6 +2776,7 @@ enum AgentFastPath {
         if norm == "اقفل النافذه" || norm == "اغلق النافذه" || norm == "اقفل الشباك" || norm == "اقفلها" || norm == "اغلقها" {
             return AgentStep(thought: "Closing active window", action: .windowAction(operation: "close_window", app: nil))
         }
+        if let tileStep = TileWindowsIntent.parse(text) { return tileStep }
         if let sysSettingsStep = SystemSettingsIntent.parse(text) { return sysSettingsStep }
         if let sysControlStep = SystemControlIntent.parse(text) { return sysControlStep }
         let arabicClosePat = #"^(?:اقفل|اغلق|قفل)\s+(?:تطبيق\s+|برنامج\s+|نافذه\s+)?(.+)$"#
@@ -3010,7 +3071,10 @@ enum AgentFastPath {
             )
         }
 
-        // 0b. Natural scroll, navigation, window-control, and Finder folder fast-paths
+        // 0b. Natural scroll, navigation, window-control, system control, tiling, and Finder folder fast-paths
+        if let tileStep = TileWindowsIntent.parse(text) {
+            return tileStep
+        }
         if let sysSettingsStep = SystemSettingsIntent.parse(text) {
             return sysSettingsStep
         }
@@ -4898,6 +4962,12 @@ enum AgentPromptBuilder {
         return ["سطوع", "إضاءة", "اضاءة", "الصوت", "الوضع الداكن", "البطارية", "واي فاي", "بلوتوث", "إشعارات", "اشعارات", "إعدادات", "اعدادات", "الشاشة"].contains { goal.contains($0) }
     }
 
+    static func isWindowTilingGoal(_ goal: String) -> Bool {
+        let lower = goal.lowercased()
+        let cues = #"\b(?:split\s+(?:the\s+)?screen|split\s+into|tile\s+(?:the\s+)?(?:windows?|screen|apps?|folders?)|divide\s+(?:the\s+)?screen|swap\s+(?:window|pane|section)|undo\s+(?:screen\s+)?split|restore\s+(?:window\s+)?layout|side\s+by\s+side)\b"#
+        if lower.range(of: cues, options: .regularExpression) != nil { return true }
+        return ["اقسم الشاشة", "قسم الشاشة", "رتب النوافذ", "رجع النوافذ", "بدل النافذة"].contains { goal.contains($0) }
+    }
 
     static func prompt(goal: String, frontApp: String, visibleApp: String? = nil, openApps: [String] = [],
                        recentContext: [String] = [], customInstructions: String = "",
@@ -4997,6 +5067,9 @@ enum AgentPromptBuilder {
         } else if isEraseOrClear {
             lines.append("To undo or clear typed text/selection, prefer {\"action\":\"hotkey\",\"keys\":[\"command\",\"z\"]} or batch {\"steps\":[{\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]},{\"action\":\"key\",\"key\":\"backspace\"},{\"action\":\"done\",\"summary\":\"Cleared.\"}]} (use key delete in Excel; never key:command).")
         }
+        if isWindowTilingGoal(goal) && noRealStepYet {
+            lines.append("Window/folder tiling: prefer {\"action\":\"tile_windows\",\"targets\":[\"Safari\",\"Downloads\"],\"count\":4,\"layout\":\"auto\"} (layout: auto|grid|columns|rows|main_left|main_right; supports any count 2..12, folders open in separate Finder windows, or {\"action\":\"tile_windows\",\"restore\":true} to undo).")
+        } else if isSystemControlGoal(goal) && noRealStepYet {
             lines.append("macOS settings priority: (1) Native {\"action\":\"system_control\",\"category\":\"brightness|volume|appearance|wifi|bluetooth|focus|power|dock|stage_manager|finder|keyboard|trackpad|media|printers|time_machine\",\"operation\":\"...\",\"value\":\"...\"} or {\"action\":\"system_query\",\"topic\":\"overview|battery|brightness|volume|wifi|bluetooth|storage|displays|windows\"}. (2) UI-only settings (e.g. per-app notifications, privacy panes): {\"action\":\"open_system_setting\",\"pane\":\"notifications|displays|sound|bluetooth|focus|privacy_security|...\",\"target_app\":\"Slack\",\"query\":\"Allow notifications\",\"state\":\"off\"}. Never bypass Touch ID/password dialogs — emit ask_user instead.")
         }
         lines.append("Return ONE JSON object only (single action or short steps batch; never bundle done after scroll/wait/drag).")
@@ -5098,6 +5171,8 @@ enum AgentExecutor {
         case .systemQuery(let topic):
             return try await MacSystemController.executeQuery(topic: topic, display: display)
         case .tileWindows(let targets, let count, let layout, let displayIndex, let swapIndices, let restore):
+            return try await MacWindowTiler.execute(targets: targets, count: count, layout: layout, displayIndex: displayIndex, swapIndices: swapIndices, restore: restore, defaultDisplay: display)
+        case .openSystemSetting(let pane, let targetApp, let settingQuery, let desiredState, let autoClose):
             return try await MacSystemSettingsNavigator.openAndNavigate(pane: pane, targetApp: targetApp, settingQuery: settingQuery, desiredState: desiredState, autoClose: autoClose)
         case .drawDiagram(let title, let nodes, let edges, let browser):
             return try await openDrawIO(title: title, nodes: nodes, edges: edges, shapes: [], target: browser)
