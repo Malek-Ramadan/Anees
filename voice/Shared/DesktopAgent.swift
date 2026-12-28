@@ -3341,6 +3341,9 @@ enum AgentPromptBuilder {
             return lines.joined(separator: "\n")
         }
         let goalLower = goal.lowercased()
+        if goalLower.contains("go back") || goalLower.contains("navigate back") {
+            lines.append("To go back in a browser or Finder, prefer {\"action\":\"hotkey\",\"keys\":[\"command\",\"[\"]} instead of clicking tiny back buttons.")
+        }
         if goalLower.contains("copy") || goalLower.contains("paste") || goal.contains("انسخ") || goal.contains("الصق") {
             lines.append("Copy/paste: prefer {\"action\":\"copy_paste\",\"from_x\":X,\"from_y\":Y,\"to_x\":X2,\"to_y\":Y2} when both fields are visible; otherwise batch {\"steps\":[click source, hotkey [\"command\",\"a\"], hotkey [\"command\",\"c\"], click target, hotkey [\"command\",\"v\"], done]}.")
         }
