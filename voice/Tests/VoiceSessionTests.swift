@@ -1808,11 +1808,7 @@ extension VoiceSessionTests {
 
         // 5. DocumentClearPlan handles "Okay, now remove the table again." in Excel cleanly
         let clearExcel = try XCTUnwrap(DocumentClearPlan.parse("Okay, now remove the table again.", frontApp: "Microsoft Excel"))
-        XCTAssertEqual(clearExcel.map(\.action), [
-            .hotkey(modifiers: ["command"], key: "a"),
-            .hotkey(modifiers: ["command"], key: "a"),
-            .key(name: "delete")
-        ])
+        XCTAssertEqual(clearExcel.map(\.action), [.clearSpreadsheet])
 
         // 6. Speech hallucination guard & context isolation
         XCTAssertTrue(AgentPromptBuilder.isLikelySpeechHallucination(
@@ -3911,6 +3907,89 @@ extension VoiceSessionTests {
         XCTAssertTrue(AgentStep.blockedBundleIDs.contains("com.apple.Passwords"))
         XCTAssertTrue(AgentStep.blockedBundleIDs.contains("com.apple.keychainaccess"))
         XCTAssertTrue(AgentStep.blockedBundleIDs.contains("com.apple.SecurityAgent"))
+    }
+
+    func testExcelTableClearAndBlankWorkbookPlans() throws {
+        // 1. All natural phrasings from real voice sessions hit DocumentClearPlan -> atomic .clearSpreadsheet in Excel
+        let excelClearPhrases = [
+            "Remove the table on the screen.",
+            "Delete the table.",
+            "No, I need you to delete the table on the workbook.",
+            "Okay, now remove the table again.",
+            "Please clear the entire table in this workbook.",
+            "Actually, remove the existing table from the sheet.",
+            "I asked you to remove the table on the workbook.",
+            "Clear the workbook.",
+            "Clear everything on the sheet.",
+            "امسح الجدول من الشاشة",
+            "احذف الجدول في الشيت",
+            "فضي الشيت"
+        ]
+        for phrase in excelClearPhrases {
+            let plan = try XCTUnwrap(DocumentClearPlan.parse(phrase, frontApp: "Microsoft Excel"), "Expected DocumentClearPlan match for: \(phrase)")
+            XCTAssertEqual(plan.map(\.action), [.clearSpreadsheet], "Expected single atomic clearSpreadsheet for: \(phrase)")
+        }
+
+        // Works when Anees is frontmost and Excel is the visible background app
+        let visibleClear = try XCTUnwrap(DocumentClearPlan.parse("Remove the table on the screen.", frontApp: "Anees", visibleApp: "Microsoft Excel"))
+        XCTAssertEqual(visibleClear.map(\.action), [.clearSpreadsheet])
+
+        // Non-Excel editors keep Cmd+A + Backspace
+        let wordClear = try XCTUnwrap(DocumentClearPlan.parse("Remove the table on the document.", frontApp: "Microsoft Word"))
+        XCTAssertEqual(wordClear.map(\.action), [
+            .hotkey(modifiers: ["command"], key: "a"),
+            .key(name: "backspace")
+        ])
+
+        // Narrow/specific or compound requests must NOT wipe the entire sheet
+        XCTAssertNil(DocumentClearPlan.parse("Delete row 3", frontApp: "Microsoft Excel"))
+        XCTAssertNil(DocumentClearPlan.parse("Remove column B", frontApp: "Microsoft Excel"))
+        XCTAssertNil(DocumentClearPlan.parse("Delete cell A1", frontApp: "Microsoft Excel"))
+        XCTAssertNil(DocumentClearPlan.parse("Delete the second table", frontApp: "Microsoft Excel"))
+        XCTAssertNil(DocumentClearPlan.parse("Delete the table and create a budget", frontApp: "Microsoft Excel"))
+        XCTAssertNil(DocumentClearPlan.parse("Delete the workbook", frontApp: "Microsoft Excel"))
+        XCTAssertNil(DocumentClearPlan.parse("Remove the table on the screen.", frontApp: "Safari"))
+
+        // 2. JSON action parsing & SafetyInterceptor upfront confirmation for .clearSpreadsheet
+        for alias in ["clear_spreadsheet", "clear_excel", "clear_excel_sheet", "clear_table", "delete_table", "remove_table"] {
+            let parsed = try XCTUnwrap(AgentStep.parse(#"{"action":"\#(alias)"}"#), "Expected alias \(alias) to parse")
+            XCTAssertEqual(parsed.action, .clearSpreadsheet)
+        }
+        let clearStep = AgentStep(thought: "Clear table and formatting in Excel", action: .clearSpreadsheet)
+        let verdict = SafetyInterceptor.evaluate(step: clearStep, frontApp: "Microsoft Excel", nearbyLabels: [])
+        guard case .requireConfirmation(let category, _) = verdict else {
+            return XCTFail("Expected upfront deletingData safety confirmation for clearSpreadsheet")
+        }
+        XCTAssertEqual(category, .deletingData)
+
+        // 3. AX menu title matchers for Excel's Edit -> Clear -> All (English & Arabic)
+        XCTAssertTrue(AgentExecutor.isExcelEditMenuTitle("Edit"))
+        XCTAssertTrue(AgentExecutor.isExcelEditMenuTitle("تحرير"))
+        XCTAssertTrue(AgentExecutor.isExcelClearMenuTitle("Clear"))
+        XCTAssertTrue(AgentExecutor.isExcelClearMenuTitle("مسح"))
+        XCTAssertTrue(AgentExecutor.isExcelClearAllMenuTitle("All"))
+        XCTAssertTrue(AgentExecutor.isExcelClearAllMenuTitle("Clear All"))
+        XCTAssertTrue(AgentExecutor.isExcelClearAllMenuTitle("الكل"))
+        XCTAssertFalse(AgentExecutor.isExcelClearAllMenuTitle("Contents"))
+        XCTAssertTrue(AgentExecutor.isExcelClearContentsMenuTitle("Contents"))
+
+        // 5. Excel erase prompt guidance references clear_spreadsheet instead of Forward Delete
+        let excelErasePrompt = AgentPromptBuilder.prompt(
+            goal: "Get rid of that budget grid",
+            frontApp: "Microsoft Excel",
+            step: 1,
+            maxSteps: 10,
+            history: []
+        )
+        XCTAssertFalse(excelErasePrompt.contains("create_spreadsheet"))
+        let excelRemovePrompt = AgentPromptBuilder.prompt(
+            goal: "Remove that whole grid please",
+            frontApp: "Microsoft Excel",
+            step: 1,
+            maxSteps: 10,
+            history: []
+        )
+        XCTAssertTrue(excelRemovePrompt.contains("clear_spreadsheet"))
     }
 }
 #endif

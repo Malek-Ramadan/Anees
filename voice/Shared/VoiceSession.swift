@@ -1007,6 +1007,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 // clearing or drawing counted shapes on a paint canvas, composing a new email in Outlook/Mail,
                 // or organizing/moving Finder folder files locally.
                 var isPaintClearFastPlan = false
+                var isExcelClearFastPlan = false
                 var paintClearPriorTool: String? = nil
                 var paintFastShapes: [CanvasShape]? = nil
                 var paintFastClearFirst = false
@@ -1066,6 +1067,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         metrics.route = "fast_plan"
                     } else if let clearPlan = DocumentClearPlan.parse(effectiveGoal, frontApp: frontAppName, visibleApp: visibleAppName) {
                         instantPlan = clearPlan
+                        isExcelClearFastPlan = clearPlan.contains { $0.action == .clearSpreadsheet }
                         metrics.route = "fast_plan"
                     } else if ComposeMailPlan.matches(effectiveGoal, frontApp: frontAppName, visibleApp: visibleAppName) {
                         let labels = await loadInstantLabels()
@@ -1322,6 +1324,32 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         self.agentProgress = nil
                         self.pausedGoal = nil
                         self.finishOutcome(.verified(summary), turn: turn)
+                        return
+                    }
+                    if isExcelClearFastPlan {
+                        if desk.liveFrameCount > 1, let beforeFrame = beforeFastFrame {
+                            let stampAfterClear = desk.newest?.stamp
+                            try await Task.sleep(for: .milliseconds(180))
+                            _ = await desk.waitForFreshFrame(after: stampAfterClear, timeoutMs: 400)
+                            guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
+                            if let afterFrame = desk.newest, afterFrame.stamp != beforeFrame.stamp {
+                                let changed = DesktopChange.regionChanged(beforeFrame, afterFrame,
+                                                                          minX: 40, minY: 160,
+                                                                          maxX: 960, maxY: 940)
+                                if !changed {
+                                    let msg = "Sent Excel Clear All, but no visible change appeared on the sheet."
+                                    self.recordAgentContext(goal: effectiveGoal, outcome: msg)
+                                    self.agentProgress = nil
+                                    self.pausedGoal = nil
+                                    self.finishOutcome(.sentUnverified(msg), turn: turn)
+                                    return
+                                }
+                            }
+                        }
+                        self.recordAgentContext(goal: effectiveGoal, outcome: lastResult)
+                        self.agentProgress = nil
+                        self.pausedGoal = nil
+                        self.finishOutcome(.verified(lastResult), turn: turn)
                         return
                     }
                     if let shapes = paintFastShapes {
@@ -2269,6 +2297,25 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         self.agentProgress = nil
                         self.pausedGoal = nil
                         self.finishOutcome(.verified(result), turn: turn)
+                        return
+                    case .clearSpreadsheet:
+                        var sheetChanged = true
+                        if desk.liveFrameCount > 1, let beforeFrame = beforeExecFrame {
+                            try await Task.sleep(for: .milliseconds(180))
+                            alreadyWaitedPostFrameMs = await desk.waitForFreshFrame(after: afterExecStamp, timeoutMs: 400)
+                            guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
+                            if let afterFrame = desk.newest, afterFrame.stamp != beforeFrame.stamp {
+                                sheetChanged = DesktopChange.regionChanged(beforeFrame, afterFrame,
+                                                                           minX: 40, minY: 160,
+                                                                           maxX: 960, maxY: 940)
+                            }
+                        }
+                        logStepSummary(postFrameMs: alreadyWaitedPostFrameMs ?? 0)
+                        let finalMsg = sheetChanged ? result : "Sent Excel Clear All, but no visible change appeared on the sheet."
+                        self.recordAgentContext(goal: goal, outcome: finalMsg)
+                        self.agentProgress = nil
+                        self.pausedGoal = nil
+                        self.finishOutcome(sheetChanged ? .verified(finalMsg) : .sentUnverified(finalMsg), turn: turn)
                         return
                     case .selectTool(let toolName):
                         self.paintCanvasState.activeTool = PaintToolResolver.canonicalName(for: toolName)

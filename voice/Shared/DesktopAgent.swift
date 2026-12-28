@@ -1440,6 +1440,7 @@ enum AgentAction: Equatable {
     case drawCanvasShapes(shapes: [CanvasShape], clearFirst: Bool, tool: String?)
     case selectTool(name: String)
     case createSpreadsheet(title: String, sheetName: String, headers: [String], rows: [[String]])
+    case clearSpreadsheet
     case click(x: Int, y: Int, button: AgentMouseButton, clicks: Int)
     case move(x: Int, y: Int)
     case drag(fromX: Int, fromY: Int, toX: Int, toY: Int)
@@ -1503,6 +1504,8 @@ enum AgentAction: Equatable {
             return "Select \(name) tool"
         case .createSpreadsheet(let title, _, let headers, let rows):
             return "Create Excel template “\(title)” (\(headers.count) columns, \(rows.count) rows)"
+        case .clearSpreadsheet:
+            return "Clear active Excel sheet (contents, formatting, and tables)"
         case .click(let x, let y, let button, let clicks):
             let kind = button == .right ? "Right-click" : (clicks == 2 ? "Double-click" : "Click")
             return "\(kind) at (\(x), \(y))"
@@ -1582,6 +1585,7 @@ enum AgentAction: Equatable {
         case .drawCanvasShapes: return "canvas_shapes"
         case .selectTool: return "select_tool"
         case .createSpreadsheet: return "create_spreadsheet"
+        case .clearSpreadsheet: return "clear_spreadsheet"
         case .click(_, _, let btn, let clicks):
             return btn == .right ? "right_click" : (clicks == 2 ? "double_click" : "click")
         case .move: return "mouse_move"
@@ -1936,6 +1940,8 @@ struct AgentStep: Equatable {
         case "scroll_up": rawKind = "scroll"; if object["direction"] == nil && object["dy"] == nil { object["direction"] = "up" }
         case "create_excel", "draw_excel", "build_spreadsheet", "make_spreadsheet", "excel_template", "create_table":
             rawKind = "create_spreadsheet"
+        case "clear_spreadsheet", "clear_excel", "clear_excel_sheet", "clear_sheet", "clear_table", "delete_table", "remove_table":
+            rawKind = "clear_spreadsheet"
         case "draw_line", "draw_stroke", "stroke": rawKind = "drag"
         case "canvas_shapes", "draw_canvas_shapes", "paint_shapes", "draw_canvas", "canvas_draw", "draw_svg": rawKind = "canvas_shapes"
         case "select_tool", "pick_tool", "use_tool", "choose_tool": rawKind = "select_tool"
@@ -2209,6 +2215,8 @@ struct AgentStep: Equatable {
             action = .createSpreadsheet(title: String(title.prefix(80)),
                                         sheetName: String(sheetName.prefix(31)),
                                         headers: headers, rows: rows)
+        case "clear_spreadsheet":
+            action = .clearSpreadsheet
         case "click", "double_click", "right_click":
             guard let x = coord("x"), let y = coord("y") else { return nil }
             let button: AgentMouseButton = (rawKind == "right_click" || (object["button"] as? String)?.lowercased() == "right") ? .right : .left
@@ -4477,23 +4485,37 @@ struct WriteInFieldIntent: Equatable {
 }
 
 /// Deterministic multi-step plan for clearing/removing a table or sheet in Excel/Numbers/editors
-/// (e.g. "Okay, now remove the table again"), eliminating 10-step blind drag loops.
+/// (e.g. "Okay, now remove the table again", "Remove the table on the screen",
+/// "No, I need you to delete the table on the workbook"), eliminating blind click/drag loops.
 enum DocumentClearPlan {
     static func parse(_ raw: String, frontApp: String, visibleApp: String? = nil) -> [AgentStep]? {
         var text = AgentFastPath.deduplicateRepeatedSentence(raw).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, text.count <= 160, !text.contains(where: \.isNewline) else { return nil }
+        guard !text.isEmpty, text.count <= 180, !text.contains(where: \.isNewline) else { return nil }
         while let last = text.last, [".", "!", "?", "؟", "،"].contains(last) { text.removeLast() }
-        let leadIn = #"(?i)^(?:(?:hey\s+anees|anees|okay|ok|now|so|just|well)[,\s]+)*(?:(?:please|police)[,\s]+)*(?:(?:i\s+(?:need|want|would\s+like)\s+(?:you\s+)?to|can\s+you|could\s+you|would\s+you|go\s+ahead\s+and)\s+)*(?:(?:please|police|just)\s+)*"#
+        let leadIn = #"(?i)^(?:(?:hey\s+anees|anees|no|actually|wait|sorry|okay|ok|alright|all\s+right|now|so|just|well|hey|hi)[,\s]+)*(?:(?:please|police)[,\s]+)*(?:(?:i\s+(?:asked|told)\s+you\s+to|i\s+(?:need|want|would\s+like)\s+(?:you\s+)?to|can\s+you|could\s+you|would\s+you|go\s+ahead\s+and|let(?:'s|\s+us))\s+)*(?:(?:please|police|just)\s+)*"#
         if let r = text.range(of: leadIn, options: .regularExpression), !r.isEmpty {
             text = String(text[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         let lower = text.lowercased()
-        let englishMatch = lower.range(
-            of: #"^(?:remove|delete|clear|erase|wipe)\s+(?:the\s+|this\s+|that\s+|all\s+)?(?:table|sheet|spreadsheet|cells|content|contents)(?:\s+(?:again|now|please|completely|all))*$"#,
+        let locative = #"(?:\s+(?:that(?:'s|\s+is|\s+was)?\s+(?:currently\s+|already\s+)?(?:there|here|open|present|existing|on\s+(?:the\s+|this\s+|that\s+|my\s+)?(?:screen|workbook|sheet|worksheet|spreadsheet|excel|page|document))|(?:on|in|from|inside)\s+(?:the\s+|this\s+|that\s+|my\s+)?(?:screen|workbook|sheet|worksheet|spreadsheet|excel|page|document)|here|there))?"#
+        let trailing = #"(?:\s+(?:again|now|please|completely|entirely|totally|all|for\s+me))*"#
+        let det = #"(?:all\s+(?:of\s+)?)?(?:(?:the|this|that)\s+)?(?:(?:whole|entire|full|current|existing)\s+)?"#
+        let tableOrContentMatch = lower.range(
+            of: #"^(?:remove|delete|clear|erase|wipe|empty)\s+\#(det)(?:table|tables|sheet|worksheet|spreadsheet|cells|content|contents|data)\#(locative)\#(trailing)$"#,
             options: .regularExpression
         ) != nil
-        let arabicMatch = ["امسح الجدول", "احذف الجدول", "شيل الجدول", "امسح الجدول تاني", "احذف الجدول تاني", "امسح الشيت"]
-            .contains(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        let clearWorkbookMatch = lower.range(
+            of: #"^(?:clear|erase|wipe|empty)\s+\#(det)(?:workbook|everything)\#(locative)\#(trailing)$"#,
+            options: .regularExpression
+        ) != nil
+        let englishMatch = tableOrContentMatch || clearWorkbookMatch
+        let trimmedAr = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let arabicPrefixes = [
+            "امسح الجدول", "احذف الجدول", "شيل الجدول", "امسح الشيت", "فضي الشيت",
+            "نظف الشيت", "امسح الورقة", "امسح الخلايا", "امسح البيانات"
+        ]
+        let arabicCompound = trimmedAr.contains(" و") && (trimmedAr.contains("ارسم") || trimmedAr.contains("اعمل") || trimmedAr.contains("انشئ"))
+        let arabicMatch = !arabicCompound && arabicPrefixes.contains { trimmedAr == $0 || trimmedAr.hasPrefix($0 + " ") }
         guard englishMatch || arabicMatch else { return nil }
 
         let activeApps = [frontApp.lowercased(), (visibleApp ?? "").lowercased()]
@@ -4505,15 +4527,13 @@ enum DocumentClearPlan {
         guard isEditor else { return nil }
 
         if isExcel {
-            // In macOS Excel, Cmd+A selects the contiguous table region, a second Cmd+A selects
-            // the entire sheet (covering merged title banners), and Forward Delete clears all selected cells.
+            // Atomic Excel sheet clear: ensures Excel focus, exits edit mode, selects the full
+            // sheet (3x Cmd+A to cover ListObject tables and merged banners), and invokes
+            // Edit -> Clear -> All via Accessibility so contents, fills, borders, merges, and
+            // Excel tables are all removed cleanly after a single upfront confirmation.
             return [
-                AgentStep(thought: "Selecting table in Excel",
-                          action: .hotkey(modifiers: ["command"], key: "a")),
-                AgentStep(thought: "Selecting entire sheet region in Excel",
-                          action: .hotkey(modifiers: ["command"], key: "a")),
-                AgentStep(thought: "Remove table contents in Excel",
-                          action: .key(name: "delete"))
+                AgentStep(thought: "Clear table and formatting in Excel",
+                          action: .clearSpreadsheet)
             ]
         }
         return [
@@ -5065,7 +5085,12 @@ enum AgentPromptBuilder {
                 lines.append("Paint canvas: draw ANY subject in ONE compact {\"action\":\"canvas_shapes\",\"tool\":\"pencil\",\"shapes\":[...],\"paths\":[...]} call (0-1000 canvas coords, <=10 items total, close } quickly; never draw_box/draw_circle/draw_diagram overlays). \"paths\" takes SVG path strings (M,L,Q,C,A,Z) for any custom drawing (animals, plants, faces, vehicles, scenes); \"shapes\" takes kinds: circle, ellipse, arc(start_deg,end_deg), petal, leaf, heart, cloud, crescent, triangle, pyramid, rectangle, square, diamond, star, house, line, curve(points), polygon(points), with optional rotation and radial count(cx,cy,r,count) + optional \"clear\":true. Example flower: {\"action\":\"canvas_shapes\",\"tool\":\"pencil\",\"shapes\":[{\"kind\":\"circle\",\"cx\":500,\"cy\":320,\"r\":48},{\"kind\":\"petal\",\"cx\":500,\"cy\":320,\"r\":125,\"count\":6}],\"paths\":[\"M500 370 Q488 570 500 800\",\"M500 610 Q420 560 400 605 Q450 645 500 610\"]}. For plural geometric requests (e.g. pyramids), include 2-3 shapes side by side.")
             }
         } else if isEraseOrClear {
-            lines.append("To undo or clear typed text/selection, prefer {\"action\":\"hotkey\",\"keys\":[\"command\",\"z\"]} or batch {\"steps\":[{\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]},{\"action\":\"key\",\"key\":\"backspace\"},{\"action\":\"done\",\"summary\":\"Cleared.\"}]} (use key delete in Excel; never key:command).")
+            let inExcel = [frontApp, visibleApp ?? ""].contains { $0.lowercased().contains("excel") }
+            if inExcel {
+                lines.append("To remove a table or clear the active Excel sheet (contents, formatting, borders, merges, and tables), return {\"action\":\"clear_spreadsheet\"} directly instead of clicking cells or pressing Delete.")
+            } else {
+                lines.append("To undo or clear typed text/selection, prefer {\"action\":\"hotkey\",\"keys\":[\"command\",\"z\"]} or batch {\"steps\":[{\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]},{\"action\":\"key\",\"key\":\"backspace\"},{\"action\":\"done\",\"summary\":\"Cleared.\"}]} (use {\"action\":\"clear_spreadsheet\"} in Excel; never key:command).")
+            }
         }
         if isWindowTilingGoal(goal) && noRealStepYet {
             lines.append("Window/folder tiling: prefer {\"action\":\"tile_windows\",\"targets\":[\"Safari\",\"Downloads\"],\"count\":4,\"layout\":\"auto\"} (layout: auto|grid|columns|rows|main_left|main_right; supports any count 2..12, folders open in separate Finder windows, or {\"action\":\"tile_windows\",\"restore\":true} to undo).")
@@ -5188,6 +5213,8 @@ enum AgentExecutor {
                                                display: display, overlay: overlay, speed: speed)
         case .createSpreadsheet(let title, let sheetName, let headers, let rows):
             return try await openExcel(title: title, sheetName: sheetName, headers: headers, rows: rows)
+        case .clearSpreadsheet:
+            return try await clearExcelSheet(display: display, overlay: overlay, speed: speed)
         case .wait(let ms):
             try await Task.sleep(for: .milliseconds(ms))
             return "Waited \(ms) ms."
@@ -5296,6 +5323,216 @@ enum AgentExecutor {
             }
         }
         return "Created Excel template “\(title)” with \(headers.count) columns and \(rows.count) rows."
+    }
+
+    enum ExcelClearMenuOutcome: String, Equatable, Sendable {
+        case pressedClearAll = "menu_clear_all"
+        case pressedClearContents = "menu_clear_contents"
+        case disabled = "menu_disabled"
+        case notFound = "menu_not_found"
+    }
+
+    nonisolated static func isExcelEditMenuTitle(_ title: String) -> Bool {
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return t == "edit" || t == "تحرير"
+    }
+
+    nonisolated static func isExcelClearMenuTitle(_ title: String) -> Bool {
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return t == "clear" || t == "مسح"
+    }
+
+    nonisolated static func isExcelClearAllMenuTitle(_ title: String) -> Bool {
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return t == "all" || t == "clear all" || t == "الكل" || t == "مسح الكل"
+    }
+
+    nonisolated static func isExcelClearContentsMenuTitle(_ title: String) -> Bool {
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return t == "contents" || t == "clear contents" || t == "المحتويات" || t == "مسح المحتويات"
+    }
+
+    /// Invokes `Edit -> Clear -> All` on Microsoft Excel through its native macOS AX menu bar off the main actor.
+    /// Unlike Forward Delete (which only clears cell values and leaves fills, borders, merged banners, and
+    /// ListObject table structures intact), `Edit -> Clear -> All` removes values, formulas, fills, borders,
+    /// merges, and selected Excel tables completely.
+    private static func pressExcelClearAllMenuItem(for pid: pid_t) async -> ExcelClearMenuOutcome {
+        await Task.detached(priority: .userInitiated) {
+            guard AXIsProcessTrusted() else { return .notFound }
+            let appEl = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(appEl, 0.25)
+
+            func children(_ el: AXUIElement) -> [AXUIElement] {
+                var ref: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &ref) == .success,
+                      let list = ref as? [AXUIElement] else { return [] }
+                return list
+            }
+            func title(_ el: AXUIElement) -> String {
+                var ref: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(el, kAXTitleAttribute as CFString, &ref) == .success,
+                      let s = ref as? String else { return "" }
+                return s.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            func isEnabled(_ el: AXUIElement) -> Bool {
+                var ref: CFTypeRef?
+                if AXUIElementCopyAttributeValue(el, kAXEnabledAttribute as CFString, &ref) == .success,
+                   let flag = ref as? Bool {
+                    return flag
+                }
+                return true
+            }
+
+            var barRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(appEl, kAXMenuBarAttribute as CFString, &barRef) == .success,
+                  let barVal = barRef, CFGetTypeID(barVal) == AXUIElementGetTypeID() else { return .notFound }
+            let menuBar = barVal as! AXUIElement
+
+            guard let editMenuItem = children(menuBar).first(where: { isExcelEditMenuTitle(title($0)) }) else {
+                return .notFound
+            }
+            var clearMenuItem: AXUIElement?
+            for editSubmenu in children(editMenuItem) {
+                if let hit = children(editSubmenu).first(where: { isExcelClearMenuTitle(title($0)) }) {
+                    clearMenuItem = hit
+                    break
+                }
+            }
+            guard let clearItem = clearMenuItem else { return .notFound }
+            if !isEnabled(clearItem) { return .disabled }
+
+            var allItem: AXUIElement?
+            var contentsItem: AXUIElement?
+            for clearSubmenu in children(clearItem) {
+                for leaf in children(clearSubmenu) {
+                    let leafTitle = title(leaf)
+                    if allItem == nil && isExcelClearAllMenuTitle(leafTitle) {
+                        allItem = leaf
+                    } else if contentsItem == nil && isExcelClearContentsMenuTitle(leafTitle) {
+                        contentsItem = leaf
+                    }
+                }
+            }
+            if let allItem {
+                guard isEnabled(allItem) else { return .disabled }
+                let err = AXUIElementPerformAction(allItem, kAXPressAction as CFString)
+                if err == .success || err == .cannotComplete { return .pressedClearAll }
+            }
+            if let contentsItem, isEnabled(contentsItem) {
+                let err = AXUIElementPerformAction(contentsItem, kAXPressAction as CFString)
+                if err == .success || err == .cannotComplete { return .pressedClearContents }
+            }
+            return .notFound
+        }.value
+    }
+
+    private static func frontWindowRect(for pid: pid_t, display: CGDirectDisplayID) -> CGRect? {
+        let displayBounds = CGDisplayBounds(display)
+        guard displayBounds.width > 100, displayBounds.height > 100 else { return nil }
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        for info in list {
+            guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                  let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t, ownerPID == pid,
+                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: boundsDict),
+                  rect.width >= 200, rect.height >= 200 else { continue }
+            let inter = rect.intersection(displayBounds)
+            if !inter.isNull, inter.width >= 200, inter.height >= 200 {
+                return inter
+            }
+        }
+        return nil
+    }
+
+    /// Atomically clears the active Microsoft Excel worksheet (contents, formulas, fills, borders,
+    /// merged banners, and ListObject tables) without mid-sequence focus drops.
+    private static func clearExcelSheet(display: CGDirectDisplayID, overlay: DesktopOverlay,
+                                        speed: CopilotActionSpeed) async throws -> String {
+        try await ensureTargetForeground(display: display, action: .clearSpreadsheet)
+        if let front = NSWorkspace.shared.frontmostApplication,
+           !(front.localizedName?.lowercased().contains("excel") ?? false),
+           front.bundleIdentifier?.lowercased() != "com.microsoft.excel",
+           let excel = NSWorkspace.shared.runningApplications.first(where: {
+               !$0.isTerminated && (
+                   $0.bundleIdentifier?.lowercased() == "com.microsoft.excel" ||
+                   ($0.localizedName?.lowercased().contains("excel") ?? false)
+               )
+           }) {
+            if excel.isHidden { excel.unhide() }
+            excel.activate()
+            for _ in 0..<20 where NSWorkspace.shared.frontmostApplication?.processIdentifier != excel.processIdentifier {
+                try await Task.sleep(for: .milliseconds(40))
+            }
+            try await Task.sleep(for: .milliseconds(80))
+        }
+
+        let (pid, area) = try validateForeground(display: display)
+
+        func selectEntireWorksheet() async throws {
+            // Exit cell edit mode, Formula Bar, or Name Box if active.
+            _ = try await postInput(.key(name: "escape"), display: display, overlay: overlay, speed: speed)
+            try await Task.sleep(for: .milliseconds(45))
+            // 3x Command+A guarantees full-sheet selection across all starting states:
+            // empty cell (1x), styled range / merged banner (2x), and native Excel ListObject table (3x).
+            for i in 0..<3 {
+                _ = try await postInput(.hotkey(modifiers: ["command"], key: "a"), display: display, overlay: overlay, speed: speed)
+                try await Task.sleep(for: .milliseconds(i < 2 ? 70 : 60))
+            }
+        }
+
+        try await selectEntireWorksheet()
+        var outcome = await pressExcelClearAllMenuItem(for: pid)
+        var didGridRetry = false
+
+        if outcome == .disabled {
+            // Focus was likely on the Ribbon, Formula Bar, or sheet tab; click safely inside the worksheet grid and retry.
+            didGridRetry = true
+            _ = try await postInput(.key(name: "escape"), display: display, overlay: overlay, speed: speed)
+            try await Task.sleep(for: .milliseconds(45))
+            if let winRect = frontWindowRect(for: pid, display: display) {
+                let targetX = winRect.minX + winRect.width * 0.35
+                let targetY = winRect.minY + winRect.height * 0.55
+                let normX = max(50, min(950, Int(((targetX - area.usable.minX) / max(1, area.usable.width) * 1000.0).rounded())))
+                let normY = max(220, min(880, Int(((targetY - area.usable.minY) / max(1, area.usable.height) * 1000.0).rounded())))
+                _ = try await postInput(.click(x: normX, y: normY, button: .left, clicks: 1), display: display, overlay: overlay, speed: speed)
+                try await Task.sleep(for: .milliseconds(80))
+            }
+            try await selectEntireWorksheet()
+            outcome = await pressExcelClearAllMenuItem(for: pid)
+        }
+
+        switch outcome {
+        case .pressedClearAll:
+            try await Task.sleep(for: .milliseconds(110))
+            _ = try? await postInput(.key(name: "up"), display: display, overlay: overlay, speed: speed)
+            VoiceTelemetry.shared.record(
+                stage: "action.excel_clear",
+                status: "ok",
+                meta: ["method": didGridRetry ? "grid_retry_menu_clear_all" : "menu_clear_all"]
+            )
+            return "Cleared the active Excel sheet (contents, formatting, and tables)."
+        case .pressedClearContents:
+            try await Task.sleep(for: .milliseconds(110))
+            _ = try? await postInput(.key(name: "up"), display: display, overlay: overlay, speed: speed)
+            VoiceTelemetry.shared.record(
+                stage: "action.excel_clear",
+                status: "ok",
+                meta: ["method": didGridRetry ? "grid_retry_menu_clear_contents" : "menu_clear_contents"]
+            )
+            return "Cleared table contents in Microsoft Excel."
+        case .disabled, .notFound:
+            _ = try await postInput(.key(name: "delete"), display: display, overlay: overlay, speed: speed)
+            try await Task.sleep(for: .milliseconds(100))
+            _ = try? await postInput(.key(name: "up"), display: display, overlay: overlay, speed: speed)
+            VoiceTelemetry.shared.record(
+                stage: "action.excel_clear",
+                status: "fallback",
+                meta: ["method": "forward_delete_fallback", "menu_outcome": outcome.rawValue]
+            )
+            return "Cleared table contents in Microsoft Excel."
+        }
     }
 
     struct InstalledAppEntry: Equatable, Sendable {
@@ -6672,7 +6909,20 @@ enum AgentExecutor {
             guard let code = AgentStep.keyCodes[name] else { throw AgentIssue("Unsupported key \(name).") }
             let cursor = CGEvent(source: nil)?.location ?? CGPoint(x: area.usable.midX, y: area.usable.midY)
             overlay.showLiveCursor(display: display, quartzPoint: cursor, clicking: true, label: "Anees · Key \(name.capitalized)")
-            try sendKey(code)
+            let keyFlags: CGEventFlags = (code == kVK_ForwardDelete) ? [.maskSecondaryFn] : []
+            _ = try validateForeground(display: display)
+            GlobalSafetyMonitor.shared.markSyntheticKeyboard()
+            guard let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(code), keyDown: true),
+                  let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(code), keyDown: false) else {
+                throw AgentIssue("Couldn’t create key event.")
+            }
+            down.flags = keyFlags
+            up.flags = keyFlags
+            down.post(tap: .cghidEventTap)
+            try await Task.sleep(for: .milliseconds(16))
+            GlobalSafetyMonitor.shared.markSyntheticKeyboard()
+            up.post(tap: .cghidEventTap)
+            try await Task.sleep(for: .milliseconds(25))
         case .hotkey(let mods, let key):
             guard let code = AgentStep.keyCodes[key] else { throw AgentIssue("Unsupported shortcut key \(key).") }
             var flags: CGEventFlags = []

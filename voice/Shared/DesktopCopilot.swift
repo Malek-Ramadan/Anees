@@ -550,6 +550,11 @@ enum SafetyInterceptor {
                                             reason: "Modifying security or privacy pane “\(pane)” requires explicit confirmation.")
             }
             return .allow
+        case .clearSpreadsheet:
+            return .requireConfirmation(
+                category: .deletingData,
+                reason: "Clearing the active Excel sheet removes all cell contents, formatting, and tables."
+            )
         default:
             break
         }
