@@ -895,7 +895,7 @@ struct AgentStep: Equatable {
             guard let name = (object["app"] as? String ?? object["name"] as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines),
                   !name.isEmpty, name.count <= 80,
-                  !blockedAppNames.contains(name.lowercased()) else { return nil }
+                  !AgentExecutor.isBlockedAppQuery(name) else { return nil }
             action = .openApp(name: name)
         case "draw_diagram", "draw_shapes":
             let parsedTarget = parseDrawTarget()
@@ -1574,7 +1574,7 @@ enum AgentFastPath {
             }
         }
 
-        // 3. Direct Arabic open app or site: "افتح اكسل", "افتح يوتيوب", "افتح جوجل"
+        // 3. Direct Arabic open app or site: "افتح اكسل", "افتح يوتيوب", "افتح جوجل", "افتح ItsPaint"
         let openOnlyPat = #"^(?:افتح|تفتح|افتحلي|تفتحلي|افتح لي|تفتح لي|شغل|تشغل|روح علي|ادخل علي)\s+(?:موقع\s+|تطبيق\s+|برنامج\s+)?(.+)$"#
         if let regex = try? NSRegularExpression(pattern: openOnlyPat),
            let match = regex.firstMatch(in: workingNorm, range: NSRange(workingNorm.startIndex..., in: workingNorm)),
@@ -1590,6 +1590,12 @@ enum AgentFastPath {
             }
             for entry in arabicBrowserAliases where entry.names.contains(where: { normalizeArabicForMatch($0) == target }) {
                 return AgentStep(thought: "Opening \(entry.browser.capitalized)", action: .openApp(name: entry.browser))
+            }
+            // Mixed Arabic verb + Latin installed app name (e.g. "افتح its paint", "افتح Zoom").
+            if target.range(of: #"[A-Za-z]"#, options: .regularExpression) != nil,
+               !target.contains(" و"), !target.contains(" ثم "),
+               let resolved = AgentExecutor.resolveInstalledAppName(named: target, allowFuzzy: false) {
+                return AgentStep(thought: "Opening \(resolved)", action: .openApp(name: resolved))
             }
         }
 
@@ -1672,7 +1678,8 @@ enum AgentFastPath {
     static func parse(_ raw: String,
                       preferredBrowser: String = "chrome",
                       activeSearchSite: String? = nil,
-                      hasInstalledApp: (String) -> Bool = { AgentExecutor.findInstalledApp(named: $0) != nil }) -> AgentStep? {
+                      hasInstalledApp: ((String) -> Bool)? = nil,
+                      resolveInstalledApp: ((String) -> String?)? = nil) -> AgentStep? {
         var text = deduplicateRepeatedSentence(raw).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.count <= 300, !text.contains(where: \.isNewline) else { return nil }
         while let last = text.last, [".", "!", "?", "؟", "،"].contains(last) { text.removeLast() }
@@ -1868,6 +1875,11 @@ enum AgentFastPath {
 
         // 3. Direct single-step "open <site or app>" (only if no follow-up "and"/"then")
         if !cleanLower.contains(" and ") && !cleanLower.contains(" then ") {
+            let resolveAppName: (String, Bool) -> String? = { candidate, allowFuzzy in
+                if let resolveInstalledApp { return resolveInstalledApp(candidate) }
+                if let hasInstalledApp { return hasInstalledApp(candidate) ? candidate : nil }
+                return AgentExecutor.resolveInstalledAppName(named: candidate, allowFuzzy: allowFuzzy)
+            }
             for verb in ["open ", "go to ", "launch ", "start ", "switch to ", "bring up ", "focus "] where cleanLower.hasPrefix(verb) {
                 let rawTarget = String(cleaned.dropFirst(verb.count)).trimmingCharacters(in: .whitespacesAndNewlines)
                 let rawLower = rawTarget.lowercased()
@@ -1881,17 +1893,22 @@ enum AgentFastPath {
                 let target = AgentExecutor.normalizeAppName(rawTarget)
                 let targetLower = target.lowercased()
                 guard !targetLower.isEmpty else { continue }
-                if AgentStep.blockedAppNames.contains(targetLower) { return nil }
+                if AgentExecutor.isBlockedAppQuery(target, allowFuzzy: wantsLocalApp) { return nil }
                 if !wantsLocalApp, let site = directSites[targetLower], let url = URL(string: site.url) {
                     return AgentStep(thought: "Opening \(site.display)",
                                      action: .openURL(url: url, browser: browser))
                 }
                 let looksLikeAppName = target.count <= 42 && target.split(whereSeparator: \.isWhitespace).count <= 4
-                if !wantsWeb && (wantsLocalApp || (looksLikeAppName && hasInstalledApp(target))) {
+                let resolvedInstalled = (!wantsWeb && (wantsLocalApp || looksLikeAppName))
+                    ? resolveAppName(target, wantsLocalApp)
+                    : nil
+                if !wantsWeb && (wantsLocalApp || resolvedInstalled != nil) {
+                    if let resolved = resolvedInstalled {
+                        return AgentStep(thought: "Opening \(resolved)", action: .openApp(name: resolved))
+                    }
                     if AgentStep.browserBundleIDs[targetLower] != nil ||
                        VoiceAction.applications[targetLower] != nil ||
-                       AgentStep.appBundleAliases[targetLower] != nil ||
-                       hasInstalledApp(target) {
+                       AgentStep.appBundleAliases[targetLower] != nil {
                         return AgentStep(thought: "Opening \(target)", action: .openApp(name: target))
                     }
                 }
@@ -1981,6 +1998,67 @@ enum AgentFastPath {
         return nil
     }
 
+    /// Phonetic / typo-tolerant installed-app launch fallback run AFTER exact fast-path
+    /// and on-screen Accessibility/OCR label checks fail, so speech mishearings like
+    /// "Open its bend." or "Open its bent." immediately open `ItsPaint` instead of stalling
+    /// in a multi-step vision loop, while still letting literal on-screen UI labels win first.
+    static func parseFuzzyAppOpen(
+        _ raw: String,
+        resolveInstalledApp: (String) -> String? = { AgentExecutor.resolveInstalledAppName(named: $0, allowFuzzy: true) }
+    ) -> AgentStep? {
+        var text = deduplicateRepeatedSentence(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 160, !text.contains(where: \.isNewline) else { return nil }
+        while let last = text.last, [".", "!", "?", "؟", "،"].contains(last) { text.removeLast() }
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+
+        // Mixed Arabic verb + misheard Latin app name (e.g. "افتح its bent").
+        if text.unicodeScalars.contains(where: { (0x0600...0x06FF).contains($0.value) }) {
+            let norm = normalizeArabicForMatch(text)
+            let arOpenPat = #"^(?:(?:يا\s+)?(?:انيس|انس)[،,\s]+)*(?:(?:لو\s+سمحت|من\s+فضلك|ممكن|عايزك|عاوزك)\s+)*(?:افتح|تفتح|افتحلي|تفتحلي|افتح لي|تفتح لي|شغل|تشغل)\s+(?:تطبيق\s+|برنامج\s+)?(.+)$"#
+            if let regex = try? NSRegularExpression(pattern: arOpenPat),
+               let m = regex.firstMatch(in: norm, range: NSRange(norm.startIndex..., in: norm)),
+               let r = Range(m.range(at: 1), in: norm) {
+                let candidate = String(norm[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if candidate.range(of: #"[A-Za-z]"#, options: .regularExpression) != nil,
+                   !candidate.contains(" و"), !candidate.contains(" ثم "),
+                   !AgentExecutor.isBlockedAppQuery(candidate, allowFuzzy: true),
+                   let resolved = resolveInstalledApp(candidate) {
+                    return AgentStep(thought: "Opening \(resolved)", action: .openApp(name: resolved))
+                }
+            }
+            return nil
+        }
+
+        let leadIn = #"(?i)^(?:(?:hey\s+anees|anees|okay|ok|now|so|just|well)[,\s]+)*(?:(?:please|police)[,\s]+)*(?:(?:i\s+(?:need|want|would\s+like)\s+(?:you\s+)?to|can\s+you|could\s+you|would\s+you|help\s+me(?:\s+to)?|go\s+ahead\s+and|let(?:'s|\s+us)|try\s+to|to)\s+)*(?:(?:please|police|just)\s+)*"#
+        if let range = text.range(of: leadIn, options: .regularExpression), !range.isEmpty {
+            text = String(text[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !text.isEmpty else { return nil }
+        if AgentPromptBuilder.isDiagramGoal(text) || AgentPromptBuilder.isSpreadsheetGoal(text) { return nil }
+        let lower = text.lowercased()
+        if lower.contains(" and ") || lower.contains(" then ") { return nil }
+        if lower.contains("website") || lower.contains("online") || lower.contains(" web") { return nil }
+        for (browserName, _) in AgentStep.browserBundleIDs {
+            if lower.range(of: #"\s+(?:in|on|with|using)\s+\#(browserName)\b"#, options: .regularExpression) != nil {
+                return nil
+            }
+        }
+        for verb in ["open ", "launch ", "start ", "switch to ", "bring up ", "focus "] where lower.hasPrefix(verb) {
+            let rawTarget = String(text.dropFirst(verb.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            let target = AgentExecutor.normalizeAppName(rawTarget)
+            let targetLower = target.lowercased()
+            guard !targetLower.isEmpty,
+                  target.count <= 42,
+                  target.split(whereSeparator: \.isWhitespace).count <= 4,
+                  directSites[targetLower] == nil,
+                  !AgentExecutor.isBlockedAppQuery(target, allowFuzzy: true) else { return nil }
+            if let resolved = resolveInstalledApp(target) {
+                return AgentStep(thought: "Opening \(resolved)", action: .openApp(name: resolved))
+            }
+        }
+        return nil
+    }
     private static func parseDimensionedTable(_ text: String) -> AgentStep? {
         let lower = text.lowercased()
         guard lower.contains("table"),
@@ -3366,6 +3444,9 @@ enum AgentPromptBuilder {
             return lines.joined(separator: "\n")
         }
         let goalLower = goal.lowercased()
+        if noRealStepYet, let matchedApp = AgentExecutor.resolveInstalledAppHint(inGoal: goal) {
+            lines.append("Installed app match: \"\(matchedApp)\" (use {\"action\":\"open_app\",\"app\":\"\(matchedApp)\"} to open it directly).")
+        }
         if goalLower.contains("go back") || goalLower.contains("navigate back") {
             lines.append("To go back in a browser or Finder, prefer {\"action\":\"hotkey\",\"keys\":[\"command\",\"[\"]} instead of clicking tiny back buttons.")
         }
@@ -3541,13 +3622,41 @@ enum AgentExecutor {
         return "Created Excel template “\(title)” with \(headers.count) columns and \(rows.count) rows."
     }
 
+    struct InstalledAppEntry: Equatable, Sendable {
+        let name: String
+        let stem: String
+        let display: String
+        let bundleName: String
+        let splitStem: String
+        let compactStem: String
+        let compactDisplay: String
+        let compactBundleName: String
+        let url: URL
+
+        nonisolated init(name: String, stem: String, display: String? = nil, bundleName: String? = nil, url: URL) {
+            let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let stemLower = stem.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let dispLower = (display?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()).flatMap { $0.isEmpty ? nil : $0 } ?? stemLower
+            let bndLower = (bundleName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()).flatMap { $0.isEmpty ? nil : $0 } ?? stemLower
+            self.name = trimmedName.isEmpty ? stem : trimmedName
+            self.stem = stemLower
+            self.display = dispLower
+            self.bundleName = bndLower
+            self.splitStem = AgentExecutor.splitCamelCase(stem)
+            self.compactStem = AgentExecutor.compactAlphanumeric(stemLower)
+            self.compactDisplay = AgentExecutor.compactAlphanumeric(dispLower)
+            self.compactBundleName = AgentExecutor.compactAlphanumeric(bndLower)
+            self.url = url
+        }
+    }
+
     nonisolated static func normalizeAppName(_ rawName: String) -> String {
         var name = rawName.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r\"'“”.,!?"))
         let leading = #"(?i)^(?:the\s+|my\s+|an?\s+|opened\s+|open\s+|offline\s+|installed\s+|desktop\s+|local\s+|native\s+)+"#
         if let range = name.range(of: leading, options: .regularExpression) {
             name.removeSubrange(range)
         }
-        let ofPrefix = #"(?i)^(?:application|app)\s+of\s+"#
+        let ofPrefix = #"(?i)^(?:application|app)\s+(?:of|called|named)\s+|^application\s+"#
         if let range = name.range(of: ofPrefix, options: .regularExpression) {
             name.removeSubrange(range)
         }
@@ -3558,11 +3667,217 @@ enum AgentExecutor {
         return name.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r\"'“”.,!?"))
     }
 
+    /// Splits CamelCase, acronym boundaries, and punctuation separators into lowercase words
+    /// (e.g. "ItsPaint" -> "its paint", "OneDrive" -> "one drive", "ChatGPT" -> "chat gpt",
+    /// "zoom.us" -> "zoom us").
+    nonisolated static func splitCamelCase(_ raw: String) -> String {
+        var spaced = raw
+            .replacingOccurrences(of: #"([a-z0-9])([A-Z])"#, with: "$1 $2", options: .regularExpression)
+            .replacingOccurrences(of: #"([A-Z]+)([A-Z][a-z])"#, with: "$1 $2", options: .regularExpression)
+            .replacingOccurrences(of: #"[^\p{L}\p{N}]+"#, with: " ", options: .regularExpression)
+            .lowercased()
+        spaced = spaced.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        return spaced.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Collapses a name to lowercase letters and digits only so space/apostrophe/punctuation
+    /// differences ("ItsPaint", "its paint", "it's paint", "draw.io", "draw io") compare equal.
+    nonisolated static func compactAlphanumeric(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        var out = ""
+        out.reserveCapacity(lower.count)
+        for ch in lower where ch.isLetter || ch.isNumber {
+            out.append(ch)
+        }
+        return out
+    }
+
+    /// Voicing- and vowel-normalized phonetic skeleton for catching English ASR confusions
+    /// (e.g. "its bend" / "its bent" -> "ATSPNT" == "ItsPaint", "north vpn" -> "NRTFPN" == "NordVPN").
+    nonisolated static func phoneticKey(_ raw: String) -> String {
+        let s = compactAlphanumeric(raw)
+        guard !s.isEmpty else { return "" }
+        let chars = Array(s)
+        var out = ""
+        out.reserveCapacity(chars.count)
+        let vowels: Set<Character> = ["a", "e", "i", "o", "u"]
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            let next: Character? = (i + 1 < chars.count) ? chars[i + 1] : nil
+            if i == 0 && vowels.contains(ch) {
+                out.append("A")
+                i += 1
+                continue
+            }
+            if ch == "p" && next == "h" { out.append("F"); i += 2; continue }
+            if ch == "c" && next == "k" { out.append("K"); i += 2; continue }
+            if ch == "t" && next == "h" { out.append("T"); i += 2; continue }
+            if ch == "s" && next == "h" { out.append("S"); i += 2; continue }
+            if ch == "c" && next == "h" { out.append("C"); i += 2; continue }
+            if ch == "w" && next == "h" { out.append("W"); i += 2; continue }
+            if ch == "q" && next == "u" { out.append("K"); i += 2; continue }
+            if ch == "k" && next == "n" && i == 0 { out.append("N"); i += 2; continue }
+            if ch == "w" && next == "r" && i == 0 { out.append("R"); i += 2; continue }
+
+            if vowels.contains(ch) || ch == "h" {
+                i += 1
+                continue
+            }
+            if ch == "c", let next, (next == "e" || next == "i" || next == "y") {
+                out.append("S"); i += 1; continue
+            }
+            if ch == "g", let next, (next == "e" || next == "i" || next == "y") {
+                out.append("J"); i += 1; continue
+            }
+            switch ch {
+            case "p", "b": out.append("P")
+            case "t", "d": out.append("T")
+            case "k", "g", "c", "q": out.append("K")
+            case "f", "v": out.append("F")
+            case "s", "z": out.append("S")
+            case "x": out.append("KS")
+            case "j": out.append("J")
+            case "m": out.append("M")
+            case "n": out.append("N")
+            case "l": out.append("L")
+            case "r": out.append("R")
+            case "w": out.append("W")
+            case "y": out.append("Y")
+            default:
+                if ch.isNumber { out.append(ch) }
+            }
+            i += 1
+        }
+        var collapsed = ""
+        collapsed.reserveCapacity(out.count)
+        for ch in out where collapsed.last != ch {
+            collapsed.append(ch)
+        }
+        return collapsed
+    }
+
+    nonisolated static func damerauLevenshtein(_ a: String, _ b: String) -> Int {
+        let s = Array(a), t = Array(b)
+        let n = s.count, m = t.count
+        if n == 0 { return m }
+        if m == 0 { return n }
+        var dp = Array(repeating: Array(repeating: 0, count: m + 1), count: n + 1)
+        for i in 0...n { dp[i][0] = i }
+        for j in 0...m { dp[0][j] = j }
+        for i in 1...n {
+            for j in 1...m {
+                let cost = (s[i - 1] == t[j - 1]) ? 0 : 1
+                var best = min(dp[i - 1][j] + 1, min(dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost))
+                if i > 1 && j > 1 && s[i - 1] == t[j - 2] && s[i - 2] == t[j - 1] {
+                    best = min(best, dp[i - 2][j - 2] + 1)
+                }
+                dp[i][j] = best
+            }
+        }
+        return dp[n][m]
+    }
+
+    nonisolated static func weightedPhoneticDistance(_ a: String, _ b: String) -> Double {
+        let s = Array(a), t = Array(b)
+        let n = s.count, m = t.count
+        if n == 0 { return Double(m) }
+        if m == 0 { return Double(n) }
+        let vowels: Set<Character> = ["a", "e", "i", "o", "u", "y"]
+        func isVoicingPair(_ x: Character, _ y: Character) -> Bool {
+            switch (x, y) {
+            case ("p", "b"), ("b", "p"), ("t", "d"), ("d", "t"),
+                 ("k", "g"), ("g", "k"), ("c", "k"), ("k", "c"),
+                 ("c", "s"), ("s", "c"), ("f", "v"), ("v", "f"),
+                 ("s", "z"), ("z", "s"), ("j", "g"), ("g", "j"):
+                return true
+            default:
+                return false
+            }
+        }
+        func insertDeleteCost(_ ch: Character) -> Double {
+            if ch == "h" { return 0.35 }
+            if vowels.contains(ch) { return 0.50 }
+            return 1.0
+        }
+        func subCost(_ x: Character, _ y: Character) -> Double {
+            if x == y { return 0.0 }
+            if isVoicingPair(x, y) { return 0.35 }
+            if vowels.contains(x) && vowels.contains(y) { return 0.40 }
+            return 1.0
+        }
+        var dp = Array(repeating: Array(repeating: 0.0, count: m + 1), count: n + 1)
+        for i in 1...n { dp[i][0] = dp[i - 1][0] + insertDeleteCost(s[i - 1]) }
+        for j in 1...m { dp[0][j] = dp[0][j - 1] + insertDeleteCost(t[j - 1]) }
+        for i in 1...n {
+            for j in 1...m {
+                var best = min(
+                    dp[i - 1][j] + insertDeleteCost(s[i - 1]),
+                    min(dp[i][j - 1] + insertDeleteCost(t[j - 1]),
+                        dp[i - 1][j - 1] + subCost(s[i - 1], t[j - 1]))
+                )
+                if i > 1 && j > 1 && s[i - 1] == t[j - 2] && s[i - 2] == t[j - 1] {
+                    best = min(best, dp[i - 2][j - 2] + 0.60)
+                }
+                dp[i][j] = best
+            }
+        }
+        return dp[n][m]
+    }
+
+    nonisolated static func isBlockedAppQuery(_ rawName: String, allowFuzzy: Bool = false) -> Bool {
+        let rawLower = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalized = normalizeAppName(rawName).lowercased()
+        if AgentStep.blockedAppNames.contains(rawLower) || AgentStep.blockedAppNames.contains(normalized) {
+            return true
+        }
+        let compactRaw = compactAlphanumeric(rawLower)
+        let compactNorm = compactAlphanumeric(normalized)
+        for blocked in AgentStep.blockedAppNames {
+            let compactBlocked = compactAlphanumeric(blocked)
+            if (!compactRaw.isEmpty && compactRaw == compactBlocked) ||
+               (!compactNorm.isEmpty && compactNorm == compactBlocked) {
+                return true
+            }
+            if allowFuzzy && compactNorm.count >= 5 && compactBlocked.count >= 5 {
+                let pQ = phoneticKey(compactNorm)
+                let pB = phoneticKey(compactBlocked)
+                let dist = damerauLevenshtein(compactNorm, compactBlocked)
+                if (!pQ.isEmpty && pQ == pB && dist <= 3) || dist <= 1 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private nonisolated static let genericPartialAppWords: Set<String> = [
+        "app", "apps", "application", "desktop", "client", "player", "studio", "viewer",
+        "portal", "helper", "agent", "manager", "service", "system", "store", "cloud",
+        "pro", "box", "new", "open", "my", "the", "this", "that", "one", "time", "book",
+        "home", "mail", "video", "image", "photo", "music", "movie", "window", "screen",
+        "folder", "document", "message", "email", "letter", "button", "search", "result",
+        "article", "browser", "website", "settings", "preferences"
+    ]
+
+    private nonisolated static let nonAppFuzzyStopWords: Set<String> = [
+        "video", "videos", "short", "shorts", "result", "results", "link", "links",
+        "article", "post", "item", "tab", "tabs", "page", "window", "file", "files",
+        "folder", "document", "email", "emails", "mail", "message", "messages", "inbox",
+        "button", "menu", "icon", "box", "field", "first", "second", "third", "fourth",
+        "fifth", "next", "last", "previous", "this", "that", "new", "settings",
+        "preferences", "screen", "search", "play", "watch", "click", "scroll", "auto"
+    ]
+
+    private nonisolated static let vendorPrefixes = [
+        "microsoft ", "google ", "adobe ", "apple ", "aws ", "azure ", "vmware "
+    ]
+
     private nonisolated(unsafe) static var cachedAppsLock = NSLock()
     private nonisolated(unsafe) static var cachedAppsTimestamp: TimeInterval = 0
-    private nonisolated(unsafe) static var cachedApps: [(stem: String, display: String, url: URL)] = []
+    private nonisolated(unsafe) static var cachedApps: [InstalledAppEntry] = []
 
-    private nonisolated static func installedAppIndex() -> [(stem: String, display: String, url: URL)] {
+    private nonisolated static func installedAppIndex() -> [InstalledAppEntry] {
         let now = ProcessInfo.processInfo.systemUptime
         cachedAppsLock.lock()
         if !cachedApps.isEmpty && (now - cachedAppsTimestamp) < 60 {
@@ -3572,18 +3887,52 @@ enum AgentExecutor {
         }
         cachedAppsLock.unlock()
 
-        let roots = [URL(fileURLWithPath: "/Applications"), URL(fileURLWithPath: "/System/Applications"),
-                     FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")]
-        var found: [(stem: String, display: String, url: URL)] = []
+        let fm = FileManager.default
+        let roots = [
+            URL(fileURLWithPath: "/Applications"),
+            URL(fileURLWithPath: "/System/Applications"),
+            fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
+        ]
+        var found: [InstalledAppEntry] = []
+        var seenPaths = Set<String>()
+
+        func appendAppBundle(at item: URL) {
+            let standardized = item.standardizedFileURL.path
+            guard seenPaths.insert(standardized).inserted else { return }
+            let rawStem = item.deletingPathExtension().lastPathComponent
+            let bundle = Bundle(url: item)
+            if let bundleID = bundle?.bundleIdentifier, AgentStep.blockedBundleIDs.contains(bundleID) { return }
+            let rawDisplay = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawBundleName = (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let entry = InstalledAppEntry(
+                name: (rawDisplay?.isEmpty == false ? rawDisplay! : rawStem),
+                stem: rawStem,
+                display: rawDisplay,
+                bundleName: rawBundleName,
+                url: item
+            )
+            if isBlockedAppQuery(entry.stem) || isBlockedAppQuery(entry.display) || isBlockedAppQuery(entry.bundleName) {
+                return
+            }
+            found.append(entry)
+        }
+
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey]
         for root in roots {
-            guard let items = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { continue }
-            for item in items where item.pathExtension.lowercased() == "app" {
-                let stem = item.deletingPathExtension().lastPathComponent.lowercased()
-                let bundle = Bundle(url: item)
-                if let bundleID = bundle?.bundleIdentifier, AgentStep.blockedBundleIDs.contains(bundleID) { continue }
-                if AgentStep.blockedAppNames.contains(stem) { continue }
-                let display = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)?.lowercased() ?? stem
-                found.append((stem: stem, display: display, url: item))
+            guard let items = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { continue }
+            for item in items {
+                if item.pathExtension.lowercased() == "app" {
+                    appendAppBundle(at: item)
+                } else if let vals = try? item.resourceValues(forKeys: Set(keys)),
+                          vals.isDirectory == true, vals.isPackage != true {
+                    // Also index 1-level vendor subfolders (e.g. /Applications/Adobe Acrobat DC/*.app, /Applications/Utilities/*.app).
+                    guard let subItems = try? fm.contentsOfDirectory(at: item, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { continue }
+                    for sub in subItems where sub.pathExtension.lowercased() == "app" {
+                        appendAppBundle(at: sub)
+                    }
+                }
             }
         }
         cachedAppsLock.lock()
@@ -3593,36 +3942,190 @@ enum AgentExecutor {
         return found
     }
 
-    nonisolated static func findInstalledApp(named rawName: String) -> URL? {
+    /// Pure, testable tiered matcher against an installed-app list:
+    /// 1. Exact, CamelCase-split, and compact (space/apostrophe/punctuation-insensitive) match.
+    /// 2. Word-boundary prefix, whole-word / contiguous word-slice, and distinctive substring match.
+    /// 3. Optional phonetic + weighted-edit-distance fuzzy match (for ASR mishearings like
+    ///    "its bend" / "its bent" -> `ItsPaint`), guarded by length, stop-word, blocklist, and uniqueness checks.
+    nonisolated static func matchInstalledApp(named rawName: String,
+                                              in entries: [InstalledAppEntry],
+                                              allowFuzzy: Bool = false) -> InstalledAppEntry? {
         let normalized = normalizeAppName(rawName)
         let lower = normalized.lowercased()
-        guard !lower.isEmpty,
-              !AgentStep.blockedAppNames.contains(rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()),
-              !AgentStep.blockedAppNames.contains(lower) else { return nil }
-        let workspace = NSWorkspace.shared
-        if let bundleID = AgentStep.appBundleAliases[lower] ?? AgentStep.browserBundleIDs[lower] ?? VoiceAction.applications[lower]?.id,
-           !AgentStep.blockedBundleIDs.contains(bundleID),
-           let url = workspace.urlForApplication(withBundleIdentifier: bundleID) {
-            return url
+        let compactQuery = compactAlphanumeric(lower)
+        guard !lower.isEmpty, !compactQuery.isEmpty,
+              !isBlockedAppQuery(rawName, allowFuzzy: allowFuzzy),
+              !isBlockedAppQuery(normalized, allowFuzzy: allowFuzzy) else { return nil }
+
+        func vendorStrippedVariants(_ entry: InstalledAppEntry) -> [String] {
+            var variants: [String] = []
+            for base in [entry.stem, entry.display, entry.bundleName] {
+                for prefix in vendorPrefixes where base.hasPrefix(prefix) {
+                    let rest = String(base.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !rest.isEmpty { variants.append(rest) }
+                }
+            }
+            return variants
         }
-        var bestWordPrefix: URL?
-        var bestWordMatch: URL?
-        func matchesWordBoundary(_ query: String, in candidate: String) -> (prefix: Bool, contained: Bool) {
-            if candidate == query { return (true, true) }
-            if candidate.hasPrefix(query + " ") || candidate.hasPrefix(query + "-") { return (true, true) }
-            let words = candidate.split { !$0.isLetter && !$0.isNumber }.map(String.init)
-            if words.contains(query) { return (false, true) }
-            if query.count >= 5 && candidate.contains(query) { return (false, true) }
+
+        // Tier 1: Exact, CamelCase-split, or space/punctuation-insensitive compact match.
+        for entry in entries {
+            if entry.stem == lower || entry.display == lower || entry.bundleName == lower || entry.splitStem == lower {
+                return entry
+            }
+            if compactQuery.count >= 3 &&
+               (entry.compactStem == compactQuery || entry.compactDisplay == compactQuery || entry.compactBundleName == compactQuery) {
+                return entry
+            }
+            for stripped in vendorStrippedVariants(entry) {
+                if stripped == lower || (compactQuery.count >= 4 && compactAlphanumeric(stripped) == compactQuery) {
+                    return entry
+                }
+            }
+        }
+
+        // Tier 2: Word-boundary prefix, whole-word / contiguous slice, or distinctive >=5-char substring match.
+        let queryWords = splitCamelCase(lower).split(whereSeparator: \.isWhitespace).map(String.init)
+        var bestWordPrefix: InstalledAppEntry?
+        var bestWordMatch: InstalledAppEntry?
+
+        func matchesWordBoundary(_ candidate: String) -> (prefix: Bool, contained: Bool) {
+            if candidate == lower { return (true, true) }
+            if candidate.hasPrefix(lower + " ") || candidate.hasPrefix(lower + "-") || candidate.hasPrefix(lower + ".") {
+                return (true, true)
+            }
+            let candWords = candidate.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+            if queryWords.count == 1, let onlyWord = queryWords.first {
+                if !genericPartialAppWords.contains(onlyWord) && candWords.contains(onlyWord) {
+                    return (false, true)
+                }
+                if onlyWord.count >= 5 && !genericPartialAppWords.contains(onlyWord) && candidate.contains(onlyWord) {
+                    return (false, true)
+                }
+            } else if queryWords.count >= 2 && candWords.count >= queryWords.count {
+                for start in 0...(candWords.count - queryWords.count) {
+                    if Array(candWords[start..<(start + queryWords.count)]) == queryWords {
+                        return (start == 0, true)
+                    }
+                }
+            }
             return (false, false)
         }
-        for entry in installedAppIndex() {
-            if entry.stem == lower || entry.display == lower { return entry.url }
-            let s = matchesWordBoundary(lower, in: entry.stem)
-            let d = matchesWordBoundary(lower, in: entry.display)
-            if bestWordPrefix == nil && (s.prefix || d.prefix) { bestWordPrefix = entry.url }
-            if bestWordMatch == nil && (s.contained || d.contained) { bestWordMatch = entry.url }
+
+        for entry in entries {
+            for cand in [entry.stem, entry.display, entry.bundleName, entry.splitStem] {
+                let m = matchesWordBoundary(cand)
+                if bestWordPrefix == nil && m.prefix { bestWordPrefix = entry }
+                if bestWordMatch == nil && m.contained { bestWordMatch = entry }
+            }
         }
-        return bestWordPrefix ?? bestWordMatch
+        if let hit = bestWordPrefix ?? bestWordMatch {
+            return hit
+        }
+
+        // Tier 3: Phonetic & typo-tolerant fuzzy match for ASR mishearings.
+        guard allowFuzzy, compactQuery.count >= 5, queryWords.count <= 4 else { return nil }
+        if queryWords.contains(where: { nonAppFuzzyStopWords.contains($0) }) { return nil }
+
+        let pQuery = phoneticKey(compactQuery)
+        guard !pQuery.isEmpty else { return nil }
+
+        var scored: [(entry: InstalledAppEntry, score: Double)] = []
+        for entry in entries {
+            var compactCandidates = Set<String>([entry.compactStem, entry.compactDisplay, entry.compactBundleName])
+            for stripped in vendorStrippedVariants(entry) {
+                let c = compactAlphanumeric(stripped)
+                if c.count >= 5 { compactCandidates.insert(c) }
+            }
+            var bestEntryScore: Double = -1
+            for cand in compactCandidates where cand.count >= 5 {
+                let minLen = min(compactQuery.count, cand.count)
+                let maxLen = max(compactQuery.count, cand.count)
+                if abs(compactQuery.count - cand.count) > max(2, minLen / 3) { continue }
+                let pCand = phoneticKey(cand)
+                guard !pCand.isEmpty else { continue }
+                let wDist = weightedPhoneticDistance(compactQuery, cand)
+                let sim = 1.0 - (wDist / Double(maxLen))
+                let exactPhonetic = (pQuery == pCand && pQuery.count >= 4 && sim >= 0.72)
+                if exactPhonetic {
+                    bestEntryScore = max(bestEntryScore, sim + 0.08)
+                    continue
+                }
+                let editDist = damerauLevenshtein(compactQuery, cand)
+                let maxEdits = maxLen >= 7 ? 2 : 1
+                let pDist = damerauLevenshtein(pQuery, pCand)
+                if editDist <= maxEdits && pDist <= 1 && sim >= 0.78 && pQuery.first == pCand.first {
+                    bestEntryScore = max(bestEntryScore, sim)
+                }
+            }
+            if bestEntryScore > 0 {
+                scored.append((entry: entry, score: bestEntryScore))
+            }
+        }
+        guard !scored.isEmpty else { return nil }
+        scored.sort { $0.score > $1.score }
+        if scored.count >= 2 && (scored[0].score - scored[1].score) < 0.06 &&
+           scored[0].entry.url != scored[1].entry.url {
+            return nil
+        }
+        return scored[0].entry
+    }
+
+    nonisolated static func resolveInstalledApp(named rawName: String, allowFuzzy: Bool = false) -> InstalledAppEntry? {
+        let normalized = normalizeAppName(rawName)
+        let lower = normalized.lowercased()
+        let compactQuery = compactAlphanumeric(lower)
+        guard !lower.isEmpty,
+              !isBlockedAppQuery(rawName, allowFuzzy: allowFuzzy),
+              !isBlockedAppQuery(normalized, allowFuzzy: allowFuzzy) else { return nil }
+        let workspace = NSWorkspace.shared
+        let aliasBundleID = AgentStep.appBundleAliases[lower]
+            ?? AgentStep.appBundleAliases[compactQuery]
+            ?? AgentStep.browserBundleIDs[lower]
+            ?? AgentStep.browserBundleIDs[compactQuery]
+            ?? VoiceAction.applications[lower]?.id
+            ?? VoiceAction.applications[compactQuery]?.id
+        if let bundleID = aliasBundleID,
+           !AgentStep.blockedBundleIDs.contains(bundleID),
+           let url = workspace.urlForApplication(withBundleIdentifier: bundleID) {
+            let rawStem = url.deletingPathExtension().lastPathComponent
+            let bundle = Bundle(url: url)
+            let rawDisplay = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawBundleName = (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return InstalledAppEntry(
+                name: (rawDisplay?.isEmpty == false ? rawDisplay! : rawStem),
+                stem: rawStem,
+                display: rawDisplay,
+                bundleName: rawBundleName,
+                url: url
+            )
+        }
+        return matchInstalledApp(named: normalized, in: installedAppIndex(), allowFuzzy: allowFuzzy)
+    }
+
+    nonisolated static func resolveInstalledAppName(named rawName: String, allowFuzzy: Bool = false) -> String? {
+        resolveInstalledApp(named: rawName, allowFuzzy: allowFuzzy)?.name
+    }
+
+    nonisolated static func findInstalledApp(named rawName: String, allowFuzzy: Bool = false) -> URL? {
+        resolveInstalledApp(named: rawName, allowFuzzy: allowFuzzy)?.url
+    }
+
+    /// Extracts an installed-app match from a compound goal (e.g. "Open its bent and draw a triangle")
+    /// so the agent loop prompt can give Qwen the exact installed app name on step 1.
+    nonisolated static func resolveInstalledAppHint(inGoal goal: String) -> String? {
+        let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 220 else { return nil }
+        let pattern = #"(?i)\b(?:open|launch|start|switch\s+to|bring\s+up|focus)\s+(?:the\s+|my\s+)?([a-z0-9][a-z0-9 .'\-]{1,40}?)(?:\s+(?:and|then|to|in|on|with|for)\b|[.,!?]|$)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+              let range = Range(match.range(at: 1), in: trimmed) else { return nil }
+        let candidate = String(trimmed[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let norm = normalizeAppName(candidate)
+        guard !norm.isEmpty, norm.split(whereSeparator: \.isWhitespace).count <= 4 else { return nil }
+        return resolveInstalledAppName(named: norm, allowFuzzy: true)
     }
 
     static func visibleApp(at point: CGPoint? = nil) -> NSRunningApplication? {
@@ -4528,18 +5031,33 @@ enum AgentExecutor {
         if let rawName, !rawName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let norm = normalizeAppName(rawName).lowercased()
             let rawLower = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let compactQuery = compactAlphanumeric(norm)
             let candidates = NSWorkspace.shared.runningApplications.filter {
                 !$0.isTerminated && $0.processIdentifier != ownPID && $0.activationPolicy == .regular
             }
             if let exact = candidates.first(where: {
                 let loc = ($0.localizedName ?? "").lowercased()
-                return loc == norm || loc == rawLower
+                return loc == norm || loc == rawLower ||
+                    (compactQuery.count >= 3 && compactAlphanumeric(loc) == compactQuery)
             }) { return exact }
             if let partial = candidates.first(where: {
                 let loc = ($0.localizedName ?? "").lowercased()
                 let bid = ($0.bundleIdentifier ?? "").lowercased()
-                return loc.contains(norm) || norm.contains(loc) || loc.contains(rawLower) || bid.contains(rawLower.replacingOccurrences(of: " ", with: ""))
+                return loc.contains(norm) || norm.contains(loc) || loc.contains(rawLower) ||
+                    (!compactQuery.isEmpty && bid.contains(compactQuery))
             }) { return partial }
+            // Phonetic / typo fallback against currently running regular apps (e.g. "Minimize its bent").
+            let runningEntries: [(app: NSRunningApplication, entry: InstalledAppEntry)] = candidates.compactMap { app in
+                guard let url = app.bundleURL else { return nil }
+                if let bid = app.bundleIdentifier, AgentStep.blockedBundleIDs.contains(bid) { return nil }
+                let stem = url.deletingPathExtension().lastPathComponent
+                let loc = app.localizedName ?? stem
+                let entry = InstalledAppEntry(name: loc, stem: stem, display: loc, bundleName: loc, url: url)
+                return (app: app, entry: entry)
+            }
+            if let matched = matchInstalledApp(named: norm, in: runningEntries.map(\.entry), allowFuzzy: true) {
+                return runningEntries.first(where: { $0.entry.url == matched.url })?.app
+            }
             return nil
         }
         if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ownPID {

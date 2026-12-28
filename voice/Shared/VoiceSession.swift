@@ -1068,6 +1068,13 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         )
                         instantPlan = [step]
                         metrics.route = "fast_path"
+                    } else if let fuzzyAppStep = AgentFastPath.parseFuzzyAppOpen(effectiveGoal) {
+                        instantPlan = [fuzzyAppStep]
+                        metrics.route = "fast_path"
+                        VoiceTelemetry.shared.record(stage: "fast_path.fuzzy_app", status: "hit",
+                                                     turnId: metrics.turnId,
+                                                     meta: ["action": fuzzyAppStep.action.kindName,
+                                                            "app": fuzzyAppStep.action.title])
                     }
                 }
 
