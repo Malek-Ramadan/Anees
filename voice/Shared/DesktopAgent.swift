@@ -746,6 +746,8 @@ struct PaintCanvasState: Equatable, Sendable {
 
     mutating func recordClear(blank: Bool) {
         drawnItems.removeAll()
+        // Clearing with Command+A + Backspace switches paint apps (e.g. ItsPaint) to the Select tool.
+        activeTool = nil
         isBlank = blank
     }
 
@@ -790,22 +792,71 @@ struct PaintCanvasState: Equatable, Sendable {
 enum PaintToolResolver {
     static let synonyms: [String: [String]] = [
         "line": ["line", "straight line", "line tool", "segment"],
-        "pencil": ["pencil", "pencil tool", "pen", "freehand", "draw"],
-        "brush": ["brush", "paintbrush", "brush tool", "marker"],
+        "pencil": ["pencil", "pencil tool", "pen", "pen tool", "freehand", "draw"],
+        "brush": ["brush", "paintbrush", "paint brush", "brush tool", "marker"],
         "eraser": ["eraser", "eraser tool", "erase", "rubber"],
         "fill": ["fill", "paint bucket", "bucket", "flood fill"],
-        "select": ["select", "selection", "marquee", "rectangle select", "lasso"],
+        "select": ["select", "selection", "marquee", "rectangle select", "rectangular selection", "lasso"],
         "text": ["text", "text tool", "type"],
-        "eyedropper": ["eyedropper", "color picker", "dropper", "picker"],
+        "eyedropper": ["eyedropper", "color picker", "colour picker", "dropper", "picker"],
         "rectangle": ["rectangle", "rect", "square"],
         "oval": ["oval", "ellipse", "circle"]
     ]
+
+    private static let nonToolModifierWords: Set<String> = [
+        "size", "width", "height", "opacity", "alpha", "hardness", "spacing", "flow",
+        "color", "colour", "thickness", "weight", "radius", "feather", "tolerance",
+        "all", "none", "invert", "clear", "delete", "menu", "settings", "options"
+    ]
+
+    private static let toolControlRoles: Set<String> = [
+        "button", "tab", "toggle", "radio", "checkbox"
+    ]
+
+    private static let nonToolRoles: Set<String> = [
+        "field", "search", "heading"
+    ]
+
+    struct DrawingToolSelection {
+        let label: DesktopLabel
+        let canonical: String
+        let needsClick: Bool
+    }
+
+    static func isDrawingTool(_ name: String?) -> Bool {
+        guard let name, !name.isEmpty else { return false }
+        let canon = canonicalName(for: name)
+        return canon == "pencil" || canon == "brush" || canon == "line"
+    }
+
+    private static func words(in text: String) -> [String] {
+        text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+    }
+
+    private static func matchesAliasWordBoundary(_ text: String, alias: String) -> Bool {
+        if text == alias { return true }
+        let textWords = words(in: text)
+        let aliasWords = words(in: alias)
+        guard !textWords.isEmpty, !aliasWords.isEmpty, textWords.count >= aliasWords.count else { return false }
+        for i in 0...(textWords.count - aliasWords.count) {
+            if Array(textWords[i..<(i + aliasWords.count)]) == aliasWords {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func hasDisqualifyingModifier(_ text: String) -> Bool {
+        let tokens = words(in: text)
+        guard tokens.count >= 2 else { return false }
+        return tokens.contains { nonToolModifierWords.contains($0) }
+    }
 
     static func canonicalName(for raw: String) -> String {
         let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if synonyms[lower] != nil { return lower }
         for (canonical, aliases) in synonyms {
-            if aliases.contains(where: { lower == $0 || lower.contains($0) }) {
+            if aliases.contains(where: { matchesAliasWordBoundary(lower, alias: $0) }) {
                 return canonical
             }
         }
@@ -814,9 +865,9 @@ enum PaintToolResolver {
 
     static func inferToolName(from labelText: String) -> String? {
         let lower = labelText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !lower.isEmpty else { return nil }
+        guard !lower.isEmpty, !hasDisqualifyingModifier(lower) else { return nil }
         for (canonical, aliases) in synonyms {
-            if aliases.contains(where: { lower == $0 || lower.hasPrefix($0 + " ") || lower.hasSuffix(" " + $0) }) {
+            if aliases.contains(where: { matchesAliasWordBoundary(lower, alias: $0) }) {
                 return canonical
             }
         }
@@ -830,6 +881,46 @@ enum PaintToolResolver {
         return v == "1" || v == "true" || v == "selected" || v == "on"
     }
 
+    /// Detects the currently active paint tool from live Accessibility selection attributes.
+    static func selectedTool(in labels: [DesktopLabel],
+                             windowBounds: DesktopChange.PaintCanvasBounds? = nil) -> String? {
+        let winMinX = windowBounds?.minX ?? 0
+        let winMinY = windowBounds?.minY ?? 0
+        var best: (tool: String, score: Int)?
+        for label in labels where isLabelSelected(label) {
+            if let role = label.role, nonToolRoles.contains(role) { continue }
+            guard let tool = inferToolName(from: label.text) else { continue }
+            var score = 50
+            if (label.x >= winMinX && label.x < winMinX + 150) || (label.y >= winMinY && label.y < winMinY + 120) {
+                score += 25
+            }
+            if let role = label.role, toolControlRoles.contains(role) { score += 10 }
+            if best == nil || score > best!.score {
+                best = (tool, score)
+            }
+        }
+        return best?.tool
+    }
+
+    /// Picks a drawing tool to restore after clearing the canvas (`⌘A` + `⌫` leaves paint apps on Select).
+    static func preferredDrawingTool(priorTool: String?,
+                                     in labels: [DesktopLabel],
+                                     windowBounds: DesktopChange.PaintCanvasBounds? = nil) -> String? {
+        var candidates: [String] = []
+        if let prior = priorTool.map(canonicalName(for:)), isDrawingTool(prior) {
+            candidates.append(prior)
+        }
+        for fallback in ["pencil", "brush", "line"] where !candidates.contains(fallback) {
+            candidates.append(fallback)
+        }
+        for candidate in candidates {
+            if resolve(tool: candidate, in: labels, windowBounds: windowBounds) != nil {
+                return candidate
+            }
+        }
+        return nil
+    }
+
     static func resolve(tool rawName: String, in labels: [DesktopLabel],
                         windowBounds: DesktopChange.PaintCanvasBounds? = nil) -> (label: DesktopLabel, canonical: String, alreadySelected: Bool)? {
         let canonical = canonicalName(for: rawName)
@@ -840,13 +931,14 @@ enum PaintToolResolver {
 
         var best: (label: DesktopLabel, score: Int)?
         for label in labels {
+            if let role = label.role, nonToolRoles.contains(role) { continue }
             let text = label.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !text.isEmpty else { continue }
+            guard !text.isEmpty, !hasDisqualifyingModifier(text) else { continue }
             var score = 0
             if aliases.contains(text) {
                 score = 100
-            } else if aliases.contains(where: { text.hasPrefix($0 + " ") || text.hasSuffix(" " + $0) || text.contains($0) }) {
-                score = 70
+            } else if aliases.contains(where: { matchesAliasWordBoundary(text, alias: $0) }) {
+                score = 75
             } else {
                 continue
             }
@@ -854,13 +946,56 @@ enum PaintToolResolver {
             if (label.x >= winMinX && label.x < winMinX + 150) || (label.y >= winMinY && label.y < winMinY + 120) {
                 score += 25
             }
-            if label.role == "button" || label.role == "radio" || label.role == "checkbox" { score += 10 }
+            if let role = label.role, toolControlRoles.contains(role) { score += 10 }
             if best == nil || score > best!.score {
                 best = (label, score)
             }
         }
         guard let matched = best?.label else { return nil }
         return (matched, canonical, isLabelSelected(matched))
+    }
+
+    /// Resolves which drawing tool `canvas_shapes` should activate before dragging strokes.
+    /// Never trusts stale in-memory state: only skips clicking when live Accessibility confirms
+    /// a suitable drawing tool is already selected and `forceClick` is false.
+    static func resolveDrawingTool(requestedTool: String?,
+                                   hasCurves: Bool,
+                                   forceClick: Bool,
+                                   in labels: [DesktopLabel],
+                                   windowBounds: DesktopChange.PaintCanvasBounds? = nil) -> DrawingToolSelection? {
+        let requestedCanonical: String? = {
+            guard let requestedTool, !requestedTool.isEmpty else { return nil }
+            let canon = canonicalName(for: requestedTool)
+            if canon == "pencil" || canon == "brush" { return canon }
+            if canon == "line" && !hasCurves { return canon }
+            return "pencil"
+        }()
+
+        if requestedCanonical == nil && !forceClick,
+           let liveSelected = selectedTool(in: labels, windowBounds: windowBounds),
+           (liveSelected == "pencil" || liveSelected == "brush" || (!hasCurves && liveSelected == "line")),
+           let match = resolve(tool: liveSelected, in: labels, windowBounds: windowBounds) {
+            return DrawingToolSelection(label: match.label, canonical: match.canonical, needsClick: false)
+        }
+
+        let candidates: [String]
+        switch requestedCanonical {
+        case "brush":
+            candidates = hasCurves ? ["brush", "pencil"] : ["brush", "pencil", "line"]
+        case "line":
+            candidates = ["line", "pencil", "brush"]
+        default:
+            candidates = hasCurves ? ["pencil", "brush"] : ["pencil", "brush", "line"]
+        }
+
+        for candidate in candidates {
+            if let match = resolve(tool: candidate, in: labels, windowBounds: windowBounds) {
+                return DrawingToolSelection(label: match.label,
+                                            canonical: match.canonical,
+                                            needsClick: forceClick || !match.alreadySelected)
+            }
+        }
+        return nil
     }
 }
 
@@ -4801,6 +4936,7 @@ enum AgentExecutor {
     static var currentPaintCanvasBounds: DesktopChange.PaintCanvasBounds = .standard
     static var currentPaintWindowBounds: DesktopChange.PaintCanvasBounds? = nil
     static var currentPaintActiveTool: String? = nil
+    static var currentPaintToolStale: Bool = false
     static var currentDesktopLabels: [DesktopLabel] = []
 
     /// Returns the frontmost visible on-screen window bounds of a paint/canvas app normalized onto
@@ -6036,15 +6172,23 @@ enum AgentExecutor {
     private static func executeSelectTool(name: String, labels: [DesktopLabel],
                                           display: CGDirectDisplayID, overlay: DesktopOverlay,
                                           speed: CopilotActionSpeed) async throws -> String {
-        guard let match = PaintToolResolver.resolve(tool: name, in: labels, windowBounds: currentPaintWindowBounds) else {
+        let effectiveLabels: [DesktopLabel] = {
+            if !labels.isEmpty { return labels }
+            if let target = DesktopAccessibility.currentTarget(for: display) {
+                return DesktopAccessibility.read(target: target)
+            }
+            return []
+        }()
+        guard let match = PaintToolResolver.resolve(tool: name, in: effectiveLabels, windowBounds: currentPaintWindowBounds) else {
             throw AgentIssue("Couldn’t find a “\(name)” tool in the paint toolbar.")
         }
-        if match.alreadySelected {
+        if !currentPaintToolStale && match.alreadySelected {
             currentPaintActiveTool = match.canonical
             return "Tool \(match.canonical) is already selected."
         }
         _ = try await postInput(.click(x: match.label.x, y: match.label.y, button: .left, clicks: 1),
                                 display: display, overlay: overlay, speed: speed)
+        currentPaintToolStale = false
         currentPaintActiveTool = match.canonical
         return "Selected \(match.canonical) tool (\(match.label.text))."
     }
@@ -6066,31 +6210,58 @@ enum AgentExecutor {
             try await Task.sleep(for: .milliseconds(60))
             _ = try await postInput(.key(name: "backspace"), display: display, overlay: overlay, speed: speed)
             try await Task.sleep(for: .milliseconds(180))
+            // Command+A switches paint apps (e.g. ItsPaint) to the Select tool; invalidate stale tool state.
+            currentPaintActiveTool = nil
+            currentPaintToolStale = true
         }
 
-        let hasCurves = shapes.contains(where: \.prefersContinuousStroke)
-        let desiredTool: String? = {
-            if let tool, !tool.isEmpty { return PaintToolResolver.canonicalName(for: tool) }
-            if hasCurves || currentPaintActiveTool == "eraser" || currentPaintActiveTool == "line" {
-                return "pencil"
+        let effectiveLabels: [DesktopLabel] = {
+            if !labels.isEmpty { return labels }
+            if let target = DesktopAccessibility.currentTarget(for: display) {
+                return DesktopAccessibility.read(target: target)
             }
-            return nil
+            return []
         }()
+
+        let hasCurves = shapes.contains(where: \.prefersContinuousStroke)
+        let forceClick = clearFirst || currentPaintToolStale
         var effectiveTool = currentPaintActiveTool
-        if let desired = desiredTool {
-            let candidates = desired == "pencil" ? ["pencil", "brush"] : [desired]
-            for candidate in candidates {
-                if let match = PaintToolResolver.resolve(tool: candidate, in: labels, windowBounds: currentPaintWindowBounds) {
-                    if !match.alreadySelected && effectiveTool != match.canonical {
-                        _ = try await postInput(.click(x: match.label.x, y: match.label.y, button: .left, clicks: 1),
-                                                display: display, overlay: overlay, speed: speed)
-                        try await Task.sleep(for: .milliseconds(80))
-                    }
-                    effectiveTool = match.canonical
-                    currentPaintActiveTool = match.canonical
-                    break
-                }
+        if let selection = PaintToolResolver.resolveDrawingTool(
+            requestedTool: tool,
+            hasCurves: hasCurves,
+            forceClick: forceClick,
+            in: effectiveLabels,
+            windowBounds: currentPaintWindowBounds
+        ) {
+            if selection.needsClick {
+                _ = try await postInput(.click(x: selection.label.x, y: selection.label.y, button: .left, clicks: 1),
+                                        display: display, overlay: overlay, speed: speed)
+                try await Task.sleep(for: .milliseconds(80))
             }
+            effectiveTool = selection.canonical
+            currentPaintActiveTool = selection.canonical
+            currentPaintToolStale = false
+            VoiceTelemetry.shared.record(
+                stage: "action.paint_tool",
+                status: "ok",
+                meta: [
+                    "requested": tool ?? "auto",
+                    "resolved": selection.canonical,
+                    "label": selection.label.text,
+                    "clicked": selection.needsClick ? "true" : "false",
+                    "clear_first": clearFirst ? "true" : "false"
+                ]
+            )
+        } else {
+            VoiceTelemetry.shared.record(
+                stage: "action.paint_tool",
+                status: "miss",
+                meta: [
+                    "requested": tool ?? "auto",
+                    "labels": "\(effectiveLabels.count)",
+                    "clear_first": clearFirst ? "true" : "false"
+                ]
+            )
         }
         let useContinuous = (effectiveTool != "line")
 
