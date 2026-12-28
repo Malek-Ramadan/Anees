@@ -1431,6 +1431,9 @@ enum AgentAction: Equatable {
     case openFolder(name: String)
     case organizeFolder(folder: String, categories: [FolderCategoryPlan])
     case windowAction(operation: String, app: String?)
+    case systemControl(category: String, operation: String, target: String?, value: String?)
+    case systemQuery(topic: String)
+    case openSystemSetting(pane: String, targetApp: String?, settingQuery: String?, desiredState: String?, autoClose: Bool)
     case drawDiagram(title: String, nodes: [DiagramNode], edges: [DiagramEdge], browser: String?)
     case drawShapes(title: String, shapes: [DiagramShape], edges: [DiagramEdge], target: String?)
     case drawCanvasShapes(shapes: [CanvasShape], clearFirst: Bool, tool: String?)
@@ -1470,6 +1473,16 @@ enum AgentAction: Equatable {
             let verb = op == "close_window" ? "Close window" : op.capitalized
             if let app, !app.isEmpty { return "\(verb) \(app)" }
             return "\(verb) active window"
+        case .systemControl(let category, let operation, let target, let value):
+            let extra = [target, value].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
+            return extra.isEmpty ? "System \(category): \(operation)" : "System \(category): \(operation) (\(extra))"
+        case .systemQuery(let topic):
+            return "Check system \(topic)"
+        case .openSystemSetting(let pane, let targetApp, _, let desiredState, _):
+            if let targetApp, !targetApp.isEmpty, let desiredState, !desiredState.isEmpty {
+                return "System Settings (\(pane)): \(targetApp) → \(desiredState)"
+            }
+            return "Open System Settings (\(pane))"
         case .drawDiagram(let title, let nodes, _, let browser):
             let target = (browser == nil || browser == "draw.io") ? "draw.io" : "draw.io (\(browser!.capitalized))"
             return "Draw “\(title)” (\(nodes.count) components) in \(target)"
@@ -1553,6 +1566,9 @@ enum AgentAction: Equatable {
         case .openFolder: return "open_folder"
         case .organizeFolder: return "organize_folder"
         case .windowAction(let op, _): return op
+        case .systemControl: return "system_control"
+        case .systemQuery: return "system_query"
+        case .openSystemSetting: return "open_system_setting"
         case .drawDiagram: return "draw_diagram"
         case .drawShapes: return "draw_shapes"
         case .drawCanvasShapes: return "canvas_shapes"
@@ -1588,7 +1604,7 @@ struct AgentStep: Equatable {
 
     static let blockedBundleIDs: Set<String> = [
         "com.apple.Terminal", "com.googlecode.iterm2", "com.apple.Passwords",
-        "com.apple.keychainaccess", "com.apple.systempreferences", "com.apple.SecurityAgent",
+        "com.apple.keychainaccess", "com.apple.SecurityAgent",
         "local.qwen4.m4.chat.q4km", "local.qwen4.m4.chat.streaming"
     ]
 
@@ -1915,6 +1931,9 @@ struct AgentStep: Equatable {
         case "draw_line", "draw_stroke", "stroke": rawKind = "drag"
         case "canvas_shapes", "draw_canvas_shapes", "paint_shapes", "draw_canvas", "canvas_draw", "draw_svg": rawKind = "canvas_shapes"
         case "select_tool", "pick_tool", "use_tool", "choose_tool": rawKind = "select_tool"
+        case "system_control", "sys_control", "set_system", "system": rawKind = "system_control"
+        case "system_query", "system_status", "get_system_status", "query_system": rawKind = "system_query"
+        case "open_system_setting", "system_setting", "system_settings", "open_setting", "configure_setting": rawKind = "open_system_setting"
         case "open": rawKind = object["url"] != nil ? "open_url" : "open_app"
         default: rawKind = rawAction
         }
@@ -2391,6 +2410,47 @@ struct AgentStep: Equatable {
             let accent = OverlayStyleSettings.sanitizeHex(object["accent_color"] as? String)
             guard bg != nil || fg != nil || accent != nil else { return nil }
             action = .setOverlayStyle(backgroundHex: bg, textHex: fg, accentHex: accent)
+        case "system_control":
+            guard let cat = ((object["category"] as? String) ?? (object["setting"] as? String) ?? (object["domain"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !cat.isEmpty else { return nil }
+            let op = ((object["operation"] as? String) ?? (object["op"] as? String) ?? (object["command"] as? String) ?? "set").trimmingCharacters(in: .whitespacesAndNewlines)
+            let tgt = ((object["target"] as? String) ?? (object["device"] as? String) ?? (object["app"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let val: String?
+            if let s = (object["value"] as? String) ?? (object["level"] as? String) ?? (object["state"] as? String) {
+                val = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if let num = object["value"] as? NSNumber {
+                if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                    val = num.boolValue ? "on" : "off"
+                } else {
+                    val = "\(Int(num.doubleValue.rounded()))%"
+                }
+            } else {
+                val = nil
+            }
+            action = .systemControl(category: String(cat.prefix(48)), operation: String(op.prefix(48)), target: tgt.map { String($0.prefix(80)) }, value: val.map { String($0.prefix(80)) })
+        case "system_query":
+            let topic = ((object["topic"] as? String) ?? (object["category"] as? String) ?? (object["query"] as? String) ?? "overview").trimmingCharacters(in: .whitespacesAndNewlines)
+            action = .systemQuery(topic: topic.isEmpty ? "overview" : String(topic.prefix(48)))
+        case "open_system_setting":
+            let pane = ((object["pane"] as? String) ?? (object["category"] as? String) ?? (object["setting"] as? String) ?? "general").trimmingCharacters(in: .whitespacesAndNewlines)
+            let targetApp = ((object["target_app"] as? String) ?? (object["app"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let query = ((object["query"] as? String) ?? (object["setting_query"] as? String) ?? (object["option"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let desiredState: String?
+            if let s = (object["state"] as? String) ?? (object["desired_state"] as? String) ?? (object["value"] as? String) {
+                desiredState = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if let num = object["state"] as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() {
+                desiredState = num.boolValue ? "on" : "off"
+            } else {
+                desiredState = nil
+            }
+            let autoClose = boolVal("auto_close") || boolVal("close_after")
+            action = .openSystemSetting(
+                pane: pane.isEmpty ? "general" : String(pane.prefix(64)),
+                targetApp: targetApp.map { String($0.prefix(80)) },
+                settingQuery: query.map { String($0.prefix(100)) },
+                desiredState: desiredState.map { String($0.prefix(32)) },
+                autoClose: autoClose
+            )
         case "ask_user":
             let rawQuestion = (object["question"] as? String)
                 ?? (object["text"] as? String)
@@ -2656,6 +2716,8 @@ enum AgentFastPath {
         if norm == "اقفل النافذه" || norm == "اغلق النافذه" || norm == "اقفل الشباك" || norm == "اقفلها" || norm == "اغلقها" {
             return AgentStep(thought: "Closing active window", action: .windowAction(operation: "close_window", app: nil))
         }
+        if let sysSettingsStep = SystemSettingsIntent.parse(text) { return sysSettingsStep }
+        if let sysControlStep = SystemControlIntent.parse(text) { return sysControlStep }
         let arabicClosePat = #"^(?:اقفل|اغلق|قفل)\s+(?:تطبيق\s+|برنامج\s+|نافذه\s+)?(.+)$"#
         if let regex = try? NSRegularExpression(pattern: arabicClosePat),
            let match = regex.firstMatch(in: norm, range: NSRange(norm.startIndex..., in: norm)),
@@ -2949,6 +3011,12 @@ enum AgentFastPath {
         }
 
         // 0b. Natural scroll, navigation, window-control, and Finder folder fast-paths
+        if let sysSettingsStep = SystemSettingsIntent.parse(text) {
+            return sysSettingsStep
+        }
+        if let sysControlStep = SystemControlIntent.parse(text) {
+            return sysControlStep
+        }
         if lower.range(of: #"^(?:scroll\s+(?:all\s+the\s+way\s+)?down\s+(?:to|until)\s+(?:the\s+)?(?:end|bottom)(?:\s+of\s+(?:the\s+)?page)?|scroll\s+to\s+(?:the\s+)?(?:bottom|end)(?:\s+of\s+(?:the\s+)?page)?|go\s+to\s+(?:the\s+)?(?:bottom|end)(?:\s+of\s+(?:the\s+)?page)?)$"#, options: .regularExpression) != nil {
             return AgentStep(thought: "Scrolling to bottom of page", action: .hotkey(modifiers: ["command"], key: "down"))
         }
@@ -4823,12 +4891,21 @@ enum AgentPromptBuilder {
         return ["ارسم", "رسم", "امسح", "مثلث", "هرم"].contains { goal.contains($0) }
     }
 
+    static func isSystemControlGoal(_ goal: String) -> Bool {
+        let lower = goal.lowercased()
+        let cues = #"\b(?:brightness|volume|mute|unmute|dark\s+mode|light\s+mode|night\s+shift|true\s+tone|wi-?fi|bluetooth|airdrop|focus|do\s+not\s+disturb|dnd|battery|low\s+power|lock\s+screen|sleep|restart|shut\s*down|dock|stage\s+manager|menu\s+bar|notification|notifications|system\s+settings|system\s+preferences|privacy|security|firewall|filevault|keyboard\s+backlight|keyboard\s+language|input\s+source|trackpad|natural\s+scrolling|tap\s+to\s+click|hidden\s+files|printer|time\s+machine|wallpaper|screen\s+saver|spotlight|accessibility|reduce\s+motion|caffeinate|keep\s+awake)\b"#
+        if lower.range(of: cues, options: .regularExpression) != nil { return true }
+        return ["سطوع", "إضاءة", "اضاءة", "الصوت", "الوضع الداكن", "البطارية", "واي فاي", "بلوتوث", "إشعارات", "اشعارات", "إعدادات", "اعدادات", "الشاشة"].contains { goal.contains($0) }
+    }
+
+
     static func prompt(goal: String, frontApp: String, visibleApp: String? = nil, openApps: [String] = [],
                        recentContext: [String] = [], customInstructions: String = "",
                        step: Int, maxSteps: Int, history: [String],
                        preferOfflineDrawIO: Bool = false,
                        folderContext: (name: String, files: [String])? = nil,
-                       canvasSummary: String? = nil) -> String {
+                       canvasSummary: String? = nil,
+                       systemSnapshot: String? = nil) -> String {
         var lines = ["Goal: \(goal)"]
         let trimmedInstructions = customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedInstructions.isEmpty {
@@ -4846,6 +4923,9 @@ enum AgentPromptBuilder {
         let inPaintApp = isPaintOrCanvasApp(frontApp) || (visibleApp.map(isPaintOrCanvasApp) ?? false)
         if let canvasSummary, !canvasSummary.isEmpty, inPaintApp {
             lines.append("Canvas: \(canvasSummary)")
+        }
+        if let systemSnapshot, !systemSnapshot.isEmpty {
+            lines.append("System: \(systemSnapshot)")
         }
         if !history.isEmpty {
             let historyWindow = inPaintApp ? 6 : 3
@@ -4916,6 +4996,8 @@ enum AgentPromptBuilder {
             }
         } else if isEraseOrClear {
             lines.append("To undo or clear typed text/selection, prefer {\"action\":\"hotkey\",\"keys\":[\"command\",\"z\"]} or batch {\"steps\":[{\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]},{\"action\":\"key\",\"key\":\"backspace\"},{\"action\":\"done\",\"summary\":\"Cleared.\"}]} (use key delete in Excel; never key:command).")
+        }
+            lines.append("macOS settings priority: (1) Native {\"action\":\"system_control\",\"category\":\"brightness|volume|appearance|wifi|bluetooth|focus|power|dock|stage_manager|finder|keyboard|trackpad|media|printers|time_machine\",\"operation\":\"...\",\"value\":\"...\"} or {\"action\":\"system_query\",\"topic\":\"overview|battery|brightness|volume|wifi|bluetooth|storage|displays|windows\"}. (2) UI-only settings (e.g. per-app notifications, privacy panes): {\"action\":\"open_system_setting\",\"pane\":\"notifications|displays|sound|bluetooth|focus|privacy_security|...\",\"target_app\":\"Slack\",\"query\":\"Allow notifications\",\"state\":\"off\"}. Never bypass Touch ID/password dialogs — emit ask_user instead.")
         }
         lines.append("Return ONE JSON object only (single action or short steps batch; never bundle done after scroll/wait/drag).")
         return lines.joined(separator: "\n")
@@ -5011,6 +5093,12 @@ enum AgentExecutor {
             return try organizeFolder(named: folder, categories: categories)
         case .windowAction(let operation, let appName):
             return try await performWindowAction(operation: operation, appName: appName, display: display)
+        case .systemControl(let category, let operation, let target, let value):
+            return try await MacSystemController.executeControl(category: category, operation: operation, target: target, value: value, display: display)
+        case .systemQuery(let topic):
+            return try await MacSystemController.executeQuery(topic: topic, display: display)
+        case .tileWindows(let targets, let count, let layout, let displayIndex, let swapIndices, let restore):
+            return try await MacSystemSettingsNavigator.openAndNavigate(pane: pane, targetApp: targetApp, settingQuery: settingQuery, desiredState: desiredState, autoClose: autoClose)
         case .drawDiagram(let title, let nodes, let edges, let browser):
             return try await openDrawIO(title: title, nodes: nodes, edges: edges, shapes: [], target: browser)
         case .drawShapes(let title, let shapes, let edges, let target):
@@ -5845,7 +5933,7 @@ enum AgentExecutor {
         }.value
     }
 
-    private static func openApp(named rawName: String) async throws {
+    static func openApp(named rawName: String) async throws {
         let normalized = normalizeAppName(rawName)
         let lower = normalized.lowercased()
         let compactQuery = compactAlphanumeric(lower)
@@ -7040,7 +7128,7 @@ enum AgentExecutor {
         return "No matching files were found to organize in \(displayName)."
     }
 
-    private static func findRunningApp(named rawName: String?) -> NSRunningApplication? {
+    static func findRunningApp(named rawName: String?) -> NSRunningApplication? {
         let ownPID = ProcessInfo.processInfo.processIdentifier
         if let rawName, !rawName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let norm = normalizeAppName(rawName).lowercased()
