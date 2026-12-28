@@ -2059,6 +2059,46 @@ enum AgentFastPath {
         }
         return nil
     }
+
+    /// Recovery fast-path when the user says "I can't see it on the screen" / "Bring it to the front"
+    /// immediately after an app-launch turn (e.g. `... => Opened ItsPaint.`), re-surfacing the
+    /// app's window instead of burning multi-step vision clicks on whatever is behind it.
+    static func parseBringBackLastApp(
+        _ raw: String,
+        recentContext: [String],
+        resolveInstalledApp: (String) -> String? = { AgentExecutor.resolveInstalledAppName(named: $0, allowFuzzy: false) }
+    ) -> AgentStep? {
+        guard let last = recentContext.last else { return nil }
+        guard let arrowRange = last.range(of: " => ") else { return nil }
+        let outcome = String(last[arrowRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard outcome.hasPrefix("Opened ") else { return nil }
+        var appName = String(outcome.dropFirst("Opened ".count)).trimmingCharacters(in: CharacterSet(charactersIn: " .!"))
+        guard !appName.isEmpty, !appName.contains("/"), !appName.hasSuffix(" in Finder") else { return nil }
+        // Exclude website hosts (e.g. "www.youtube.com") unless they resolve to an actual installed app (e.g. "zoom.us", "draw.io").
+        guard let resolved = resolveInstalledApp(appName) else { return nil }
+        appName = resolved
+
+        var text = deduplicateRepeatedSentence(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 140, !text.contains(where: \.isNewline) else { return nil }
+        while let lastCh = text.last, [".", "!", "?", "؟", "،"].contains(lastCh) { text.removeLast() }
+        let leadIn = #"(?i)^(?:(?:hey\s+anees|anees|okay|ok|now|so|well|but|still)[,\s]+)*(?:(?:please)[,\s]+)*"#
+        if let r = text.range(of: leadIn, options: .regularExpression), !r.isEmpty {
+            text = String(text[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let lower = text.lowercased()
+        let recoveryPatterns = [
+            #"^(?:i\s+)?(?:can'?t|cannot|don'?t|do\s+not)\s+see\s+(?:it|the\s+app|the\s+window)(?:\s+(?:on\s+(?:the\s+|my\s+)?screen|here|anywhere))?$"#,
+            #"^(?:it'?s|it\s+is)\s+not\s+(?:on\s+(?:the\s+|my\s+)?screen|visible|showing|shown|here|in\s+front|open|opened)(?:\s+yet)?$"#,
+            #"^(?:it\s+)?(?:didn'?t|did\s+not)\s+(?:open|appear|show\s+up|come\s+up)$"#,
+            #"^(?:bring|show|focus|restore|unminimize)\s+(?:it|the\s+app|the\s+window)(?:\s+(?:to\s+(?:the\s+)?front|on\s+(?:the\s+)?screen|up|back))?$"#,
+            #"^(?:مش\s+شايفه|مش\s+ظاهر|مفتحش|ما\s+فتحش|هاته\s+قدام|اظهره)$"#
+        ]
+        guard recoveryPatterns.contains(where: { lower.range(of: $0, options: .regularExpression) != nil }) else {
+            return nil
+        }
+        return AgentStep(thought: "Bringing \(appName) to the screen", action: .openApp(name: appName))
+    }
+
     private static func parseDimensionedTable(_ text: String) -> AgentStep? {
         let lower = text.lowercased()
         guard lower.contains("table"),
@@ -4192,36 +4232,249 @@ enum AgentExecutor {
         try await Task.sleep(for: .milliseconds(350))
     }
 
+    /// Pure testable check over a `CGWindowListCopyWindowInfo` snapshot for whether `pid`
+    /// currently has at least one visible, normal-layer window on the active display/Space.
+    nonisolated static func hasVisibleOnScreenWindow(inWindowList list: [[String: Any]], pid: pid_t) -> Bool {
+        guard pid > 0 else { return false }
+        for info in list {
+            guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t, ownerPID == pid,
+                  let layer = info[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
+            if let alpha = info[kCGWindowAlpha as String] as? Double, alpha <= 0.01 { continue }
+            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: boundsDict),
+                  rect.width >= 60, rect.height >= 60 else { continue }
+            return true
+        }
+        return false
+    }
+
+    private nonisolated static func hasVisibleOnScreenWindowSync(pid: pid_t) -> Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        return hasVisibleOnScreenWindow(inWindowList: list, pid: pid)
+    }
+
+    private static func hasVisibleOnScreenWindow(pid: pid_t) async -> Bool {
+        await Task.detached(priority: .userInitiated) {
+            hasVisibleOnScreenWindowSync(pid: pid)
+        }.value
+    }
+
+    private static func waitForVisibleWindow(pid: pid_t, attempts: Int, stepMs: Int = 50) async throws -> Bool {
+        for _ in 0..<attempts {
+            if await hasVisibleOnScreenWindow(pid: pid) { return true }
+            try await Task.sleep(for: .milliseconds(stepMs))
+        }
+        return await hasVisibleOnScreenWindow(pid: pid)
+    }
+
+    nonisolated static func isNewWindowMenuTitle(_ raw: String) -> Bool {
+        let cleaned = raw
+            .trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r.…"))
+            .lowercased()
+        let allowed: Set<String> = [
+            "new", "new document", "new window", "new drawing", "new canvas",
+            "new file", "new blank document", "new untitled", "new image", "new sketch"
+        ]
+        return allowed.contains(cleaned)
+    }
+
+    /// Unminimizes Dock-minimized windows or raises existing AX windows for `pid` off the main actor.
+    private static func restoreAndRaiseAXWindows(for pid: pid_t) async -> Bool {
+        await Task.detached(priority: .userInitiated) {
+            guard AXIsProcessTrusted() else { return false }
+            let appEl = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(appEl, 0.2)
+            var winsRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsRef) == .success,
+                  let windows = winsRef as? [AXUIElement], !windows.isEmpty else {
+                return false
+            }
+            var touched = false
+            for win in windows {
+                var minRef: CFTypeRef?
+                let isMin = AXUIElementCopyAttributeValue(win, kAXMinimizedAttribute as CFString, &minRef) == .success &&
+                    (minRef as? Bool) == true
+                if isMin {
+                    _ = AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                    _ = AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
+                    _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+                    touched = true
+                }
+            }
+            if !touched, let first = windows.first {
+                _ = AXUIElementSetAttributeValue(first, kAXMainAttribute as CFString, kCFBooleanTrue)
+                _ = AXUIElementPerformAction(first, kAXRaiseAction as CFString)
+                touched = true
+            }
+            return touched
+        }.value
+    }
+
+    /// Triggers macOS LaunchServices reopen (`kAEReopenApplication` / Dock-click behavior)
+    /// without shell interpolation, switching Spaces or prompting document apps to open a window.
+    private static func reopenViaLaunchServices(appURL: URL) async {
+        let path = appURL.path
+        await Task.detached(priority: .userInitiated) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            process.arguments = [path]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try? process.run()
+            process.waitUntilExit()
+        }.value
+    }
+
+    /// Attempts `File -> New` (or `New Document` / `New Window`) through the app's AX menu bar off the main actor.
+    private static func pressFileNewMenuItem(for pid: pid_t) async -> Bool {
+        await Task.detached(priority: .userInitiated) {
+            guard AXIsProcessTrusted() else { return false }
+            let appEl = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(appEl, 0.2)
+            func children(_ el: AXUIElement) -> [AXUIElement] {
+                var ref: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &ref) == .success,
+                      let list = ref as? [AXUIElement] else { return [] }
+                return list
+            }
+            func title(_ el: AXUIElement) -> String {
+                var ref: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(el, kAXTitleAttribute as CFString, &ref) == .success,
+                      let s = ref as? String else { return "" }
+                return s.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            var barRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(appEl, kAXMenuBarAttribute as CFString, &barRef) == .success,
+                  let barVal = barRef, CFGetTypeID(barVal) == AXUIElementGetTypeID() else { return false }
+            let menuBar = barVal as! AXUIElement
+            let fileMenuItem = children(menuBar).first {
+                let t = title($0).lowercased()
+                return t == "file" || t == "ملف"
+            }
+            guard let fileMenuItem else { return false }
+            for submenu in children(fileMenuItem) {
+                for item in children(submenu) {
+                    let itemTitle = title(item)
+                    guard isNewWindowMenuTitle(itemTitle) else { continue }
+                    var enabledRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(item, kAXEnabledAttribute as CFString, &enabledRef) == .success,
+                       (enabledRef as? Bool) == false {
+                        continue
+                    }
+                    if AXUIElementPerformAction(item, kAXPressAction as CFString) == .success {
+                        return true
+                    }
+                }
+            }
+            return false
+        }.value
+    }
+
     private static func openApp(named rawName: String) async throws {
         let normalized = normalizeAppName(rawName)
         let lower = normalized.lowercased()
+        let compactQuery = compactAlphanumeric(lower)
         guard !lower.isEmpty,
-              !AgentStep.blockedAppNames.contains(rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()),
-              !AgentStep.blockedAppNames.contains(lower) else {
+              !isBlockedAppQuery(rawName, allowFuzzy: true),
+              !isBlockedAppQuery(normalized, allowFuzzy: true) else {
             throw AgentIssue("Blocked opening protected app \(rawName).")
         }
-        let runningURL = NSWorkspace.shared.runningApplications.first { running in
-            guard running.activationPolicy == .regular, running.processIdentifier != getpid() else { return false }
-            if let bid = running.bundleIdentifier, AgentStep.blockedBundleIDs.contains(bid) { return false }
-            guard let loc = running.localizedName?.lowercased(), !AgentStep.blockedAppNames.contains(loc) else { return false }
-            return loc == lower || loc.contains(lower)
-        }?.bundleURL
-        if let targetURL = findInstalledApp(named: normalized) ?? runningURL {
+        if let targetURL = findInstalledApp(named: normalized, allowFuzzy: false)
+            ?? findInstalledApp(named: normalized, allowFuzzy: true)
+            ?? findRunningApp(named: normalized)?.bundleURL {
             if let bundleID = Bundle(url: targetURL)?.bundleIdentifier,
                AgentStep.blockedBundleIDs.contains(bundleID) {
                 throw AgentIssue("Blocked opening protected app \(rawName).")
             }
+            let targetBundleID = Bundle(url: targetURL)?.bundleIdentifier
+            let wasAlreadyRunning = NSWorkspace.shared.runningApplications.contains { running in
+                !running.isTerminated && (
+                    (targetBundleID != nil && running.bundleIdentifier == targetBundleID) ||
+                    running.bundleURL?.standardizedFileURL == targetURL.standardizedFileURL
+                )
+            }
             let workspace = NSWorkspace.shared
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
+            config.hides = false
+            config.hidesOthers = false
             let launched = try await workspace.openApplication(at: targetURL, configuration: config)
+            let pid = launched.processIdentifier
+            let displayName = launched.localizedName ?? targetURL.deletingPathExtension().lastPathComponent
+            if launched.isHidden { launched.unhide() }
             launched.activate()
-            for _ in 0..<30 where NSWorkspace.shared.frontmostApplication?.processIdentifier != launched.processIdentifier {
+            for _ in 0..<30 where NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
                 try await Task.sleep(for: .milliseconds(80))
+            }
+
+            // Cold launches can take a moment after becoming frontmost to map their initial window.
+            let initialWaitAttempts = wasAlreadyRunning ? 4 : 24
+            var visible = try await waitForVisibleWindow(pid: pid, attempts: initialWaitAttempts, stepMs: 50)
+            var recoveryStage = "direct"
+
+            // Recovery 1: unminimize Dock-minimized windows or raise existing AX windows.
+            if !visible, await restoreAndRaiseAXWindows(for: pid) {
+                if launched.isHidden { launched.unhide() }
+                launched.activate()
+                visible = try await waitForVisibleWindow(pid: pid, attempts: 14, stepMs: 50)
+                if visible { recoveryStage = "ax_restore" }
+            }
+
+            // Recovery 2: LaunchServices reopen (`rapp` / Dock-click behavior) to switch Spaces
+            // or trigger `applicationShouldHandleReopen:hasVisibleWindows:` on document apps.
+            if !visible {
+                await reopenViaLaunchServices(appURL: targetURL)
+                if launched.isHidden { launched.unhide() }
+                launched.activate()
+                visible = try await waitForVisibleWindow(pid: pid, attempts: 20, stepMs: 50)
+                if visible { recoveryStage = "launchservices_reopen" }
+            }
+
+            // Recovery 3: for regular apps still running with 0 windows (e.g. NSDocument apps after
+            // closing the last document), trigger File -> New or Cmd+N while the app is frontmost.
+            if !visible, launched.activationPolicy == .regular, AXIsProcessTrusted() {
+                if launched.isHidden { launched.unhide() }
+                launched.activate()
+                for _ in 0..<15 where NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+                    try await Task.sleep(for: .milliseconds(40))
+                }
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+                    if await pressFileNewMenuItem(for: pid) {
+                        visible = try await waitForVisibleWindow(pid: pid, attempts: 20, stepMs: 50)
+                        if visible { recoveryStage = "menu_file_new" }
+                    }
+                    if !visible, let source = CGEventSource(stateID: .hidSystemState),
+                       let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_N), keyDown: true),
+                       let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_N), keyDown: false) {
+                        down.flags = .maskCommand
+                        up.flags = .maskCommand
+                        GlobalSafetyMonitor.shared.markSyntheticKeyboard()
+                        down.post(tap: .cghidEventTap)
+                        up.post(tap: .cghidEventTap)
+                        visible = try await waitForVisibleWindow(pid: pid, attempts: 20, stepMs: 50)
+                        if visible { recoveryStage = "cmd_n" }
+                    }
+                }
+            }
+
+            VoiceTelemetry.shared.record(
+                stage: "action.open_app_window",
+                status: visible ? "ok" : "miss",
+                meta: [
+                    "app": displayName,
+                    "already_running": wasAlreadyRunning ? "true" : "false",
+                    "window_visible": visible ? "true" : "false",
+                    "recovery": recoveryStage
+                ]
+            )
+            if launched.activationPolicy == .regular && !visible {
+                throw AgentIssue("\(displayName) is running, but no visible window appeared on this screen. Check the Dock or another desktop Space.")
             }
             return
         }
-        if lower == "draw.io" || lower == "drawio" || lower == "diagrams.net" {
+        if lower == "draw.io" || compactQuery == "drawio" || lower == "diagrams.net" {
             if let url = URL(string: "https://app.diagrams.net/?splash=0") {
                 try await openURL(url, browser: "chrome")
                 return

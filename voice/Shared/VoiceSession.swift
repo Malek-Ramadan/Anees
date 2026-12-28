@@ -874,7 +874,8 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 if initialHistory.isEmpty,
                    let fastStep = AgentFastPath.parse(effectiveGoal,
                                                       preferredBrowser: effectiveBrowser,
-                                                      activeSearchSite: activeBrowserSite) {
+                                                      activeSearchSite: activeBrowserSite)
+                    ?? AgentFastPath.parseBringBackLastApp(effectiveGoal, recentContext: self.recentAgentContext) {
                     instantPlan = [fastStep]
                     VoiceTelemetry.shared.end(fastSpan, status: "hit", meta: ["action": fastStep.action.kindName])
                     metrics.route = "fast_path"
