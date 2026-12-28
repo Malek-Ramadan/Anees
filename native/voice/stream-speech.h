@@ -163,6 +163,7 @@ struct SpeechStream {
     struct Caption {
         SpeechStream &stream;
         Turn &turn;
+        bool emitPartial;
         NSMutableString *text=[NSMutableString new];
         bool overflow=false;
         static void append(whisper_context *,whisper_state *state,int added,void *ptr){
@@ -178,14 +179,14 @@ struct SpeechStream {
                 if(c.text.length+part.length>8192){c.overflow=true;return;}
                 [c.text appendString:part];
             }
-            if(c.text.length>before) c.stream.update(c.turn,@"partial",c.text);
+            if(c.emitPartial && c.text.length>before) c.stream.update(c.turn,@"partial",c.text);
         }
     };
 
     NSString *decode(Turn &turn,SpeechModels &models,size_t begin,size_t end,bool preview){
         models.loadSpeech();
         if(turn.cancelled) return nil;
-        Caption caption{*this,turn};
+        Caption caption{*this,turn,preview};
         auto params=SpeechModels::options();
         if(turn.language){
             // Keep Whisper's native full 30-second encoder window (audio_ctx = 0).
