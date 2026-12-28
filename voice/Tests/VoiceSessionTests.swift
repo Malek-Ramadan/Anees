@@ -342,6 +342,7 @@ extension VoiceSessionTests {
 #endif
 
 #if os(macOS)
+import AVFoundation
 import ScreenCaptureKit
 extension VoiceSessionTests {
     func testLiveScreenSettingsAndAudioScope() throws {
@@ -2675,3 +2676,215 @@ extension VoiceSessionTests {
         session.end()
     }
 }
+
+#if os(macOS)
+extension VoiceSessionTests {
+    func testInstalledAppCamelCaseCompactPhoneticMatchingAndParserFixes() throws {
+        func entry(_ stem: String, display: String? = nil, bundle: String? = nil) -> AgentExecutor.InstalledAppEntry {
+            AgentExecutor.InstalledAppEntry(
+                name: display ?? stem,
+                stem: stem,
+                display: display,
+                bundleName: bundle,
+                url: URL(fileURLWithPath: "/Applications/\(stem).app")
+            )
+        }
+        let catalog = [
+            entry("ItsPaint"),
+            entry("OneDrive"),
+            entry("AnyDesk"),
+            entry("NordVPN"),
+            entry("ChatGPT"),
+            entry("Microsoft OneNote"),
+            entry("Microsoft Teams"),
+            entry("zoom.us", display: "zoom.us"),
+            entry("App Store"),
+            entry("Automator"),
+            entry("Anghami"),
+            entry("Spotify"),
+            entry("QuickTime Player"),
+            entry("Notes"),
+            entry("Mail")
+        ]
+
+        // 1. Exact, CamelCase-split, apostrophe, and punctuation-insensitive matches (allowFuzzy: false).
+        XCTAssertEqual(AgentExecutor.matchInstalledApp(named: "ItsPaint", in: catalog)?.name, "ItsPaint")
+        XCTAssertEqual(AgentExecutor.matchInstalledApp(named: "its paint", in: catalog)?.name, "ItsPaint")
+        XCTAssertEqual(AgentExecutor.matchInstalledApp(named: "it's paint", in: catalog)?.name, "ItsPaint")
+        XCTAssertEqual(AgentExecutor.matchInstalledApp(named: "the its paint app", in: catalog)?.name, "ItsPaint")
+        XCTAssertEqual(AgentExecutor.matchInstalledApp(named: "paint", in: catalog)?.name, "ItsPaint")
+        XCTAssertEqual(AgentExecutor.matchInstalledApp(named: "one drive", in: catalog)?.name, "OneDrive")
+        XCTAssertEqual(AgentExecutor.matchInstalledApp(named: "any desk", in: catalog)?.name, "AnyDesk")
+        XCTAssertEqual(AgentExecutor.matchInstalledApp(named: "nord vpn", in: catalog)?.name, "NordVPN")
+        XCTAssertEqual(AgentExecutor.matchInstalledApp(named: "chat gpt", in: catalog)?.name, "ChatGPT")
+        XCTAssertEqual(AgentExecutor.matchInstalledApp(named: "one note", in: catalog)?.name, "Microsoft OneNote")
+        XCTAssertEqual(AgentExecutor.matchInstalledApp(named: "teams", in: catalog)?.name, "Microsoft Teams")
+        XCTAssertEqual(AgentExecutor.matchInstalledApp(named: "zoom", in: catalog)?.name, "zoom.us")
+        XCTAssertEqual(AgentExecutor.matchInstalledApp(named: "appstore", in: catalog)?.name, "App Store")
+        XCTAssertEqual(AgentExecutor.matchInstalledApp(named: "app store", in: catalog)?.name, "App Store")
+        XCTAssertEqual(AgentExecutor.matchInstalledApp(named: "quick time", in: catalog)?.name, "QuickTime Player")
+        XCTAssertEqual(AgentExecutor.matchInstalledApp(named: "notes", in: catalog)?.name, "Notes")
+
+        // Strict mode does not guess phonetic mishearings so on-screen AX labels can match first.
+        XCTAssertNil(AgentExecutor.matchInstalledApp(named: "its bend", in: catalog, allowFuzzy: false))
+        XCTAssertNil(AgentExecutor.matchInstalledApp(named: "its bent", in: catalog, allowFuzzy: false))
+
+        // 2. Phonetic & typo-tolerant fuzzy matches for ASR mishearings (allowFuzzy: true).
+        XCTAssertEqual(AgentExecutor.phoneticKey("ItsPaint"), AgentExecutor.phoneticKey("its bend"))
+        XCTAssertEqual(AgentExecutor.phoneticKey("ItsPaint"), AgentExecutor.phoneticKey("its bent"))
+        XCTAssertEqual(AgentExecutor.matchInstalledApp(named: "its bend", in: catalog, allowFuzzy: true)?.name, "ItsPaint")
+        XCTAssertEqual(AgentExecutor.matchInstalledApp(named: "its bent", in: catalog, allowFuzzy: true)?.name, "ItsPaint")
+        XCTAssertEqual(AgentExecutor.matchInstalledApp(named: "it's pant", in: catalog, allowFuzzy: true)?.name, "ItsPaint")
+        XCTAssertEqual(AgentExecutor.matchInstalledApp(named: "north vpn", in: catalog, allowFuzzy: true)?.name, "NordVPN")
+        XCTAssertEqual(AgentExecutor.matchInstalledApp(named: "one thrive", in: catalog, allowFuzzy: true)?.name, "OneDrive")
+        XCTAssertEqual(AgentExecutor.matchInstalledApp(named: "anghamie", in: catalog, allowFuzzy: true)?.name, "Anghami")
+        XCTAssertEqual(AgentExecutor.matchInstalledApp(named: "spotfy", in: catalog, allowFuzzy: true)?.name, "Spotify")
+
+        // 3. Strict negative, ambiguity, and security blocklist checks.
+        for rejected in [
+            "auto", "bend", "bent", "new mail", "first video", "this tab", "its best",
+            "player", "client", "Terminal", "termenal", "System Settings", "system setting",
+            "key chain", "pass words", "Anees", "activity moniter"
+        ] {
+            XCTAssertNil(AgentExecutor.matchInstalledApp(named: rejected, in: catalog, allowFuzzy: true), rejected)
+        }
+        let ambiguous = [entry("NotePad"), entry("NotePod")]
+        XCTAssertNil(AgentExecutor.matchInstalledApp(named: "note pud", in: ambiguous, allowFuzzy: true))
+
+        // 4. Fast-path routing & window action grammar polish.
+        let exactItsPaint = try XCTUnwrap(AgentFastPath.parse(
+            "Open its paint.",
+            resolveInstalledApp: { AgentExecutor.matchInstalledApp(named: $0, in: catalog, allowFuzzy: false)?.name }
+        ))
+        XCTAssertEqual(exactItsPaint.action, .openApp(name: "ItsPaint"))
+        XCTAssertEqual(exactItsPaint.thought, "Opening ItsPaint")
+
+        let fuzzyItsBend = try XCTUnwrap(AgentFastPath.parseFuzzyAppOpen(
+            "Open its bend.",
+            resolveInstalledApp: { AgentExecutor.matchInstalledApp(named: $0, in: catalog, allowFuzzy: true)?.name }
+        ))
+        XCTAssertEqual(fuzzyItsBend.action, .openApp(name: "ItsPaint"))
+
+        let fuzzyItsBent = try XCTUnwrap(AgentFastPath.parseFuzzyAppOpen(
+            "Open its bent.",
+            resolveInstalledApp: { AgentExecutor.matchInstalledApp(named: $0, in: catalog, allowFuzzy: true)?.name }
+        ))
+        XCTAssertEqual(fuzzyItsBent.action, .openApp(name: "ItsPaint"))
+
+        let fuzzyArabic = try XCTUnwrap(AgentFastPath.parseFuzzyAppOpen(
+            "افتح its bent",
+            resolveInstalledApp: { AgentExecutor.matchInstalledApp(named: $0, in: catalog, allowFuzzy: true)?.name }
+        ))
+        XCTAssertEqual(fuzzyArabic.action, .openApp(name: "ItsPaint"))
+
+        XCTAssertNil(AgentFastPath.parseFuzzyAppOpen(
+            "Open its bend and draw a triangle",
+            resolveInstalledApp: { AgentExecutor.matchInstalledApp(named: $0, in: catalog, allowFuzzy: true)?.name }
+        ))
+        XCTAssertNil(AgentFastPath.parseFuzzyAppOpen(
+            "Open termenal",
+            resolveInstalledApp: { AgentExecutor.matchInstalledApp(named: $0, in: catalog, allowFuzzy: true)?.name }
+        ))
+
+        let minTeams = try XCTUnwrap(AgentFastPath.parse("Minimize Teams."))
+        XCTAssertEqual(minTeams.thought, "Minimizing Teams")
+
+        // 5. Parser resilience for real failure patterns captured in voice telemetry logs.
+        let askWithText = try XCTUnwrap(AgentStep.parse(#"{"action":"ask_user","text":"I'm not sure what 'its bent' refers to. Could you clarify?"}"#))
+        XCTAssertEqual(askWithText.action, .askUser(question: "I'm not sure what 'its bent' refers to. Could you clarify?"))
+
+        let diagramAsDrag = try XCTUnwrap(AgentStep.parse(#"{"action":"draw_diagram","from_x":400,"from_y":300,"to_x":600,"to_y":500}"#))
+        XCTAssertEqual(diagramAsDrag.action, .drag(fromX: 400, fromY: 300, toX: 600, toY: 500))
+
+        let planDiagramAsDrag = AgentStep.parsePlan(#"{"steps":[{"action":"draw_diagram","element_id":null,"from_x":300,"from_y":400,"to_x":450,"to_y":250}]}"#)
+        XCTAssertEqual(planDiagramAsDrag.map(\.action), [.drag(fromX: 300, fromY: 400, toX: 450, toY: 250)])
+
+        let arrayPairClick = try XCTUnwrap(AgentStep.parse(#"{"action":"click","x":[82,152],"y":[152]}"#))
+        XCTAssertEqual(arrayPairClick.action, .click(x: 82, y: 152, button: .left, clicks: 1))
+
+        XCTAssertTrue(AgentStep.parseFailureHint(#"{"action":"left_click","coordinates":[null,null]}"#).contains("never null"))
+        XCTAssertTrue(AgentStep.parseFailureHint(#"{"action":"draw_diagram","from_x":400}"#).contains("drag"))
+
+        // 6. Window visibility check, File->New menu filter, and post-open visibility recovery fast-path.
+        let pid: pid_t = 4242
+        let visibleWin: [String: Any] = [
+            kCGWindowOwnerPID as String: pid,
+            kCGWindowLayer as String: 0,
+            kCGWindowAlpha as String: 1.0,
+            kCGWindowBounds as String: ["X": 100, "Y": 100, "Width": 900, "Height": 700] as NSDictionary
+        ]
+        let tinyStatusBarItem: [String: Any] = [
+            kCGWindowOwnerPID as String: pid,
+            kCGWindowLayer as String: 25,
+            kCGWindowAlpha as String: 1.0,
+            kCGWindowBounds as String: ["X": 1200, "Y": 0, "Width": 28, "Height": 24] as NSDictionary
+        ]
+        let transparentWindow: [String: Any] = [
+            kCGWindowOwnerPID as String: pid,
+            kCGWindowLayer as String: 0,
+            kCGWindowAlpha as String: 0.0,
+            kCGWindowBounds as String: ["X": 100, "Y": 100, "Width": 900, "Height": 700] as NSDictionary
+        ]
+        XCTAssertTrue(AgentExecutor.hasVisibleOnScreenWindow(inWindowList: [tinyStatusBarItem, visibleWin], pid: pid))
+        XCTAssertFalse(AgentExecutor.hasVisibleOnScreenWindow(inWindowList: [tinyStatusBarItem, transparentWindow], pid: pid))
+        XCTAssertFalse(AgentExecutor.hasVisibleOnScreenWindow(inWindowList: [visibleWin], pid: 9999))
+
+        XCTAssertTrue(AgentExecutor.isNewWindowMenuTitle("New"))
+        XCTAssertTrue(AgentExecutor.isNewWindowMenuTitle("New Document…"))
+        XCTAssertTrue(AgentExecutor.isNewWindowMenuTitle("New Drawing"))
+        XCTAssertTrue(AgentExecutor.isNewWindowMenuTitle("New Window"))
+        XCTAssertFalse(AgentExecutor.isNewWindowMenuTitle("New Tab"))
+        XCTAssertFalse(AgentExecutor.isNewWindowMenuTitle("New Folder"))
+        XCTAssertFalse(AgentExecutor.isNewWindowMenuTitle("New Private Window"))
+
+        let resolveCatalog: (String) -> String? = {
+            AgentExecutor.matchInstalledApp(named: $0, in: catalog, allowFuzzy: false)?.name
+        }
+        let bringBack = try XCTUnwrap(AgentFastPath.parseBringBackLastApp(
+            "I can't see it on the screen.",
+            recentContext: ["Open its paint. => Opened ItsPaint."],
+            resolveInstalledApp: resolveCatalog
+        ))
+        XCTAssertEqual(bringBack.action, .openApp(name: "ItsPaint"))
+        XCTAssertEqual(AgentFastPath.parseBringBackLastApp(
+            "It's not visible",
+            recentContext: ["Open its paint. => Opened ItsPaint."],
+            resolveInstalledApp: resolveCatalog
+        )?.action, .openApp(name: "ItsPaint"))
+        XCTAssertNil(AgentFastPath.parseBringBackLastApp(
+            "I can't see it on the screen.",
+            recentContext: ["Open YouTube => Opened www.youtube.com."],
+            resolveInstalledApp: resolveCatalog
+        ))
+        XCTAssertNil(AgentFastPath.parseBringBackLastApp(
+            "I can't see it on the screen.",
+            recentContext: ["Open Apple video => Clicking “Apple video”"],
+            resolveInstalledApp: resolveCatalog
+        ))
+
+        // 7. DesktopStream drops oldest system-audio chunks under backpressure and ignores transient blank/suspended frames.
+        let fmt = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        var buffers: [AVAudioPCMBuffer] = []
+        var totalFrames = 0
+        for idx in 0..<5 {
+            let buf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 8_000))
+            buf.frameLength = 8_000
+            buf.floatChannelData?[0][0] = Float(idx)
+            buffers.append(buf)
+            totalFrames += Int(buf.frameLength)
+            DesktopStream.trimAudioQueue(&buffers, totalFrames: &totalFrames, maxFrames: 24_000, maxBuffers: 4)
+        }
+        XCTAssertEqual(buffers.count, 3)
+        XCTAssertEqual(totalFrames, 24_000)
+        XCTAssertEqual(buffers.first?.floatChannelData?[0][0], 2)
+        XCTAssertEqual(buffers.last?.floatChannelData?[0][0], 4)
+
+        XCTAssertTrue(DesktopStream.shouldIgnoreFrameStatus(.idle, hasImageBuffer: false))
+        XCTAssertTrue(DesktopStream.shouldIgnoreFrameStatus(.blank, hasImageBuffer: false))
+        XCTAssertTrue(DesktopStream.shouldIgnoreFrameStatus(.suspended, hasImageBuffer: false))
+        XCTAssertTrue(DesktopStream.shouldIgnoreFrameStatus(.started, hasImageBuffer: false))
+        XCTAssertFalse(DesktopStream.shouldIgnoreFrameStatus(.complete, hasImageBuffer: true))
+        XCTAssertFalse(DesktopStream.shouldIgnoreFrameStatus(.stopped, hasImageBuffer: false))
+    }
+}
+#endif
