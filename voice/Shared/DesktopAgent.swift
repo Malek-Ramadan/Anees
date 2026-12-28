@@ -3200,6 +3200,27 @@ enum AgentPromptBuilder {
         return false
     }
 
+
+    /// True only when the user asks for custom semantic grouping (e.g. by project, client, topic,
+    /// or specific custom folder names) rather than standard file-type categorization.
+    static func wantsCustomSemanticCategories(_ goal: String) -> Bool {
+        let lower = goal.lowercased()
+        let customPatterns = [
+            #"\b(?:by|into|for)\s+(?:project|projects|client|clients|topic|topics|subject|subjects|theme|themes|year|years|month|months|date|dates|person|people|team|teams|department|departments|work\s+and\s+personal|personal\s+and\s+work)\b"#,
+            #"\b(?:named|called)\s+"#
+        ]
+        if customPatterns.contains(where: { lower.range(of: $0, options: .regularExpression) != nil }) {
+            return true
+        }
+        return ["حسب المشروع", "حسب العميل", "حسب الموضوع", "حسب التاريخ", "حسب السنة"].contains { goal.contains($0) }
+    }
+
+    static func isVisualAttributeGoal(_ goal: String) -> Bool {
+        let lower = goal.lowercased()
+        let visualCues = #"\b(?:red|blue|green|yellow|black|white|orange|purple|pink|brown|gray|grey|gold|silver|scarf|shirt|hat|jacket|glasses|dress|coat|wearing|holding|smiling|thumbnail|photo|picture|portrait|background|color|colour|looks?\s+like|icon\s+with)\b"#
+        return lower.range(of: visualCues, options: .regularExpression) != nil
+    }
+
     static func prompt(goal: String, frontApp: String, visibleApp: String? = nil, openApps: [String] = [],
                        recentContext: [String] = [], customInstructions: String = "",
                        step: Int, maxSteps: Int, history: [String],

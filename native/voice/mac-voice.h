@@ -285,7 +285,7 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
                 Engine::checkPreload(c,true);
                 if(stopped()) throw Cancelled();
                 Options o;
-                o.ctx=4096; o.limit=agent?1024:192; o.thinking=false; o.forbidThinking=true;
+                o.ctx=4096; o.limit=agent?(stamp?320:1024):192; o.thinking=false; o.forbidThinking=true;
                 o.keepWarm=true; o.timings=false; o.spare=true; o.seed=std::random_device{}();
                 o.greedy = (stamp != nil || agent); // Keep live descriptions and action proposals reproducible.
                 ChatSession *session=nullptr;
@@ -373,7 +373,16 @@ static Visual voiceProject(VisionEncoder &encoder,NSData *rgb,NSInteger width,NS
                         if(ocr.length){
                             auto recognized=self->warmTokenizer->encode(string("\n")+ocr.UTF8String+"\n");
                             const size_t uiLimit = agent ? 240 : 512;
-                            if(stamp && recognized.size()>uiLimit) recognized.resize(uiLimit);
+                            if(stamp && recognized.size()>uiLimit){
+                                // Trim at a clean line boundary so coordinates and labels are never sliced mid-line.
+                                size_t cut=uiLimit;
+                                while(cut>32){
+                                    const auto &p=self->warmTokenizer->piece(recognized[cut-1]);
+                                    if(p.find('\n')!=string::npos) break;
+                                    --cut;
+                                }
+                                recognized.resize(cut>32 ? cut : uiLimit);
+                            }
                             prefix.insert(prefix.end(),recognized.begin(),recognized.end());
                         }
                         append("\nUser request:\n");

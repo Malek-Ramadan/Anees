@@ -528,7 +528,7 @@ enum DesktopAccessibility {
         return false
     }
 
-    static func formatCompact(_ labels: [DesktopLabel], goal: String? = nil, maxItems: Int = 28, maxChars: Int = 1200) -> String {
+    static func formatCompact(_ labels: [DesktopLabel], goal: String? = nil, maxItems: Int = 22, maxChars: Int = 780) -> String {
         guard !labels.isEmpty else { return "UI: (use vision frame)" }
         let keywords = goalTokens(from: goal)
         func keywordOverlap(_ item: DesktopLabel) -> Int {
@@ -544,6 +544,9 @@ enum DesktopAccessibility {
             var s = item.rolePriority * 10
             if item.isFocused { s += 200 }
             if item.role == "field" || item.role == "search" { s += 30 }
+            // Favor main-content area (y >= 140, x >= 90) so top toolbar chrome doesn't crowd out
+            // files, videos, or page controls.
+            if item.y >= 140 && item.x >= 90 { s += 14 }
             if (item.role == "link" || item.role == "heading"), item.y >= 175, item.text.count >= 12 {
                 s += 8
             }
@@ -920,6 +923,7 @@ final class LiveDesktop: ObservableObject {
     private let sound = DesktopSound()
     private var latest: DesktopEvidence?
     private var latestFrameSignature: UInt64?
+    private var latestHighDetail = false
     private var cachedAxLabels: (stamp: String, sig: UInt64, at: ContinuousClock.Instant, labels: [DesktopLabel])?
     private var cachedOcrLabels: (stamp: String, sig: UInt64, at: ContinuousClock.Instant, labels: [DesktopLabel])?
     var ocrFallbackOverride: ((DesktopFrame) -> [DesktopLabel])?
@@ -1075,7 +1079,7 @@ final class LiveDesktop: ObservableObject {
     }
     private(set) var lastProcessTimings = ProcessTimings()
 
-    private func process(_ source: DesktopFrame) async throws {
+    private func process(_ source: DesktopFrame, highDetail: Bool = false) async throws {
         let frame: DesktopFrame
         if source.stamp == latest?.frame.stamp {
             frame = DesktopFrame(display: source.display, image: source.image)
@@ -1085,7 +1089,7 @@ final class LiveDesktop: ObservableObject {
         defer { processing = false }
         let visual = self.visual
         let isAgent = self.agentMode
-        let maxArea: Double = isAgent ? 49152.0 : 147456.0
+        let maxArea: Double = isAgent ? (highDetail ? 98304.0 : 49152.0) : 147456.0
         let imgW = frame.image.width
         let imgH = frame.image.height
         let axTarget = DesktopAccessibility.currentTarget(for: frame.display)
@@ -1093,7 +1097,7 @@ final class LiveDesktop: ObservableObject {
         let precomputedLabels: [DesktopLabel]? = {
             guard let cached = cachedAxLabels else { return nil }
             if cached.stamp == frame.stamp { return cached.labels }
-            if cached.sig == frameSig && cached.at.duration(to: .now) < .seconds(2) { return cached.labels }
+            if cached.sig == frameSig && cached.at.duration(to: .now) < .seconds(3) { return cached.labels }
             return nil
         }()
 
@@ -1157,6 +1161,7 @@ final class LiveDesktop: ObservableObject {
         lastProcessTimings = ProcessTimings(axMs: axMs, resizeMs: resizeMs, visionProjectMs: visionMs)
         latest = DesktopEvidence(frame: frame, labels: labels, processed: .now, audio: "")
         latestFrameSignature = frameSig
+        latestHighDetail = highDetail
         preview = frame.image
         projectionCount += 1
     }
@@ -1216,7 +1221,7 @@ final class LiveDesktop: ObservableObject {
 
     /// Pin exactly the frame at the request boundary. Later frames remain
     /// available for validation, but cannot displace this generation's input.
-    func reserve() async throws -> DesktopEvidence {
+    func reserve(highDetail: Bool = false) async throws -> DesktopEvidence {
         let span = VoiceTelemetry.shared.begin("evidence.reserve")
         guard !reserved, running, let frame = newest else {
             VoiceTelemetry.shared.end(span, status: "error", meta: ["error": "no_frame"])
@@ -1227,18 +1232,21 @@ final class LiveDesktop: ObservableObject {
             while processing && running { try await Task.sleep(for: .milliseconds(20)) }
             guard running, !Task.isCancelled else { throw CancellationError() }
             let currentSig = Self.frameSignature(frame.image)
+            let detailSatisfied = !highDetail || latestHighDetail
             let cacheHit = latest != nil &&
+                detailSatisfied &&
                 (latest!.frame.stamp == frame.stamp || latestFrameSignature == currentSig) &&
                 latest!.processed.duration(to: .now) <= .seconds(12)
             if !cacheHit {
-                try await process(frame)
+                try await process(frame, highDetail: highDetail)
             } else {
                 lastProcessTimings = ProcessTimings()
             }
             guard let latest else { throw ScreenFailure(message: "No desktop context is available.") }
             VoiceTelemetry.shared.end(span, status: cacheHit ? "hit" : "miss", meta: [
                 "labels": "\(latest.labels.count)",
-                "source": "ax"
+                "source": "ax",
+                "detail": highDetail ? "high" : "standard"
             ])
             return DesktopEvidence(frame: latest.frame, labels: latest.labels, processed: latest.processed, audio: sound.evidence)
         } catch {
@@ -1253,6 +1261,7 @@ final class LiveDesktop: ObservableObject {
     func invalidateProjection() {
         latest = nil
         latestFrameSignature = nil
+        latestHighDetail = false
         reserved = false
     }
 

@@ -435,8 +435,9 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 guard let self, self.epoch == turn, self.phase == .listening || self.phase == .transcribing else { return }
                 let wasEmpty = self.caption.isEmpty
                 self.caption = text
-                if wasEmpty && !text.isEmpty && self.cloud == nil {
-                    // Speculative preparation while user is still speaking: ramp FPS and pre-warm frame/OCR.
+                if wasEmpty && !text.isEmpty && self.phase == .listening && self.cloud == nil {
+                    // Speculative preparation ONLY while the user is actively speaking (never during
+                    // post-endpoint final transcription, which would waste vision projection on fast-path turns).
                     self.desktop?.prepareSpeculatively()
                     self.provider?.warmModel?(self.selection, mode: self.mode)
                 }
@@ -1143,6 +1144,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 let preferOfflineDrawIO = AgentExecutor.findInstalledApp(named: "draw.io") != nil
                 let simpleOpenApp = AgentPromptBuilder.isSimpleOpenAppGoal(effectiveGoal)
                 let singleClickGoal = AgentPromptBuilder.isSingleClickGoal(effectiveGoal)
+                let wantsHighDetailVision = AgentPromptBuilder.isVisualAttributeGoal(effectiveGoal)
                 // Carry prior goal keywords into UI ranking when a follow-up references the previous turn
                 // (e.g. "It's not opened yet." after "Open Apple will never make a Mac like this again.").
                 let uiSearchGoal: String = {
@@ -1201,7 +1203,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         } else {
                             self.agentProgress = "Step \(stepNum)/\(maxSteps) · Reading live screen…"
                             self.phase = .readingScreen
-                            var reservedEvidence = try await desk.reserve()
+                            var reservedEvidence = try await desk.reserve(highDetail: wantsHighDetailVision)
                             stepAxMs = desk.lastProcessTimings.axMs
                             stepVisionMs = desk.lastProcessTimings.visionProjectMs
                             metrics.axMs += stepAxMs
