@@ -3347,8 +3347,8 @@ enum AgentPromptBuilder {
         if goalLower.contains("copy") || goalLower.contains("paste") || goal.contains("انسخ") || goal.contains("الصق") {
             lines.append("Copy/paste: prefer {\"action\":\"copy_paste\",\"from_x\":X,\"from_y\":Y,\"to_x\":X2,\"to_y\":Y2} when both fields are visible; otherwise batch {\"steps\":[click source, hotkey [\"command\",\"a\"], hotkey [\"command\",\"c\"], click target, hotkey [\"command\",\"v\"], done]}.")
         }
-        if goalLower.contains("remove") || goalLower.contains("delete") || goalLower.contains("clear") || goalLower.contains("erase") {
-            lines.append("To clear/delete a table or selection, batch {\"steps\":[{\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]},{\"action\":\"key\",\"key\":\"delete\"},{\"action\":\"done\",\"summary\":\"Cleared.\"}]} (use key backspace in text editors; never key:command).")
+        if goalLower.contains("remove") || goalLower.contains("delete") || goalLower.contains("clear") || goalLower.contains("erase") || goalLower.contains("undo") {
+            lines.append("To undo or clear typed text/selection, prefer {\"action\":\"hotkey\",\"keys\":[\"command\",\"z\"]} or batch {\"steps\":[{\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]},{\"action\":\"key\",\"key\":\"backspace\"},{\"action\":\"done\",\"summary\":\"Cleared.\"}]} (use key delete in Excel; never key:command).")
         }
         lines.append("Return ONE JSON object only (single action or short steps batch; never bundle done after scroll/wait).")
         return lines.joined(separator: "\n")
