@@ -2,7 +2,7 @@
 
 ## Start a private voice session
 
-In either Mac app, open Voice and select an installed local model. Click Start conversation and allow microphone access. Speak, then pause. Anees replies and listens again without a Send step. Say “Stop listening” while listening, click Stop conversation or click the Anees menu bar indicator to finish. End session clears the temporary conversation and restores text chat. The iPhone and iPad companion opens Voice in a simulated preview. The separate Actions tab works without model downloads.
+In either Mac app, open Voice and select an installed local model. Click Start conversation and allow microphone access. Speak, then pause. Anees replies and listens again without a Send step. Say “Stop listening” (standalone or as a trailing clause such as “Thank you. Please stop listening.”) while listening, click Stop conversation or click the Anees menu bar indicator to finish. End session clears the temporary conversation and restores text chat. The iPhone and iPad companion opens Voice in a simulated preview. The separate Actions tab works without model downloads.
 
 ## Record and speak on the Mac
 

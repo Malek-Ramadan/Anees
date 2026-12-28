@@ -24,6 +24,30 @@ enum SpokenCommand: Equatable {
             matches("توقف عن الاستماع|وقف الاستماع|وقف التسجيل", arabic: true) {
             return .stopListening
         }
+        // Allow a clean trailing stop-listening sentence/clause in multi-sentence utterances
+        // (e.g. "It's not done. Thank you. Please stop listening.") while still rejecting
+        // quoted mentions, colons ("Say: stop listening"), negation, and trailing commands.
+        let forbiddenMeta = CharacterSet(charactersIn: "\"“”:")
+        if words.rangeOfCharacter(from: forbiddenMeta) == nil {
+            let clauses = words.components(separatedBy: CharacterSet(charactersIn: ".!?؟;,،"))
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if clauses.count > 1, let lastClause = clauses.last,
+               lastClause.rangeOfCharacter(from: CharacterSet(charactersIn: "'‘’")) == nil {
+                func matchesClause(_ command: String, arabic: Bool = false) -> Bool {
+                    let prefix = arabic
+                        ? #"(?:(?:يا )?[اأ]نيس[،,]? )?(?:(?:من فضلك|لو سمحت)[،,]? )?"#
+                        : #"(?:(?:hey )?anees,? )?(?:(?:can|could|would) you )?(?:please,? )?"#
+                    let suffix = arabic ? #"(?:[،,]? (?:من فضلك|لو سمحت))?"# : #"(?:,? please)?"#
+                    let pattern = #"\A"# + prefix + "(?:" + command + ")" + suffix + #"\z"#
+                    return lastClause.range(of: pattern, options: .regularExpression) != nil
+                }
+                if matchesClause("stop listening|end conversation|stop hands-free") ||
+                    matchesClause("توقف عن الاستماع|وقف الاستماع|وقف التسجيل", arabic: true) {
+                    return .stopListening
+                }
+            }
+        }
         if matches("(?:open|launch|start) (?:microsoft )?outlook") ||
             matches("[اأإ]فتح (?:لي )?(?:(?:مايكروسوفت|ميكروسوفت) )?(?:[اأ]وت ?لوك|outlook)", arabic: true) {
             return .openOutlook
