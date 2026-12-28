@@ -1796,7 +1796,14 @@ enum AgentFastPath {
                         targetApp = raw
                     }
                 }
-                let verb = op == "close_window" ? "Closing window" : "\(op.capitalized)ing"
+                let verb: String
+                switch op {
+                case "minimize": verb = "Minimizing"
+                case "maximize": verb = "Maximizing"
+                case "hide": verb = "Hiding"
+                case "close_window": verb = "Closing window"
+                default: verb = op.capitalized
+                }
                 let desc = targetApp.map { "\(verb) \($0)" } ?? "\(verb) active window"
                 return AgentStep(thought: desc, action: .windowAction(operation: op, app: targetApp))
             }
