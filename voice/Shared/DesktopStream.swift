@@ -184,6 +184,7 @@ final class DesktopStream: NSObject {
     isolated deinit { stop() }
 
     private func fail(_ message: String) {
+        VoiceTelemetry.shared.record(stage: "stream.error", status: "error", meta: ["reason": message])
         let callback = report
         stop()
         callback?(message)
@@ -218,6 +219,15 @@ final class DesktopStream: NSObject {
         fail("Display sharing stopped because the display or session changed. Start sharing again when ready.")
     }
 
+    static func trimAudioQueue(_ buffers: inout [AVAudioPCMBuffer], totalFrames: inout Int,
+                               maxFrames: Int = 32_000, maxBuffers: Int = 256) {
+        DesktopOutput.trimAudioQueue(&buffers, totalFrames: &totalFrames, maxFrames: maxFrames, maxBuffers: maxBuffers)
+    }
+
+    static func shouldIgnoreFrameStatus(_ status: SCFrameStatus, hasImageBuffer: Bool) -> Bool {
+        DesktopOutput.shouldIgnoreFrameStatus(status, hasImageBuffer: hasImageBuffer)
+    }
+
     static func configuration(size: CGSize, scale: CGFloat, systemAudio: Bool) throws -> SCStreamConfiguration {
         let edge = max(size.width, size.height)
         guard size.width > 0, size.height > 0, edge.isFinite, scale.isFinite, scale > 0 else {
@@ -248,6 +258,17 @@ private final class DesktopOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
         var buffers: [AVAudioPCMBuffer] = []
         var frames = 0
         var error: String?
+
+        mutating func appendAudio(_ pcm: AVAudioPCMBuffer,
+                                  maxFrames: Int = DesktopOutput.maxPendingAudioFrames,
+                                  maxBuffers: Int = DesktopOutput.maxPendingAudioBuffers) {
+            frames += Int(pcm.frameLength)
+            buffers.append(pcm)
+            while (frames > maxFrames || buffers.count > maxBuffers) && buffers.count > 1 {
+                let dropped = buffers.removeFirst()
+                frames = max(0, frames - Int(dropped.frameLength))
+            }
+        }
     }
 
     private let audio: Bool
@@ -280,17 +301,47 @@ private final class DesktopOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
         }
     }
 
+    private static let maxPendingAudioFrames = 32_000
+    private static let maxPendingAudioBuffers = 256
+
+    /// Bounds pending system-audio PCM in memory by dropping the oldest chunks
+    /// when the main actor is briefly busy (e.g., app launch or TTS startup),
+    /// rather than tearing down the entire live desktop session.
+    static func trimAudioQueue(_ buffers: inout [AVAudioPCMBuffer], totalFrames: inout Int,
+                               maxFrames: Int = maxPendingAudioFrames,
+                               maxBuffers: Int = maxPendingAudioBuffers) {
+        while (totalFrames > maxFrames || buffers.count > maxBuffers) && buffers.count > 1 {
+            let dropped = buffers.removeFirst()
+            totalFrames = max(0, totalFrames - Int(dropped.frameLength))
+        }
+    }
+
+    static func shouldIgnoreFrameStatus(_ status: SCFrameStatus, hasImageBuffer: Bool) -> Bool {
+        switch status {
+        case .idle, .blank, .suspended:
+            return true
+        case .started:
+            return !hasImageBuffer
+        case .complete:
+            return !hasImageBuffer
+        case .stopped:
+            return false
+        @unknown default:
+            return !hasImageBuffer
+        }
+    }
+
     private func enqueue(image: CGImage? = nil, pcm: AVAudioPCMBuffer? = nil, error: String? = nil) {
         lock.withLock {
             guard !closed else { return }
-            if let image { pending.image = image }
-            if let pcm {
-                pending.frames += Int(pcm.frameLength)
-                pending.buffers.append(pcm)
-            }
-            if error != nil || pending.frames > 16_000 || pending.buffers.count > 256 {
+            if let error {
                 closed = true
-                pending = Batch(error: error ?? "System audio fell behind. Start sharing again.")
+                pending = Batch(error: error)
+            } else {
+                if let image { pending.image = image }
+                if let pcm {
+                    pending.appendAudio(pcm)
+                }
             }
             if !scheduled { scheduled = true; beginDelivery() }
         }
@@ -311,9 +362,10 @@ private final class DesktopOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
         case .screen:
             guard let rows = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
                   let raw = rows.first?[.status] as? Int, let status = SCFrameStatus(rawValue: raw)
-            else { enqueue(error: "Display frame status is unavailable."); return }
-            if status == .idle { return } // preserve the last complete, unchanged desktop
-            if status == .started && sample.imageBuffer == nil { return }
+            else { return }
+            if Self.shouldIgnoreFrameStatus(status, hasImageBuffer: sample.imageBuffer != nil) {
+                return // preserve the last complete desktop frame across idle/blank/suspended transitions
+            }
             guard status == .complete || status == .started,
                   let pixels = sample.imageBuffer, let image = Self.copyImage(pixels)
             else { enqueue(error: "The shared display stopped or went blank."); return }
