@@ -524,7 +524,8 @@ enum SafetyInterceptor {
         // Non-mutating, read-only, or strictly non-destructive actions never need safety interception.
         switch step.action {
         case .move, .wait, .annotate, .drawCircle, .drawBox, .drawArrow, .drawSpotlight,
-             .showText, .clearOverlay, .setOverlayStyle, .askUser, .done, .scroll, .openFolder, .organizeFolder:
+             .showText, .clearOverlay, .setOverlayStyle, .askUser, .done, .scroll, .openFolder, .organizeFolder,
+             .drawCanvasShapes, .selectTool:
             return .allow
         case .windowAction(let op, _) where op != "close_window":
             return .allow
@@ -1045,6 +1046,45 @@ public enum CopilotToolSchema {
             "parameters": [
                 "type": "object",
                 "properties": [:]
+            ]
+        ],
+        [
+            "type": "function",
+            "name": "canvas_shapes",
+            "description": "Draw one or more geometric shapes directly on a paint/canvas app using canvas-relative 0-1000 coordinates.",
+            "parameters": [
+                "type": "object",
+                "properties": [
+                    "shapes": [
+                        "type": "array",
+                        "items": [
+                            "type": "object",
+                            "properties": [
+                                "kind": ["type": "string", "enum": ["triangle", "pyramid", "rectangle", "square", "diamond", "circle", "ellipse", "pentagon", "hexagon", "star", "house", "line", "polyline", "polygon"]],
+                                "x": ["type": "integer", "minimum": 0, "maximum": 1000],
+                                "y": ["type": "integer", "minimum": 0, "maximum": 1000],
+                                "width": ["type": "integer", "minimum": 10, "maximum": 1000],
+                                "height": ["type": "integer", "minimum": 10, "maximum": 1000]
+                            ],
+                            "required": ["kind", "x", "y", "width", "height"]
+                        ]
+                    ],
+                    "clear": ["type": "boolean", "default": false],
+                    "tool": ["type": "string"]
+                ],
+                "required": ["shapes"]
+            ]
+        ],
+        [
+            "type": "function",
+            "name": "select_tool",
+            "description": "Select a paint/canvas tool by its Accessibility label (e.g. line, pencil, brush, eraser, fill).",
+            "parameters": [
+                "type": "object",
+                "properties": [
+                    "tool": ["type": "string"]
+                ],
+                "required": ["tool"]
             ]
         ]
     ]

@@ -3062,5 +3062,391 @@ extension VoiceSessionTests {
         XCTAssertEqual(dragSession.lastActionOutcome?.tag, "Sent (unverified)")
         dragSession.end()
     }
+
+    func testPaintSkillOptimizationsCanvasShapesClearFastPathSalvageAndCycleGuard() async throws {
+        // 1. CanvasShape segments, canvas_shapes & select_tool parsing, and truncated batch salvage.
+        let shapesStep = try XCTUnwrap(AgentStep.parse(#"{"action":"canvas_shapes","clear":true,"tool":"line","shapes":[{"kind":"pyramid","x":80,"y":180,"width":220,"height":320},{"kind":"rectangle","x":400,"y":200,"width":180,"height":140},{"kind":"circle","cx":760,"cy":320,"r":80}]}"#))
+        guard case .drawCanvasShapes(let parsedShapes, let clearFirst, let toolName) = shapesStep.action else {
+            return XCTFail("Expected drawCanvasShapes")
+        }
+        XCTAssertTrue(clearFirst)
+        XCTAssertEqual(toolName, "line")
+        XCTAssertEqual(parsedShapes.count, 3)
+        XCTAssertEqual(parsedShapes[0].segments().count, 3)
+        XCTAssertEqual(parsedShapes[0].segments().first?.0, parsedShapes[0].segments().last?.1) // closed triangle
+        XCTAssertEqual(parsedShapes[1].segments().count, 4)
+        XCTAssertEqual(parsedShapes[2].segments().count, 16)
+
+        let toolStep = try XCTUnwrap(AgentStep.parse(#"{"action":"select_tool","tool":"Pencil Tool"}"#))
+        XCTAssertEqual(toolStep.action, .selectTool(name: "pencil"))
+
+        // Salvage complete leading steps from truncated model JSON batches (matching real log parse errors).
+        let truncatedBatch = #"{"steps":[{"action":"click","x":20,"y":211},{"action":"drag","start_x":100,"start_y":10"#
+        let salvagedSteps = AgentStep.parsePlan(truncatedBatch)
+        XCTAssertEqual(salvagedSteps.count, 1)
+        XCTAssertEqual(salvagedSteps[0].action, .click(x: 20, y: 211, button: .left, clicks: 1))
+
+        let truncatedShapes = #"{"action":"canvas_shapes","clear":true,"shapes":[{"kind":"pyramid","x":80,"y":180,"width":200,"height":280},{"kind":"pyramid","x":360,"y":18"#
+        let salvagedShapes = AgentStep.parsePlan(truncatedShapes)
+        XCTAssertEqual(salvagedShapes.count, 1)
+        if case .drawCanvasShapes(let s, let c, _) = salvagedShapes[0].action {
+            XCTAssertTrue(c)
+            XCTAssertEqual(s.count, 1)
+        } else {
+            XCTFail("Expected salvaged canvas_shapes")
+        }
+
+        // 2. DesktopArea.clampedPoint clamps boundary coordinates instead of throwing.
+        let area = try DesktopArea(
+            bounds: CGRect(x: 0, y: 0, width: 1600, height: 1000),
+            frame: CGRect(x: 0, y: 0, width: 1600, height: 1000),
+            visible: CGRect(x: 0, y: 0, width: 1600, height: 968)
+        )
+        XCTAssertThrowsError(try area.point(x: 1000, y: 500))
+        XCTAssertThrowsError(try area.point(x: 1, y: 1))
+        let clampedRight = area.clampedPoint(x: 1000, y: 500, inset: 4)
+        XCTAssertTrue(clampedRight.clamped)
+        XCTAssertTrue(area.usable.contains(clampedRight.point))
+        let clampedCorner = area.clampedPoint(x: 1, y: 1, inset: 4)
+        XCTAssertTrue(clampedCorner.clamped)
+        XCTAssertTrue(area.usable.contains(clampedCorner.point))
+
+        // 3. Paint canvas bounds inference, thin 1-px ink detection, and PaintToolResolver.
+        let toolbarLabels = [
+            DesktopLabel(text: "Line", x: 20, y: 78, rect: CGRect(x: 0.008, y: 0.06, width: 0.028, height: 0.036), role: "button", value: "1"),
+            DesktopLabel(text: "Brush", x: 20, y: 120, rect: CGRect(x: 0.008, y: 0.10, width: 0.028, height: 0.036), role: "button"),
+            DesktopLabel(text: "Pencil", x: 20, y: 162, rect: CGRect(x: 0.008, y: 0.14, width: 0.028, height: 0.036), role: "button"),
+            DesktopLabel(text: "Eraser", x: 20, y: 211, rect: CGRect(x: 0.008, y: 0.19, width: 0.028, height: 0.036), role: "button"),
+            DesktopLabel(text: "98%", x: 590, y: 25, rect: CGRect(x: 0.56, y: 0.01, width: 0.05, height: 0.03), role: "button")
+        ]
+        let inferredBounds = DesktopChange.inferPaintCanvasBounds(labels: toolbarLabels)
+        XCTAssertGreaterThanOrEqual(inferredBounds.minX, 45)
+        XCTAssertLessThanOrEqual(inferredBounds.minX, 100)
+        XCTAssertGreaterThanOrEqual(inferredBounds.minY, 55)
+        let resolvedLine = try XCTUnwrap(PaintToolResolver.resolve(tool: "line", in: toolbarLabels))
+        XCTAssertEqual(resolvedLine.canonical, "line")
+        XCTAssertTrue(resolvedLine.alreadySelected)
+        let resolvedEraser = try XCTUnwrap(PaintToolResolver.resolve(tool: "eraser", in: toolbarLabels))
+        XCTAssertEqual(resolvedEraser.label.x, 20)
+        XCTAssertEqual(resolvedEraser.label.y, 211)
+        XCTAssertFalse(resolvedEraser.alreadySelected)
+
+        func makeThinCanvas(withStroke: Bool) throws -> CGImage {
+            let img = NSImage(size: NSSize(width: 800, height: 500), flipped: true) { rect in
+                NSColor.white.setFill()
+                rect.fill()
+                if withStroke {
+                    NSColor.black.setStroke()
+                    let path = NSBezierPath()
+                    path.lineWidth = 1.0
+                    path.move(to: NSPoint(x: 200, y: 120))
+                    path.line(to: NSPoint(x: 280, y: 280))
+                    path.line(to: NSPoint(x: 120, y: 280))
+                    path.close()
+                    path.stroke()
+                }
+                return true
+            }
+            var r = NSRect(origin: .zero, size: img.size)
+            return try XCTUnwrap(img.cgImage(forProposedRect: &r, context: nil, hints: nil))
+        }
+        let blankFrame = DesktopFrame(display: CGMainDisplayID(), image: try makeThinCanvas(withStroke: false))
+        let drawnFrame = DesktopFrame(display: CGMainDisplayID(), image: try makeThinCanvas(withStroke: true))
+        XCTAssertFalse(DesktopChange.canvasHasInk(blankFrame, bounds: inferredBounds))
+        XCTAssertTrue(DesktopChange.canvasHasInk(drawnFrame, bounds: inferredBounds))
+        XCTAssertTrue(DesktopChange.regionChanged(blankFrame, drawnFrame, minX: 100, minY: 150, maxX: 400, maxY: 600))
+        XCTAssertFalse(DesktopChange.regionChanged(blankFrame, DesktopFrame(display: CGMainDisplayID(), image: blankFrame.image),
+                                                   minX: 100, minY: 150, maxX: 400, maxY: 600))
+
+        // 4. PaintCanvasPlan clear-only, compound clear-before-draw, and counted shapes layout.
+        XCTAssertTrue(PaintCanvasPlan.matchesClearCanvasOnly("Clear the screen.", frontApp: "ItsPaint"))
+        XCTAssertTrue(PaintCanvasPlan.matchesClearCanvasOnly("Okay, please erase the canvas again.", frontApp: "ItsPaint"))
+        XCTAssertTrue(PaintCanvasPlan.matchesClearCanvasOnly("امسح الشاشة", frontApp: "ItsPaint"))
+        XCTAssertFalse(PaintCanvasPlan.matchesClearCanvasOnly("Clear the screen.", frontApp: "Safari"))
+        XCTAssertFalse(PaintCanvasPlan.matchesClearCanvasOnly("Can you try to erase the pyramid again?", frontApp: "ItsPaint"))
+        XCTAssertFalse(PaintCanvasPlan.matchesClearCanvasOnly("Erase the screen and start drawing the pyramids again.", frontApp: "ItsPaint"))
+        XCTAssertTrue(PaintCanvasPlan.wantsClearBeforeDraw("Okay, I need you to start from the left, from the beginning. So to do this, you have to erase the screen and start drawing the pyramids again.", frontApp: "ItsPaint"))
+
+        let countedStep = try XCTUnwrap(PaintCanvasPlan.parseCountedShapes("Draw 3 pyramids from the left.", frontApp: "ItsPaint"))
+        if case .drawCanvasShapes(let shapes, let clear, _) = countedStep.action {
+            XCTAssertFalse(clear)
+            XCTAssertEqual(shapes.count, 3)
+            XCTAssertLessThan(shapes[0].x, shapes[1].x)
+            XCTAssertLessThan(shapes[1].x, shapes[2].x)
+        } else {
+            XCTFail("Expected 3 deterministic pyramids")
+        }
+        XCTAssertNil(PaintCanvasPlan.parseCountedShapes("Draw a house with a sun.", frontApp: "ItsPaint"))
+
+        // 5. Generalized A→B→A→B cycle detector & fast stroke trajectory & paint prompt canvas memory.
+        let fastStroke = AgentExecutor.paintStrokeTrajectory(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 600, y: 500), speed: .balanced)
+        let normalMove = AgentExecutor.mouseTrajectory(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 600, y: 500), speed: .balanced)
+        XCTAssertLessThan(fastStroke.count, normalMove.count)
+
+        var canvasState = PaintCanvasState()
+        canvasState.bounds = inferredBounds
+        canvasState.activeTool = "line"
+        canvasState.recordShapes([CanvasShape(kind: "pyramid", x: 80, y: 180, width: 200, height: 280)])
+        let paintPrompt = AgentPromptBuilder.prompt(
+            goal: "Continue drawing pyramids",
+            frontApp: "ItsPaint",
+            step: 5, maxSteps: 25,
+            history: ["s1", "s2", "s3", "s4", "s5"],
+            canvasSummary: canvasState.promptLine()
+        )
+        XCTAssertTrue(paintPrompt.contains("Canvas: bounds="))
+        XCTAssertTrue(paintPrompt.contains("canvas_shapes"))
+        XCTAssertTrue(paintPrompt.contains("s1")) // 6-step history window retained in paint apps
+
+        // 6. End-to-end: "Clear the screen." in ItsPaint runs fast_plan with 0 model calls and verifies blank pixels.
+        final class ZeroCallProvider: NSObject, AneesVoiceProvider {
+            var calls = 0
+            func unavailableReason(_ model: String, mode: String) -> String? { nil }
+            func generate(_ text: String, model: String, mode: String, prior: Data,
+                          update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                calls += 1; done(Data(), nil)
+            }
+            func generateLiveAgent(_ text: String, model: String, mode: String, stamp: String, ocr: String,
+                                   update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                calls += 1; update(#"{"action":"done","summary":"ok"}"#); done(Data(), nil)
+            }
+            func cancelGeneration() {}
+        }
+        let clearProvider = ZeroCallProvider()
+        let clearSettings = CopilotSettings(defaults: UserDefaults(suiteName: "test-paint-clear-\(UUID().uuidString)")!)
+        clearSettings.actionSpeed = .fast
+        let clearSession = VoiceSession(provider: clearProvider, model: "qwen.q4", mode: "Hybrid", settings: clearSettings, close: {})
+        clearSession.muted = true
+        clearSession.overrideFrontAppName = "ItsPaint"
+        var clearDesk: LiveDesktop?
+        var clearExecuted: [AgentAction] = []
+        clearSession.startLiveStream = { desk in
+            clearDesk = desk
+            desk.injectTestFrame(drawnFrame, labels: toolbarLabels)
+            desk.injectTestFrame(drawnFrame, labels: toolbarLabels)
+        }
+        clearSession.executeAgentAction = { action, _, _ in
+            clearExecuted.append(action)
+            if case .key(let name) = action, name == "backspace" {
+                clearDesk?.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: blankFrame.image), labels: toolbarLabels)
+            }
+            return action.title
+        }
+        clearSession.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        for _ in 0..<25 where clearSession.phase != .idle { try await Task.sleep(for: .milliseconds(20)) }
+        clearSession.submitDesktopText("Clear the screen.")
+        for _ in 0..<120 where clearSession.phase != .idle { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(clearProvider.calls, 0)
+        XCTAssertEqual(clearExecuted, [.hotkey(modifiers: ["command"], key: "a"), .key(name: "backspace")])
+        XCTAssertEqual(clearSession.lastActionOutcome, .verified("Cleared the canvas."))
+        clearSession.end()
+
+        // 7. End-to-end: compound "Erase the screen and start drawing the pyramids again." pre-clears
+        // and finishes in 1 single canvas_shapes model call with pixel verification.
+        final class OneShotPyramidsProvider: NSObject, AneesVoiceProvider {
+            var calls = 0
+            var seenPrompts: [String] = []
+            func unavailableReason(_ model: String, mode: String) -> String? { nil }
+            func generate(_ text: String, model: String, mode: String, prior: Data,
+                          update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                done(Data(), nil)
+            }
+            func projectLiveFrame(_ rgb: Data, width: Int, height: Int, stamp: String, done: @escaping (String?) -> Void) {
+                done(nil)
+            }
+            func generateLiveAgent(_ text: String, model: String, mode: String, stamp: String, ocr: String,
+                                   update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                calls += 1
+                seenPrompts.append(text)
+                update(#"{"action":"canvas_shapes","shapes":[{"kind":"pyramid","x":80,"y":180,"width":220,"height":300},{"kind":"pyramid","x":380,"y":180,"width":220,"height":300},{"kind":"pyramid","x":680,"y":180,"width":220,"height":300}]}"#)
+                done(Data(), nil)
+            }
+            func cancelGeneration() {}
+        }
+        let pyrProvider = OneShotPyramidsProvider()
+        let pyrSettings = CopilotSettings(defaults: UserDefaults(suiteName: "test-paint-pyr-\(UUID().uuidString)")!)
+        pyrSettings.actionSpeed = .fast
+        let pyrSession = VoiceSession(provider: pyrProvider, model: "qwen.q4", mode: "Hybrid", settings: pyrSettings, close: {})
+        pyrSession.muted = true
+        pyrSession.overrideFrontAppName = "ItsPaint"
+        var pyrDesk: LiveDesktop?
+        var pyrActions: [AgentAction] = []
+        pyrSession.startLiveStream = { desk in
+            pyrDesk = desk
+            desk.injectTestFrame(drawnFrame, labels: toolbarLabels)
+            desk.injectTestFrame(drawnFrame, labels: toolbarLabels)
+        }
+        pyrSession.executeAgentAction = { action, _, _ in
+            pyrActions.append(action)
+            switch action {
+            case .key(let k) where k == "backspace":
+                pyrDesk?.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: blankFrame.image), labels: toolbarLabels)
+            case .drawCanvasShapes:
+                pyrDesk?.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: drawnFrame.image), labels: toolbarLabels)
+                return "Drew 3 pyramids (9 strokes)."
+            default:
+                break
+            }
+            return action.title
+        }
+        pyrSession.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        for _ in 0..<25 where pyrSession.phase != .idle { try await Task.sleep(for: .milliseconds(20)) }
+        pyrSession.submitDesktopText("Erase the screen and start drawing the pyramids again.")
+        for _ in 0..<150 where pyrSession.phase != .idle { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(pyrProvider.calls, 1)
+        XCTAssertTrue(pyrProvider.seenPrompts.first?.contains("blank=yes") == true)
+        XCTAssertEqual(pyrSession.lastActionOutcome, .verified("Drew 3 pyramids (9 strokes)."))
+        XCTAssertTrue(pyrActions.contains { if case .drawCanvasShapes(let s, _, _) = $0 { return s.count == 3 }; return false })
+        pyrSession.end()
+
+
+    func testUniversalPaintSVGPathsOrganicPrimitivesWindowBoundsAndBlankCanvasFastDraw() async throws {
+        // 1. SVG path tessellator handles M/L/H/V/Q/C/A/Z and relative commands cleanly.
+        let stemPolys = SVGPathTessellator.tessellate("M500 370 Q485 570 500 800 M500 610 C430 560 400 600 500 640 Z")
+        XCTAssertEqual(stemPolys.count, 2)
+        XCTAssertGreaterThanOrEqual(stemPolys[0].count, 7)
+        XCTAssertGreaterThanOrEqual(stemPolys[1].count, 9)
+
+        let arcPolys = SVGPathTessellator.tessellate("M200 400 A100 100 0 1 1 400 400")
+        XCTAssertEqual(arcPolys.count, 1)
+        XCTAssertGreaterThanOrEqual(arcPolys[0].count, 7)
+
+        // 2. Flower + arbitrary organic primitives + SVG paths + inline <svg> + auto-viewBox scaling.
+        let flowerJSON = #"{"action":"canvas_shapes","tool":"pencil","shapes":[{"kind":"circle","cx":500,"cy":320,"r":48},{"kind":"petal","cx":500,"cy":320,"r":125,"count":6}],"paths":["M500 370 Q488 570 500 800","M500 610 Q420 560 400 605 Q450 645 500 610"]}"#
+        let flowerStep = try XCTUnwrap(AgentStep.parse(flowerJSON))
+        guard case .drawCanvasShapes(let flowerShapes, _, let flowerTool) = flowerStep.action else {
+            return XCTFail("Expected drawCanvasShapes for flower")
+        }
+        XCTAssertEqual(flowerTool, "pencil")
+        XCTAssertEqual(flowerShapes.count, 4)
+        XCTAssertEqual(flowerShapes[1].polylines().count, 6) // 6 radial petals
+        XCTAssertTrue(flowerShapes[1].prefersContinuousStroke)
+        XCTAssertEqual(flowerShapes[2].polylines().count, 1)
+
+        // Small 0..100 SVG icon coordinates auto-scale into the main canvas instead of drawing tiny in top-left.
+        let tinySVGStep = try XCTUnwrap(AgentStep.parse(#"{"action":"canvas_shapes","svg":"<circle cx='50' cy='35' r='12'/><path d='M50 47 Q45 70 50 90'/>"}"#))
+        if case .drawCanvasShapes(let scaledShapes, _, _) = tinySVGStep.action {
+            XCTAssertGreaterThanOrEqual(scaledShapes.count, 2)
+            let maxY = scaledShapes.map { $0.boundingBox().maxY }.max() ?? 0
+            XCTAssertGreaterThan(maxY, 600)
+        } else {
+            XCTFail("Expected auto-scaled SVG shapes")
+        }
+
+        // Organic shapes produce valid smooth polylines.
+        for organicKind in ["heart", "cloud", "crescent", "leaf", "arc", "smile", "arrow"] {
+            let s = CanvasShape(kind: organicKind, x: 200, y: 200, width: 240, height: 220)
+            XCTAssertFalse(s.polylines().isEmpty, "Missing polylines for \(organicKind)")
+            XCTAssertGreaterThanOrEqual(s.polylines()[0].count, 2)
+        }
+
+        // Truncated `paths` salvage recovers complete SVG paths before truncation.
+        let truncatedPaths = #"{"action":"canvas_shapes","tool":"pencil","paths":["M500 370 Q488 570 500 800","M500 610 Q420 560 400 605","M500 600 Q580 54"#
+        let salvagedPathSteps = AgentStep.parsePlan(truncatedPaths)
+        XCTAssertEqual(salvagedPathSteps.count, 1)
+        if case .drawCanvasShapes(let salvaged, _, _) = salvagedPathSteps[0].action {
+            XCTAssertEqual(salvaged.count, 2)
+        } else {
+            XCTFail("Expected salvaged SVG paths")
+        }
+
+
+        // 4. Floating paint window bounds prevent surrounding desktop wallpaper from breaking blank detection.
+        let floatingWindow = DesktopChange.PaintCanvasBounds(minX: 80, minY: 60, maxX: 780, maxY: 760)
+        let floatingLabels = [
+            DesktopLabel(text: "Pencil", x: 102, y: 150, rect: CGRect(x: 0.088, y: 0.135, width: 0.028, height: 0.032), role: "button")
+        ]
+        let floatingCanvas = DesktopChange.inferPaintCanvasBounds(labels: floatingLabels, windowBounds: floatingWindow)
+        XCTAssertGreaterThanOrEqual(floatingCanvas.minX, 120)
+        XCTAssertLessThanOrEqual(floatingCanvas.maxX, 770)
+        XCTAssertLessThanOrEqual(floatingCanvas.maxY, 750)
+        let floatingPencil = try XCTUnwrap(PaintToolResolver.resolve(tool: "pencil", in: floatingLabels, windowBounds: floatingWindow))
+        XCTAssertEqual(floatingPencil.canonical, "pencil")
+
+        // Dark wallpaper outside [80..780, 60..760], blank white canvas inside.
+        let floatingImg: CGImage = try {
+            let img = NSImage(size: NSSize(width: 800, height: 500), flipped: true) { rect in
+                NSColor.darkGray.setFill()
+                rect.fill()
+                NSColor.white.setFill()
+                NSRect(x: 64, y: 30, width: 560, height: 350).fill()
+                return true
+            }
+            var r = NSRect(origin: .zero, size: img.size)
+            return try XCTUnwrap(img.cgImage(forProposedRect: &r, context: nil, hints: nil))
+        }()
+        let floatingFrame = DesktopFrame(display: CGMainDisplayID(), image: floatingImg)
+        XCTAssertFalse(DesktopChange.canvasHasInk(floatingFrame, bounds: floatingCanvas))
+        XCTAssertTrue(DesktopChange.canvasHasInk(floatingFrame, bounds: .standard)) // without window bounds, wallpaper looked like ink!
+
+        // 5. End-to-end: "Draw a flower." on a verified blank canvas uses fast text-only `generateAgentText`
+        // (skipping vision projection) and draws the flower cleanly in 1 turn.
+        final class BlankCanvasFlowerProvider: NSObject, AneesVoiceProvider {
+            var textCalls = 0
+            var visionCalls = 0
+            func unavailableReason(_ model: String, mode: String) -> String? { nil }
+            func generate(_ text: String, model: String, mode: String, prior: Data,
+                          update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                done(Data(), nil)
+            }
+            func generateAgentText(_ text: String, model: String, mode: String,
+                                   update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                textCalls += 1
+                update(#"{"action":"canvas_shapes","tool":"pencil","shapes":[{"kind":"circle","cx":500,"cy":320,"r":48},{"kind":"petal","cx":500,"cy":320,"r":125,"count":6}],"paths":["M500 370 Q488 570 500 800"]}"#)
+                done(Data(), nil)
+            }
+            func generateLiveAgent(_ text: String, model: String, mode: String, stamp: String, ocr: String,
+                                   update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                visionCalls += 1
+                done(Data(), nil)
+            }
+            func cancelGeneration() {}
+        }
+        let flowerProvider = BlankCanvasFlowerProvider()
+        let flowerSettings = CopilotSettings(defaults: UserDefaults(suiteName: "test-flower-\(UUID().uuidString)")!)
+        flowerSettings.actionSpeed = .fast
+        let flowerSession = VoiceSession(provider: flowerProvider, model: "qwen.iq2", mode: "Hybrid", settings: flowerSettings, close: {})
+        flowerSession.muted = true
+        flowerSession.overrideFrontAppName = "ItsPaint"
+        let pureWhiteImg: CGImage = try {
+            let img = NSImage(size: NSSize(width: 800, height: 500), flipped: true) { rect in
+                NSColor.white.setFill(); rect.fill(); return true
+            }
+            var r = NSRect(origin: .zero, size: img.size)
+            return try XCTUnwrap(img.cgImage(forProposedRect: &r, context: nil, hints: nil))
+        }()
+        let drawnFlowerImg: CGImage = try {
+            let img = NSImage(size: NSSize(width: 800, height: 500), flipped: true) { rect in
+                NSColor.white.setFill(); rect.fill()
+                NSColor.black.setStroke()
+                let p = NSBezierPath(ovalIn: NSRect(x: 360, y: 120, width: 80, height: 80))
+                p.lineWidth = 2; p.stroke()
+                return true
+            }
+            var r = NSRect(origin: .zero, size: img.size)
+            return try XCTUnwrap(img.cgImage(forProposedRect: &r, context: nil, hints: nil))
+        }()
+        var flowerDesk: LiveDesktop?
+        flowerSession.startLiveStream = { desk in
+            flowerDesk = desk
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: pureWhiteImg), labels: floatingLabels)
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: pureWhiteImg), labels: floatingLabels)
+        }
+        flowerSession.executeAgentAction = { action, _, _ in
+            if case .drawCanvasShapes = action {
+                flowerDesk?.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: drawnFlowerImg), labels: floatingLabels)
+                return "Drew 3 shapes (8 strokes)."
+            }
+            return action.title
+        }
+        flowerSession.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        for _ in 0..<25 where flowerSession.phase != .idle { try await Task.sleep(for: .milliseconds(20)) }
+        flowerSession.submitDesktopText("Draw a flower.")
+        for _ in 0..<150 where flowerSession.phase != .idle { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(flowerProvider.textCalls, 1)
+        XCTAssertEqual(flowerProvider.visionCalls, 0)
+        XCTAssertEqual(flowerSession.lastActionOutcome, .verified("Drew 3 shapes (8 strokes)."))
+        flowerSession.end()
+    }
 }
 #endif

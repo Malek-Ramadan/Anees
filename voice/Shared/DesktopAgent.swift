@@ -39,6 +39,831 @@ struct FolderCategoryPlan: Equatable {
     let files: [String]
 }
 
+struct CanvasPoint: Equatable, Sendable {
+    let x: Int
+    let y: Int
+}
+
+/// Pure-Swift SVG path `d` parser and curve tessellator (`M/m`, `L/l`, `H/h`, `V/v`,
+/// `Q/q`, `T/t`, `C/c`, `S/s`, `A/a`, `Z/z`) producing continuous stroke polylines
+/// so Qwen can draw any arbitrary organic or geometric illustration on a paint canvas.
+enum SVGPathTessellator {
+    private static func tokenize(_ d: String) -> [String] {
+        var tokens: [String] = []
+        let chars = Array(d)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if ch.isWhitespace || ch == "," {
+                i += 1
+                continue
+            }
+            if ch.isLetter {
+                tokens.append(String(ch))
+                i += 1
+                continue
+            }
+            if ch == "+" || ch == "-" || ch == "." || ch.isNumber {
+                var num = String(ch)
+                var hasDot = (ch == ".")
+                var hasExp = false
+                i += 1
+                while i < chars.count {
+                    let c = chars[i]
+                    if c.isNumber {
+                        num.append(c); i += 1
+                    } else if c == "." && !hasDot && !hasExp {
+                        hasDot = true; num.append(c); i += 1
+                    } else if (c == "e" || c == "E") && !hasExp {
+                        hasExp = true; num.append(c); i += 1
+                        if i < chars.count && (chars[i] == "+" || chars[i] == "-") {
+                            num.append(chars[i]); i += 1
+                        }
+                    } else {
+                        break
+                    }
+                }
+                tokens.append(num)
+                continue
+            }
+            i += 1
+        }
+        return tokens
+    }
+
+    static func tessellate(_ d: String) -> [[(Double, Double)]] {
+        let tokens = tokenize(d)
+        guard !tokens.isEmpty else { return [] }
+        var idx = 0
+        var cmd: Character = "M"
+        var cur = (0.0, 0.0)
+        var start = (0.0, 0.0)
+        var lastCtrl: (Double, Double)? = nil
+        var lastCmd: Character = " "
+        var polylines: [[(Double, Double)]] = []
+        var current: [(Double, Double)] = []
+
+        func isCommand(_ s: String) -> Bool {
+            s.count == 1 && s.first?.isLetter == true
+        }
+        func nextNum() -> Double? {
+            guard idx < tokens.count, !isCommand(tokens[idx]), let v = Double(tokens[idx]) else { return nil }
+            idx += 1
+            return v
+        }
+        func flush() {
+            if current.count >= 2 { polylines.append(current) }
+            current.removeAll()
+        }
+        func appendPoint(_ p: (Double, Double)) {
+            if let last = current.last, hypot(last.0 - p.0, last.1 - p.1) < 0.75 { return }
+            current.append(p)
+        }
+        func addQuad(p0: (Double, Double), p1: (Double, Double), p2: (Double, Double)) {
+            let approxLen = hypot(p1.0 - p0.0, p1.1 - p0.1) + hypot(p2.0 - p1.0, p2.1 - p1.1)
+            let steps = max(6, min(16, Int((approxLen / 22.0).rounded())))
+            for s in 1...steps {
+                let t = Double(s) / Double(steps)
+                let mt = 1.0 - t
+                let x = mt * mt * p0.0 + 2 * mt * t * p1.0 + t * t * p2.0
+                let y = mt * mt * p0.1 + 2 * mt * t * p1.1 + t * t * p2.1
+                appendPoint((x, y))
+            }
+        }
+        func addCubic(p0: (Double, Double), p1: (Double, Double), p2: (Double, Double), p3: (Double, Double)) {
+            let approxLen = hypot(p1.0 - p0.0, p1.1 - p0.1) + hypot(p2.0 - p1.0, p2.1 - p1.1) + hypot(p3.0 - p2.0, p3.1 - p2.1)
+            let steps = max(8, min(18, Int((approxLen / 22.0).rounded())))
+            for s in 1...steps {
+                let t = Double(s) / Double(steps)
+                let mt = 1.0 - t
+                let x = mt*mt*mt*p0.0 + 3*mt*mt*t*p1.0 + 3*mt*t*t*p2.0 + t*t*t*p3.0
+                let y = mt*mt*mt*p0.1 + 3*mt*mt*t*p1.1 + 3*mt*t*t*p2.1 + t*t*t*p3.1
+                appendPoint((x, y))
+            }
+        }
+        func addArc(p0: (Double, Double), rxIn: Double, ryIn: Double, rotDeg: Double, largeArc: Bool, sweep: Bool, p1: (Double, Double)) {
+            var rx = abs(rxIn), ry = abs(ryIn)
+            guard rx > 1e-4, ry > 1e-4, hypot(p1.0 - p0.0, p1.1 - p0.1) > 1e-4 else {
+                appendPoint(p1); return
+            }
+            let phi = rotDeg * Double.pi / 180.0
+            let cosP = cos(phi), sinP = sin(phi)
+            let dx2 = (p0.0 - p1.0) / 2.0, dy2 = (p0.1 - p1.1) / 2.0
+            let x1p = cosP * dx2 + sinP * dy2
+            let y1p = -sinP * dx2 + cosP * dy2
+            let lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+            if lam > 1.0 { let s = sqrt(lam); rx *= s; ry *= s }
+            let num = max(0.0, rx*rx*ry*ry - rx*rx*y1p*y1p - ry*ry*x1p*x1p)
+            let den = max(1e-9, rx*rx*y1p*y1p + ry*ry*x1p*x1p)
+            let sign = (largeArc == sweep) ? -1.0 : 1.0
+            let coef = sign * sqrt(num / den)
+            let cxp = coef * (rx * y1p / ry)
+            let cyp = coef * (-ry * x1p / rx)
+            let cx = cosP * cxp - sinP * cyp + (p0.0 + p1.0) / 2.0
+            let cy = sinP * cxp + cosP * cyp + (p0.1 + p1.1) / 2.0
+            func vecAngle(_ ux: Double, _ uy: Double, _ vx: Double, _ vy: Double) -> Double {
+                let dot = ux * vx + uy * vy
+                let mag = max(1e-9, hypot(ux, uy) * hypot(vx, vy))
+                var a = acos(max(-1.0, min(1.0, dot / mag)))
+                if ux * vy - uy * vx < 0 { a = -a }
+                return a
+            }
+            let ux = (x1p - cxp) / rx, uy = (y1p - cyp) / ry
+            let vx = (-x1p - cxp) / rx, vy = (-y1p - cyp) / ry
+            let theta1 = vecAngle(1, 0, ux, uy)
+            var dTheta = vecAngle(ux, uy, vx, vy)
+            if !sweep && dTheta > 0 { dTheta -= 2 * Double.pi }
+            if sweep && dTheta < 0 { dTheta += 2 * Double.pi }
+            let steps = max(6, min(20, Int((abs(dTheta) * max(rx, ry) / 20.0).rounded())))
+            for s in 1...steps {
+                let a = theta1 + dTheta * (Double(s) / Double(steps))
+                let ex = rx * cos(a), ey = ry * sin(a)
+                let x = cosP * ex - sinP * ey + cx
+                let y = sinP * ex + cosP * ey + cy
+                appendPoint((x, y))
+            }
+        }
+
+        while idx < tokens.count && polylines.count < 48 {
+            if isCommand(tokens[idx]) {
+                cmd = tokens[idx].first!
+                idx += 1
+            }
+            let rel = cmd.isLowercase
+            let upper = Character(cmd.uppercased())
+            switch upper {
+            case "M":
+                guard let x = nextNum(), let y = nextNum() else { idx += 1; continue }
+                flush()
+                cur = rel ? (cur.0 + x, cur.1 + y) : (x, y)
+                start = cur
+                current = [cur]
+                lastCtrl = nil
+                lastCmd = upper
+                // Subsequent coordinate pairs after M/m are implicit L/l.
+                cmd = rel ? "l" : "L"
+            case "L":
+                guard let x = nextNum(), let y = nextNum() else { idx += 1; continue }
+                cur = rel ? (cur.0 + x, cur.1 + y) : (x, y)
+                if current.isEmpty { current = [cur] } else { appendPoint(cur) }
+                lastCtrl = nil
+                lastCmd = upper
+            case "H":
+                guard let x = nextNum() else { idx += 1; continue }
+                cur = rel ? (cur.0 + x, cur.1) : (x, cur.1)
+                if current.isEmpty { current = [cur] } else { appendPoint(cur) }
+                lastCtrl = nil
+                lastCmd = upper
+            case "V":
+                guard let y = nextNum() else { idx += 1; continue }
+                cur = rel ? (cur.0, cur.1 + y) : (cur.0, y)
+                if current.isEmpty { current = [cur] } else { appendPoint(cur) }
+                lastCtrl = nil
+                lastCmd = upper
+            case "Q":
+                guard let cx = nextNum(), let cy = nextNum(), let x = nextNum(), let y = nextNum() else { idx += 1; continue }
+                let ctrl = rel ? (cur.0 + cx, cur.1 + cy) : (cx, cy)
+                let end = rel ? (cur.0 + x, cur.1 + y) : (x, y)
+                if current.isEmpty { current = [cur] }
+                addQuad(p0: cur, p1: ctrl, p2: end)
+                cur = end; lastCtrl = ctrl; lastCmd = upper
+            case "T":
+                guard let x = nextNum(), let y = nextNum() else { idx += 1; continue }
+                let ctrl: (Double, Double)
+                if (lastCmd == "Q" || lastCmd == "T"), let prev = lastCtrl {
+                    ctrl = (2 * cur.0 - prev.0, 2 * cur.1 - prev.1)
+                } else {
+                    ctrl = cur
+                }
+                let end = rel ? (cur.0 + x, cur.1 + y) : (x, y)
+                if current.isEmpty { current = [cur] }
+                addQuad(p0: cur, p1: ctrl, p2: end)
+                cur = end; lastCtrl = ctrl; lastCmd = upper
+            case "C":
+                guard let c1x = nextNum(), let c1y = nextNum(),
+                      let c2x = nextNum(), let c2y = nextNum(),
+                      let x = nextNum(), let y = nextNum() else { idx += 1; continue }
+                let c1 = rel ? (cur.0 + c1x, cur.1 + c1y) : (c1x, c1y)
+                let c2 = rel ? (cur.0 + c2x, cur.1 + c2y) : (c2x, c2y)
+                let end = rel ? (cur.0 + x, cur.1 + y) : (x, y)
+                if current.isEmpty { current = [cur] }
+                addCubic(p0: cur, p1: c1, p2: c2, p3: end)
+                cur = end; lastCtrl = c2; lastCmd = upper
+            case "S":
+                guard let c2x = nextNum(), let c2y = nextNum(),
+                      let x = nextNum(), let y = nextNum() else { idx += 1; continue }
+                let c1: (Double, Double)
+                if (lastCmd == "C" || lastCmd == "S"), let prev = lastCtrl {
+                    c1 = (2 * cur.0 - prev.0, 2 * cur.1 - prev.1)
+                } else {
+                    c1 = cur
+                }
+                let c2 = rel ? (cur.0 + c2x, cur.1 + c2y) : (c2x, c2y)
+                let end = rel ? (cur.0 + x, cur.1 + y) : (x, y)
+                if current.isEmpty { current = [cur] }
+                addCubic(p0: cur, p1: c1, p2: c2, p3: end)
+                cur = end; lastCtrl = c2; lastCmd = upper
+            case "A":
+                guard let rx = nextNum(), let ry = nextNum(), let rot = nextNum(),
+                      let large = nextNum(), let sweep = nextNum(),
+                      let x = nextNum(), let y = nextNum() else { idx += 1; continue }
+                let end = rel ? (cur.0 + x, cur.1 + y) : (x, y)
+                if current.isEmpty { current = [cur] }
+                addArc(p0: cur, rxIn: rx, ryIn: ry, rotDeg: rot, largeArc: large != 0, sweep: sweep != 0, p1: end)
+                cur = end; lastCtrl = nil; lastCmd = upper
+            case "Z":
+                if !current.isEmpty {
+                    appendPoint(start)
+                    flush()
+                }
+                cur = start; lastCtrl = nil; lastCmd = upper
+            default:
+                idx += 1
+            }
+        }
+        flush()
+        return polylines
+    }
+
+    /// Lightweight parser for inline `<svg>` snippets (`<path d="...">`, `<circle>`, `<ellipse>`,
+    /// `<rect>`, `<line>`, `<polygon>`, `<polyline>`), turning raw SVG into `CanvasShape` items.
+    static func parseSVGMarkup(_ markup: String) -> [CanvasShape] {
+        var shapes: [CanvasShape] = []
+        let tagPattern = #"<(path|circle|ellipse|rect|line|polygon|polyline)\b([^>]*)/?>"#
+        guard let tagRegex = try? NSRegularExpression(pattern: tagPattern, options: .caseInsensitive) else { return [] }
+        let ns = markup as NSString
+        func attr(_ name: String, in attrs: String) -> String? {
+            let p = #"\b"# + name + #"\s*=\s*["']([^"']+)["']"#
+            guard let rx = try? NSRegularExpression(pattern: p, options: .caseInsensitive),
+                  let m = rx.firstMatch(in: attrs, range: NSRange(location: 0, length: (attrs as NSString).length)),
+                  m.numberOfRanges >= 2 else { return nil }
+            return (attrs as NSString).substring(with: m.range(at: 1))
+        }
+        func num(_ name: String, in attrs: String) -> Int? {
+            guard let s = attr(name, in: attrs), let d = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
+            return Int(d.rounded())
+        }
+        let matches = tagRegex.matches(in: markup, range: NSRange(location: 0, length: ns.length))
+        for m in matches.prefix(24) {
+            let tag = ns.substring(with: m.range(at: 1)).lowercased()
+            let attrs = ns.substring(with: m.range(at: 2))
+            switch tag {
+            case "path":
+                if let d = attr("d", in: attrs), !d.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    shapes.append(CanvasShape.fromSVGPath(d))
+                }
+            case "circle":
+                if let cx = num("cx", in: attrs), let cy = num("cy", in: attrs), let r = num("r", in: attrs) {
+                    shapes.append(CanvasShape(kind: "circle", x: cx - r, y: cy - r, width: r * 2, height: r * 2))
+                }
+            case "ellipse":
+                if let cx = num("cx", in: attrs), let cy = num("cy", in: attrs),
+                   let rx = num("rx", in: attrs), let ry = num("ry", in: attrs) {
+                    shapes.append(CanvasShape(kind: "ellipse", x: cx - rx, y: cy - ry, width: rx * 2, height: ry * 2))
+                }
+            case "rect":
+                if let x = num("x", in: attrs), let y = num("y", in: attrs),
+                   let w = num("width", in: attrs), let h = num("height", in: attrs) {
+                    shapes.append(CanvasShape(kind: "rectangle", x: x, y: y, width: w, height: h))
+                }
+            case "line":
+                if let x1 = num("x1", in: attrs), let y1 = num("y1", in: attrs),
+                   let x2 = num("x2", in: attrs), let y2 = num("y2", in: attrs) {
+                    shapes.append(CanvasShape(kind: "line", x: min(x1, x2), y: min(y1, y2),
+                                              width: max(12, abs(x2 - x1)), height: max(12, abs(y2 - y1)),
+                                              points: [CanvasPoint(x: x1, y: y1), CanvasPoint(x: x2, y: y2)]))
+                }
+            case "polygon", "polyline":
+                if let rawPts = attr("points", in: attrs) {
+                    let nums = rawPts.replacingOccurrences(of: ",", with: " ")
+                        .split(whereSeparator: { $0.isWhitespace })
+                        .compactMap { Double($0) }
+                    var pts: [CanvasPoint] = []
+                    var i = 0
+                    while i + 1 < nums.count {
+                        pts.append(CanvasPoint(x: Int(nums[i].rounded()), y: Int(nums[i + 1].rounded())))
+                        i += 2
+                    }
+                    if pts.count >= 2 {
+                        let xs = pts.map(\.x), ys = pts.map(\.y)
+                        shapes.append(CanvasShape(kind: tag, x: xs.min() ?? 0, y: ys.min() ?? 0,
+                                                  width: max(12, (xs.max() ?? 100) - (xs.min() ?? 0)),
+                                                  height: max(12, (ys.max() ?? 100) - (ys.min() ?? 0)),
+                                                  points: pts))
+                    }
+                }
+            default: break
+            }
+        }
+        return shapes
+    }
+}
+
+/// High-level vector shape or SVG path rendered as mouse strokes on a paint/canvas app
+/// in canvas-relative 0–1000 coordinates.
+struct CanvasShape: Equatable, Sendable {
+    let kind: String
+    let x: Int
+    let y: Int
+    let width: Int
+    let height: Int
+    let points: [CanvasPoint]
+    let rotation: Double
+    let startDeg: Double
+    let endDeg: Double
+    let repeatCount: Int
+    let svgPath: String?
+
+    init(kind: String, x: Int, y: Int, width: Int, height: Int,
+         points: [CanvasPoint] = [], rotation: Double = 0,
+         startDeg: Double = 0, endDeg: Double = 180,
+         repeatCount: Int = 1, svgPath: String? = nil) {
+        self.kind = kind
+        self.x = max(0, min(1000, x))
+        self.y = max(0, min(1000, y))
+        self.width = max(12, min(1000, width))
+        self.height = max(12, min(1000, height))
+        self.points = points.map { CanvasPoint(x: max(0, min(1000, $0.x)), y: max(0, min(1000, $0.y))) }
+        self.rotation = rotation
+        self.startDeg = startDeg
+        self.endDeg = endDeg
+        self.repeatCount = max(1, min(16, repeatCount))
+        self.svgPath = svgPath
+    }
+
+    static func fromSVGPath(_ d: String) -> CanvasShape {
+        let polys = SVGPathTessellator.tessellate(d)
+        let allPts = polys.flatMap { $0 }
+        let minX = Int((allPts.map(\.0).min() ?? 0).rounded())
+        let minY = Int((allPts.map(\.1).min() ?? 0).rounded())
+        let maxX = Int((allPts.map(\.0).max() ?? 100).rounded())
+        let maxY = Int((allPts.map(\.1).max() ?? 100).rounded())
+        return CanvasShape(kind: "path",
+                           x: max(0, min(1000, minX)), y: max(0, min(1000, minY)),
+                           width: max(12, min(1000, maxX - minX)), height: max(12, min(1000, maxY - minY)),
+                           svgPath: d)
+    }
+
+    /// True if this shape uses curved/organic geometry where smooth continuous Pencil/Brush strokes shine.
+    var prefersContinuousStroke: Bool {
+        if svgPath != nil { return true }
+        switch kind.lowercased() {
+        case "circle", "ellipse", "oval", "arc", "curve", "bezier", "spline",
+             "petal", "leaf", "teardrop", "heart", "cloud", "crescent", "moon":
+            return true
+        default:
+            return points.count >= 5 || repeatCount > 1
+        }
+    }
+
+    /// Generates continuous stroke polylines in canvas-relative 0–1000 coordinates.
+    func polylines() -> [[CanvasPoint]] {
+        if let d = svgPath, !d.isEmpty {
+            return SVGPathTessellator.tessellate(d).compactMap { raw in
+                let pts = raw.map { CanvasPoint(x: max(0, min(1000, Int($0.0.rounded()))),
+                                                y: max(0, min(1000, Int($0.1.rounded())))) }
+                return pts.count >= 2 ? pts : nil
+            }
+        }
+
+        let k = kind.lowercased()
+        let x0 = Double(x)
+        let y0 = Double(y)
+        let x1 = Double(min(1000, x + width))
+        let y1 = Double(min(1000, y + height))
+        let cx = (x0 + x1) / 2.0
+        let cy = (y0 + y1) / 2.0
+        let rx = (x1 - x0) / 2.0
+        let ry = (y1 - y0) / 2.0
+
+        func clampPt(_ px: Double, _ py: Double) -> CanvasPoint {
+            CanvasPoint(x: max(0, min(1000, Int(px.rounded()))),
+                        y: max(0, min(1000, Int(py.rounded()))))
+        }
+        func rotate(_ pts: [(Double, Double)], deg: Double, around origin: (Double, Double)) -> [(Double, Double)] {
+            guard abs(deg) > 0.1 else { return pts }
+            let rad = deg * Double.pi / 180.0
+            let c = cos(rad), s = sin(rad)
+            return pts.map { (px, py) in
+                let dx = px - origin.0, dy = py - origin.1
+                return (origin.0 + dx * c - dy * s, origin.1 + dx * s + dy * c)
+            }
+        }
+        func closePoly(_ pts: [(Double, Double)]) -> [(Double, Double)] {
+            guard let f = pts.first, let l = pts.last, hypot(f.0 - l.0, f.1 - l.1) > 0.5 else { return pts }
+            return pts + [f]
+        }
+
+        if !points.isEmpty {
+            let dbl = points.map { (Double($0.x), Double($0.y)) }
+            if (k == "curve" || k == "bezier" || k == "spline") && dbl.count >= 3 {
+                var sampled: [(Double, Double)] = [dbl[0]]
+                if dbl.count == 3 {
+                    let steps = 12
+                    for s in 1...steps {
+                        let t = Double(s) / Double(steps), mt = 1 - t
+                        sampled.append((
+                            mt*mt*dbl[0].0 + 2*mt*t*dbl[1].0 + t*t*dbl[2].0,
+                            mt*mt*dbl[0].1 + 2*mt*t*dbl[1].1 + t*t*dbl[2].1
+                        ))
+                    }
+                } else if dbl.count == 4 {
+                    let steps = 14
+                    for s in 1...steps {
+                        let t = Double(s) / Double(steps), mt = 1 - t
+                        sampled.append((
+                            mt*mt*mt*dbl[0].0 + 3*mt*mt*t*dbl[1].0 + 3*mt*t*t*dbl[2].0 + t*t*t*dbl[3].0,
+                            mt*mt*mt*dbl[0].1 + 3*mt*mt*t*dbl[1].1 + 3*mt*t*t*dbl[2].1 + t*t*t*dbl[3].1
+                        ))
+                    }
+                } else {
+                    // Catmull-Rom smooth spline through all control points.
+                    for i in 0..<(dbl.count - 1) {
+                        let p0 = dbl[max(0, i - 1)]
+                        let p1 = dbl[i]
+                        let p2 = dbl[i + 1]
+                        let p3 = dbl[min(dbl.count - 1, i + 2)]
+                        for s in 1...6 {
+                            let t = Double(s) / 6.0
+                            let t2 = t * t, t3 = t2 * t
+                            let px = 0.5 * ((2*p1.0) + (-p0.0 + p2.0)*t + (2*p0.0 - 5*p1.0 + 4*p2.0 - p3.0)*t2 + (-p0.0 + 3*p1.0 - 3*p2.0 + p3.0)*t3)
+                            let py = 0.5 * ((2*p1.1) + (-p0.1 + p2.1)*t + (2*p0.1 - 5*p1.1 + 4*p2.1 - p3.1)*t2 + (-p0.1 + 3*p1.1 - 3*p2.1 + p3.1)*t3)
+                            sampled.append((px, py))
+                        }
+                    }
+                }
+                return [rotate(sampled, deg: rotation, around: (cx, cy)).map { clampPt($0.0, $0.1) }]
+            }
+            let shouldClose = k == "polygon" || k == "triangle" || k == "pyramid" || k == "closed"
+            let raw = shouldClose ? closePoly(dbl) : dbl
+            return [rotate(raw, deg: rotation, around: (cx, cy)).map { clampPt($0.0, $0.1) }]
+        }
+
+        // Radial symmetry repetition (e.g. flower petals, sun rays, star bursts) around (cx, cy).
+        if repeatCount > 1 {
+            var radialPolys: [[CanvasPoint]] = []
+            let outerR = max(rx, ry)
+            let innerR = outerR * 0.36
+            let petalW = min(outerR * 0.34, (2.0 * Double.pi * (outerR * 0.65)) / Double(repeatCount) * 0.45)
+            for i in 0..<repeatCount {
+                let deg = rotation + (360.0 * Double(i)) / Double(repeatCount)
+                var unit: [(Double, Double)] = []
+                if k == "line" || k == "ray" || k == "segment" {
+                    unit = [(cx, cy - innerR), (cx, cy - outerR)]
+                } else {
+                    // Smooth teardrop/petal/leaf/ellipse extending upward from innerR to outerR, then rotated.
+                    let topY = cy - outerR
+                    let baseY = cy - innerR
+                    let midY = (topY + baseY) / 2.0
+                    let steps = 12
+                    for s in 0...steps {
+                        let a = (2.0 * Double.pi * Double(s)) / Double(steps)
+                        let px = cx + petalW * sin(a)
+                        let py = midY - ((baseY - topY) / 2.0) * cos(a)
+                        unit.append((px, py))
+                    }
+                }
+                let rotated = rotate(unit, deg: deg, around: (cx, cy))
+                radialPolys.append(rotated.map { clampPt($0.0, $0.1) })
+            }
+            return radialPolys
+        }
+
+        var rawPolys: [[(Double, Double)]] = []
+        switch k {
+        case "triangle", "pyramid":
+            rawPolys = [closePoly([(cx, y0), (x1, y1), (x0, y1)])]
+        case "rectangle", "rect", "box":
+            rawPolys = [closePoly([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])]
+        case "square":
+            let side = min(x1 - x0, y1 - y0)
+            rawPolys = [closePoly([(x0, y0), (x0 + side, y0), (x0 + side, y0 + side), (x0, y0 + side)])]
+        case "diamond", "rhombus":
+            rawPolys = [closePoly([(cx, y0), (x1, cy), (cx, y1), (x0, cy)])]
+        case "circle", "ellipse", "oval":
+            let n = 16
+            let verts = (0..<n).map { i -> (Double, Double) in
+                let a = (2.0 * Double.pi * Double(i)) / Double(n)
+                return (cx + rx * cos(a), cy + ry * sin(a))
+            }
+            rawPolys = [closePoly(verts)]
+        case "arc", "smile", "semicircle":
+            let sDeg = (k == "smile") ? 20.0 : startDeg
+            let eDeg = (k == "smile") ? 160.0 : endDeg
+            let span = eDeg - sDeg
+            let steps = max(8, min(20, Int((abs(span) / 14.0).rounded())))
+            let verts = (0...steps).map { i -> (Double, Double) in
+                let a = (sDeg + span * Double(i) / Double(steps)) * Double.pi / 180.0
+                return (cx + rx * cos(a), cy + ry * sin(a))
+            }
+            rawPolys = [verts]
+        case "petal", "leaf", "teardrop":
+            // Pointed leaf/petal silhouette along vertical axis (rotatable via `rotation`).
+            let p0 = (cx, y1)
+            let pTop = (cx, y0)
+            let leftCtrl = (x0, cy)
+            let rightCtrl = (x1, cy)
+            var verts: [(Double, Double)] = [p0]
+            for s in 1...7 {
+                let t = Double(s) / 7.0, mt = 1 - t
+                verts.append((mt*mt*p0.0 + 2*mt*t*leftCtrl.0 + t*t*pTop.0,
+                              mt*mt*p0.1 + 2*mt*t*leftCtrl.1 + t*t*pTop.1))
+            }
+            for s in 1...7 {
+                let t = Double(s) / 7.0, mt = 1 - t
+                verts.append((mt*mt*pTop.0 + 2*mt*t*rightCtrl.0 + t*t*p0.0,
+                              mt*mt*pTop.1 + 2*mt*t*rightCtrl.1 + t*t*p0.1))
+            }
+            rawPolys = [verts]
+        case "heart":
+            let n = 20
+            let verts = (0...n).map { i -> (Double, Double) in
+                let t = (2.0 * Double.pi * Double(i)) / Double(n)
+                let hx = 16.0 * pow(sin(t), 3)
+                let hy = -(13.0 * cos(t) - 5.0 * cos(2*t) - 2.0 * cos(3*t) - cos(4*t))
+                return (cx + rx * (hx / 17.0), cy + ry * (hy / 16.0))
+            }
+            rawPolys = [verts]
+        case "cloud":
+            let bumps: [(Double, Double, Double, Double, Double)] = [
+                (x0 + (x1 - x0)*0.22, y0 + (y1 - y0)*0.65, rx*0.32, 110, 260),
+                (x0 + (x1 - x0)*0.45, y0 + (y1 - y0)*0.42, rx*0.38, 195, 345),
+                (x0 + (x1 - x0)*0.74, y0 + (y1 - y0)*0.56, rx*0.34, 240, 420)
+            ]
+            var verts: [(Double, Double)] = []
+            for (bx, by, br, a0, a1) in bumps {
+                for s in 0...5 {
+                    let a = (a0 + (a1 - a0) * Double(s) / 5.0) * Double.pi / 180.0
+                    verts.append((bx + br * cos(a), by + br * 0.78 * sin(a)))
+                }
+            }
+            rawPolys = [closePoly(verts)]
+        case "crescent", "moon":
+            var verts: [(Double, Double)] = []
+            for i in 0...10 {
+                let a = (-70.0 + 260.0 * Double(i) / 10.0) * Double.pi / 180.0
+                verts.append((cx + rx * cos(a), cy + ry * sin(a)))
+            }
+            for i in (0...8).reversed() {
+                let a = (-55.0 + 230.0 * Double(i) / 8.0) * Double.pi / 180.0
+                verts.append((cx + rx * 0.35 + rx * 0.75 * cos(a), cy - ry * 0.08 + ry * 0.78 * sin(a)))
+            }
+            rawPolys = [closePoly(verts)]
+        case "pentagon", "hexagon":
+            let n = k == "pentagon" ? 5 : 6
+            let verts = (0..<n).map { i -> (Double, Double) in
+                let a = -Double.pi / 2.0 + (2.0 * Double.pi * Double(i)) / Double(n)
+                return (cx + rx * cos(a), cy + ry * sin(a))
+            }
+            rawPolys = [closePoly(verts)]
+        case "star":
+            let verts = (0..<10).map { i -> (Double, Double) in
+                let a = -Double.pi / 2.0 + (Double.pi * Double(i)) / 5.0
+                let scale = (i % 2 == 0) ? 1.0 : 0.42
+                return (cx + rx * scale * cos(a), cy + ry * scale * sin(a))
+            }
+            rawPolys = [closePoly(verts)]
+        case "house":
+            let roofY = y0 + (y1 - y0) * 0.42
+            rawPolys = [
+                closePoly([(cx, y0), (x1, roofY), (x0, roofY)]),
+                [(x0, roofY), (x0, y1), (x1, y1), (x1, roofY)]
+            ]
+        case "arrow":
+            let head = min(rx, ry) * 0.45
+            rawPolys = [
+                [(x0, cy), (x1, cy)],
+                [(x1 - head, cy - head), (x1, cy), (x1 - head, cy + head)]
+            ]
+        case "cross", "plus":
+            rawPolys = [[(cx, y0), (cx, y1)], [(x0, cy), (x1, cy)]]
+        case "line", "segment":
+            rawPolys = [[(x0, y0), (x1, y1)]]
+        default:
+            rawPolys = [closePoly([(cx, y0), (x1, y1), (x0, y1)])]
+        }
+
+        return rawPolys.map { poly in
+            rotate(poly, deg: rotation, around: (cx, cy)).map { clampPt($0.0, $0.1) }
+        }
+    }
+
+    /// Converts this shape into ordered straight stroke segments `(start, end)` in canvas-relative 0–1000 space.
+    /// Used as a safe fallback whenever the active paint tool is the straight Line tool.
+    func segments() -> [(CanvasPoint, CanvasPoint)] {
+        var segs: [(CanvasPoint, CanvasPoint)] = []
+        for poly in polylines() where poly.count >= 2 {
+            for i in 0..<(poly.count - 1) {
+                segs.append((poly[i], poly[i + 1]))
+            }
+        }
+        return segs
+    }
+
+    func boundingBox() -> (minX: Int, minY: Int, maxX: Int, maxY: Int) {
+        let allPts = polylines().flatMap { $0 }
+        if !allPts.isEmpty {
+            let xs = allPts.map(\.x)
+            let ys = allPts.map(\.y)
+            return (xs.min() ?? x, ys.min() ?? y, xs.max() ?? min(1000, x + width), ys.max() ?? min(1000, y + height))
+        }
+        return (x, y, min(1000, x + width), min(1000, y + height))
+    }
+
+    /// Scales a batch of shapes/paths cleanly into the 0–1000 canvas if the model used a smaller
+    /// coordinate system (e.g. an explicit `viewBox` or SVG icon `0..100` coordinates).
+    static func normalizeScaleIfNeeded(_ shapes: [CanvasShape], viewBox: (Double, Double)? = nil) -> [CanvasShape] {
+        guard !shapes.isEmpty else { return shapes }
+        let allPolys = shapes.map { $0.polylines() }
+        let allPts = allPolys.flatMap { $0 }.flatMap { $0 }
+        guard !allPts.isEmpty else { return shapes }
+        let minX = Double(allPts.map(\.x).min() ?? 0)
+        let minY = Double(allPts.map(\.y).min() ?? 0)
+        let maxX = Double(allPts.map(\.x).max() ?? 1000)
+        let maxY = Double(allPts.map(\.y).max() ?? 1000)
+
+        let scale: Double
+        let offsetX: Double
+        let offsetY: Double
+        if let vb = viewBox, vb.0 > 1, vb.1 > 1, (vb.0 < 850 || vb.1 < 850) {
+            scale = min(820.0 / vb.0, 820.0 / vb.1)
+            offsetX = (1000.0 - vb.0 * scale) / 2.0
+            offsetY = (1000.0 - vb.1 * scale) / 2.0
+        } else if maxX <= 130 && maxY <= 130 && max(maxX - minX, maxY - minY) >= 5 {
+            // Auto-detect compact 0..100 SVG coordinates and scale cleanly into 150..850.
+            let spanW = max(1.0, maxX - minX)
+            let spanH = max(1.0, maxY - minY)
+            scale = min(680.0 / spanW, 680.0 / spanH)
+            offsetX = (1000.0 - spanW * scale) / 2.0 - minX * scale
+            offsetY = (1000.0 - spanH * scale) / 2.0 - minY * scale
+        } else {
+            return shapes
+        }
+
+        var normalized: [CanvasShape] = []
+        for (shape, polys) in zip(shapes, allPolys) {
+            for poly in polys where poly.count >= 2 {
+                let scaled = poly.map { pt in
+                    CanvasPoint(x: max(10, min(990, Int((Double(pt.x) * scale + offsetX).rounded()))),
+                                y: max(10, min(990, Int((Double(pt.y) * scale + offsetY).rounded()))))
+                }
+                let xs = scaled.map(\.x), ys = scaled.map(\.y)
+                normalized.append(CanvasShape(kind: shape.kind == "path" ? "polyline" : shape.kind,
+                                              x: xs.min() ?? 0, y: ys.min() ?? 0,
+                                              width: max(12, (xs.max() ?? 100) - (xs.min() ?? 0)),
+                                              height: max(12, (ys.max() ?? 100) - (ys.min() ?? 0)),
+                                              points: scaled))
+            }
+        }
+        return normalized.isEmpty ? shapes : normalized
+    }
+
+    var shortDescription: String {
+        let bb = boundingBox()
+        return "\(kind)@(\(bb.minX)..\(bb.maxX),\(bb.minY)..\(bb.maxY))"
+    }
+}
+
+/// Compact paint-canvas state carried across steps and consecutive turns inside the same paint app
+/// so the model never forgets finished shapes, active tool, blank status, or canvas bounds.
+struct PaintCanvasState: Equatable, Sendable {
+    var appName: String = ""
+    var bounds: DesktopChange.PaintCanvasBounds = .standard
+    var drawnItems: [String] = []
+    var activeTool: String? = nil
+    var isBlank: Bool? = nil
+
+    mutating func syncApp(_ app: String) {
+        let normalized = app.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !normalized.isEmpty && !appName.isEmpty && normalized != appName {
+            drawnItems.removeAll()
+            activeTool = nil
+            isBlank = nil
+            bounds = .standard
+        }
+        if !normalized.isEmpty { appName = normalized }
+    }
+
+    mutating func recordClear(blank: Bool) {
+        drawnItems.removeAll()
+        isBlank = blank
+    }
+
+    mutating func recordShapes(_ shapes: [CanvasShape]) {
+        for shape in shapes {
+            drawnItems.append(shape.shortDescription)
+        }
+        if drawnItems.count > 10 {
+            drawnItems = Array(drawnItems.suffix(10))
+        }
+        isBlank = false
+    }
+
+    mutating func recordDrag(fromX: Int, fromY: Int, toX: Int, toY: Int) {
+        drawnItems.append("edge(\(fromX),\(fromY)→\(toX),\(toY))")
+        if drawnItems.count > 10 {
+            drawnItems = Array(drawnItems.suffix(10))
+        }
+        if activeTool != "eraser" {
+            isBlank = false
+        }
+    }
+
+    func promptLine() -> String {
+        var parts = ["bounds=x:\(bounds.minX)..\(bounds.maxX),y:\(bounds.minY)..\(bounds.maxY)"]
+        if let isBlank {
+            parts.append("blank=\(isBlank ? "yes" : "no")")
+        }
+        if let activeTool, !activeTool.isEmpty {
+            parts.append("tool=\(activeTool)")
+        }
+        if drawnItems.isEmpty {
+            parts.append("drawn=none")
+        } else {
+            parts.append("drawn=" + drawnItems.suffix(6).joined(separator: ", "))
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// Resolves paint/canvas tool names (e.g. `line`, `pencil`, `brush`, `eraser`) against Accessibility/OCR labels.
+enum PaintToolResolver {
+    static let synonyms: [String: [String]] = [
+        "line": ["line", "straight line", "line tool", "segment"],
+        "pencil": ["pencil", "pencil tool", "pen", "freehand", "draw"],
+        "brush": ["brush", "paintbrush", "brush tool", "marker"],
+        "eraser": ["eraser", "eraser tool", "erase", "rubber"],
+        "fill": ["fill", "paint bucket", "bucket", "flood fill"],
+        "select": ["select", "selection", "marquee", "rectangle select", "lasso"],
+        "text": ["text", "text tool", "type"],
+        "eyedropper": ["eyedropper", "color picker", "dropper", "picker"],
+        "rectangle": ["rectangle", "rect", "square"],
+        "oval": ["oval", "ellipse", "circle"]
+    ]
+
+    static func canonicalName(for raw: String) -> String {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if synonyms[lower] != nil { return lower }
+        for (canonical, aliases) in synonyms {
+            if aliases.contains(where: { lower == $0 || lower.contains($0) }) {
+                return canonical
+            }
+        }
+        return lower
+    }
+
+    static func inferToolName(from labelText: String) -> String? {
+        let lower = labelText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return nil }
+        for (canonical, aliases) in synonyms {
+            if aliases.contains(where: { lower == $0 || lower.hasPrefix($0 + " ") || lower.hasSuffix(" " + $0) }) {
+                return canonical
+            }
+        }
+        return nil
+    }
+
+    static func isLabelSelected(_ label: DesktopLabel) -> Bool {
+        guard let v = label.value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !v.isEmpty else {
+            return false
+        }
+        return v == "1" || v == "true" || v == "selected" || v == "on"
+    }
+
+    static func resolve(tool rawName: String, in labels: [DesktopLabel],
+                        windowBounds: DesktopChange.PaintCanvasBounds? = nil) -> (label: DesktopLabel, canonical: String, alreadySelected: Bool)? {
+        let canonical = canonicalName(for: rawName)
+        guard !canonical.isEmpty else { return nil }
+        let aliases = synonyms[canonical] ?? [canonical]
+        let winMinX = windowBounds?.minX ?? 0
+        let winMinY = windowBounds?.minY ?? 0
+
+        var best: (label: DesktopLabel, score: Int)?
+        for label in labels {
+            let text = label.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !text.isEmpty else { continue }
+            var score = 0
+            if aliases.contains(text) {
+                score = 100
+            } else if aliases.contains(where: { text.hasPrefix($0 + " ") || text.hasSuffix(" " + $0) || text.contains($0) }) {
+                score = 70
+            } else {
+                continue
+            }
+            // Prefer toolbar controls on the window's left rail or top bar.
+            if (label.x >= winMinX && label.x < winMinX + 150) || (label.y >= winMinY && label.y < winMinY + 120) {
+                score += 25
+            }
+            if label.role == "button" || label.role == "radio" || label.role == "checkbox" { score += 10 }
+            if best == nil || score > best!.score {
+                best = (label, score)
+            }
+        }
+        guard let matched = best?.label else { return nil }
+        return (matched, canonical, isLabelSelected(matched))
+    }
+}
+
 /// Generates a clean, color-coded editable draw.io diagram or vector scene as
 /// `.drawio` XML (for the offline draw.io app) or a compressed `app.diagrams.net/#R...` URL.
 enum DrawIOBuilder {
@@ -473,6 +1298,8 @@ enum AgentAction: Equatable {
     case windowAction(operation: String, app: String?)
     case drawDiagram(title: String, nodes: [DiagramNode], edges: [DiagramEdge], browser: String?)
     case drawShapes(title: String, shapes: [DiagramShape], edges: [DiagramEdge], target: String?)
+    case drawCanvasShapes(shapes: [CanvasShape], clearFirst: Bool, tool: String?)
+    case selectTool(name: String)
     case createSpreadsheet(title: String, sheetName: String, headers: [String], rows: [[String]])
     case click(x: Int, y: Int, button: AgentMouseButton, clicks: Int)
     case move(x: Int, y: Int)
@@ -514,6 +1341,11 @@ enum AgentAction: Equatable {
         case .drawShapes(let title, let shapes, _, let target):
             let dest = (target == nil || target == "draw.io") ? "draw.io" : "draw.io (\(target!.capitalized))"
             return "Draw “\(title)” (\(shapes.count) shapes) in \(dest)"
+        case .drawCanvasShapes(let shapes, let clearFirst, _):
+            let noun = shapes.count == 1 ? shapes[0].kind : "\(shapes.count) shapes"
+            return clearFirst ? "Clear canvas and draw \(noun)" : "Draw \(noun) on canvas"
+        case .selectTool(let name):
+            return "Select \(name) tool"
         case .createSpreadsheet(let title, _, let headers, let rows):
             return "Create Excel template “\(title)” (\(headers.count) columns, \(rows.count) rows)"
         case .click(let x, let y, let button, let clicks):
@@ -588,6 +1420,8 @@ enum AgentAction: Equatable {
         case .windowAction(let op, _): return op
         case .drawDiagram: return "draw_diagram"
         case .drawShapes: return "draw_shapes"
+        case .drawCanvasShapes: return "canvas_shapes"
+        case .selectTool: return "select_tool"
         case .createSpreadsheet: return "create_spreadsheet"
         case .click(_, _, let btn, let clicks):
             return btn == .right ? "right_click" : (clicks == 2 ? "double_click" : "click")
@@ -716,10 +1550,128 @@ struct AgentStep: Equatable {
                     parsed.append(step)
                     if step.action.isTerminal { break }
                 }
-                return parsed
+                if !parsed.isEmpty { return parsed }
             }
         }
-        return []
+        // Fallback: salvage complete leading step/shape objects from truncated JSON batches
+        // (e.g. when generation hit the token cap mid-way through a multi-step array).
+        return salvageTruncatedPlan(raw)
+    }
+
+    /// Extracts every complete balanced `{...}` object inside an unclosed `"steps":[...]` /
+    /// `"actions":[...]` / `"plan":[...]` or `"canvas_shapes"` `"shapes":[...]` array so
+    /// truncated model outputs don't waste a full turn on `parse_error`.
+    private static func salvageTruncatedPlan(_ raw: String) -> [AgentStep] {
+        func extractCompleteObjects(startingFrom arrayStart: String.Index) -> [[String: Any]] {
+            var objects: [[String: Any]] = []
+            var idx = raw.index(after: arrayStart)
+            var inString = false
+            var escaped = false
+            var objDepth = 0
+            var objStart: String.Index?
+            while idx < raw.endIndex {
+                let ch = raw[idx]
+                if inString {
+                    if escaped { escaped = false }
+                    else if ch == "\\" { escaped = true }
+                    else if ch == "\"" { inString = false }
+                } else {
+                    if ch == "\"" {
+                        inString = true
+                    } else if ch == "{" {
+                        if objDepth == 0 { objStart = idx }
+                        objDepth += 1
+                    } else if ch == "}" {
+                        if objDepth > 0 {
+                            objDepth -= 1
+                            if objDepth == 0, let s = objStart {
+                                let slice = String(raw[s...idx])
+                                    .replacingOccurrences(of: #",\s*([}\]])"#, with: "$1", options: .regularExpression)
+                                if let data = slice.data(using: .utf8),
+                                   let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                                    objects.append(dict)
+                                }
+                                objStart = nil
+                            }
+                        }
+                    } else if ch == "]" && objDepth == 0 {
+                        break
+                    }
+                }
+                idx = raw.index(after: idx)
+            }
+            return objects
+        }
+
+        let lower = raw.lowercased()
+        // 1. Truncated canvas_shapes / canvas_draw reply: salvage complete shapes and/or SVG path strings before the cut-off.
+        if lower.contains("\"canvas_shapes\"") || lower.contains("\"draw_canvas_shapes\"") ||
+           lower.contains("\"paint_shapes\"") || lower.contains("\"canvas_draw\"") || lower.contains("\"draw_canvas\"") {
+            var root: [String: Any] = ["action": "canvas_shapes"]
+            if let shapesKey = raw.range(of: "\"shapes\"", options: .caseInsensitive),
+               let bracket = raw[shapesKey.upperBound...].firstIndex(of: "[") {
+                let dicts = extractCompleteObjects(startingFrom: bracket)
+                if !dicts.isEmpty { root["shapes"] = dicts }
+            }
+            if let pathsKey = raw.range(of: "\"paths\"", options: .caseInsensitive),
+               let bracket = raw[pathsKey.upperBound...].firstIndex(of: "[") {
+                var salvagedPaths: [String] = []
+                var idx = raw.index(after: bracket)
+                var inStr = false
+                var esc = false
+                var strStart: String.Index?
+                while idx < raw.endIndex {
+                    let ch = raw[idx]
+                    if inStr {
+                        if esc { esc = false }
+                        else if ch == "\\" { esc = true }
+                        else if ch == "\"" {
+                            if let s = strStart {
+                                let candidate = String(raw[raw.index(after: s)..<idx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !candidate.isEmpty { salvagedPaths.append(candidate) }
+                            }
+                            inStr = false; strStart = nil
+                        }
+                    } else {
+                        if ch == "\"" { inStr = true; strStart = idx }
+                        else if ch == "]" { break }
+                    }
+                    idx = raw.index(after: idx)
+                }
+                if !salvagedPaths.isEmpty { root["paths"] = salvagedPaths }
+            }
+            if root["shapes"] != nil || root["paths"] != nil {
+                if lower.contains("\"clear\":true") || lower.contains("\"clear\": true") ||
+                   lower.contains("\"clear_first\":true") || lower.contains("\"clear_first\": true") {
+                    root["clear"] = true
+                }
+                if let step = parseObject(root) {
+                    return [step]
+                }
+            }
+        }
+
+        // 2. Truncated steps/actions/plan batch or top-level array.
+        let arrayBracket: String.Index? = {
+            for key in ["\"steps\"", "\"actions\"", "\"plan\""] {
+                if let r = raw.range(of: key, options: .caseInsensitive),
+                   let b = raw[r.upperBound...].firstIndex(of: "[") {
+                    return b
+                }
+            }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("["), let b = raw.firstIndex(of: "[") { return b }
+            return nil
+        }()
+        guard let bracket = arrayBracket else { return [] }
+        let dicts = extractCompleteObjects(startingFrom: bracket)
+        var parsed: [AgentStep] = []
+        for dict in dicts.prefix(6) {
+            guard let step = parseObject(dict) else { continue }
+            parsed.append(step)
+            if step.action.isTerminal { break }
+        }
+        return parsed
     }
 
     /// Returns a targeted correction hint when a model reply fails to parse,
@@ -736,7 +1688,7 @@ struct AgentStep: Equatable {
         }
         if (lower.contains("\"draw_box\"") || lower.contains("\"draw_rect\"") || lower.contains("\"draw_circle\"") || lower.contains("\"draw_arrow\"") || lower.contains("\"draw_line\"")) &&
             (lower.contains("\"from_x\"") || lower.contains("\"to_x\"") || lower.contains("\"x1\"") || lower.contains("\"y1\"") || lower.contains("\"stroke\"") || lower.contains("\"fill\"") || lower.contains("\"line_")) {
-            return "draw_box/draw_circle/draw_arrow are screen overlay annotations, NOT canvas drawing tools. To draw or erase strokes on a paint canvas, use {\"action\":\"drag\",\"from_x\":400,\"from_y\":300,\"to_x\":450,\"to_y\":400} or a {\"steps\":[...]} batch of drags."
+            return "draw_box/draw_circle/draw_arrow are screen overlay annotations, NOT canvas drawing tools. To draw shapes on a paint canvas, use {\"action\":\"canvas_shapes\",\"shapes\":[{\"kind\":\"pyramid\",\"x\":80,\"y\":180,\"width\":220,\"height\":320}]} or {\"action\":\"drag\",\"from_x\":400,\"from_y\":300,\"to_x\":450,\"to_y\":400}."
         }
         if lower.contains("\"drag\"") {
             return "drag needs integer 0-1000 coordinates from_x, from_y, to_x, to_y (or use hotkey/key)."
@@ -762,6 +1714,7 @@ struct AgentStep: Equatable {
             ?? (object["type"] as? String)
         if rawActionCandidate == nil {
             let knownActionKeys = ["click", "double_click", "right_click", "move", "mouse_move", "drag",
+                                   "canvas_shapes", "select_tool",
                                    "type", "type_text", "key", "hotkey", "copy_paste", "scroll", "open_app", "open_url",
                                    "wait", "done", "ask_user", "draw_circle", "draw_box", "draw_arrow",
                                    "draw_spotlight", "show_text", "clear_overlay"]
@@ -825,6 +1778,8 @@ struct AgentStep: Equatable {
         case "create_excel", "draw_excel", "build_spreadsheet", "make_spreadsheet", "excel_template", "create_table":
             rawKind = "create_spreadsheet"
         case "draw_line", "draw_stroke", "stroke": rawKind = "drag"
+        case "canvas_shapes", "draw_canvas_shapes", "paint_shapes", "draw_canvas", "canvas_draw", "draw_svg": rawKind = "canvas_shapes"
+        case "select_tool", "pick_tool", "use_tool", "choose_tool": rawKind = "select_tool"
         case "open": rawKind = object["url"] != nil ? "open_url" : "open_app"
         default: rawKind = rawAction
         }
@@ -955,6 +1910,122 @@ struct AgentStep: Equatable {
             } else {
                 return nil
             }
+        case "canvas_shapes":
+            func doubleVal(_ key: String, in dict: [String: Any]) -> Double? {
+                if let num = dict[key] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() { return num.doubleValue }
+                if let str = dict[key] as? String { return Double(str.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                return nil
+            }
+            var shapes: [CanvasShape] = []
+            if let rawShapes = (object["shapes"] as? [[String: Any]]) ?? (object["items"] as? [[String: Any]]) {
+                for item in rawShapes.prefix(24) {
+                    if let d = (item["d"] as? String ?? item["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !d.isEmpty {
+                        shapes.append(CanvasShape.fromSVGPath(d))
+                        continue
+                    }
+                    let kind = ((item["kind"] as? String ?? item["k"] as? String ?? item["shape"] as? String ?? item["type"] as? String) ?? "triangle")
+                        .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard !kind.isEmpty else { continue }
+                    let rot = doubleVal("rotation", in: item) ?? doubleVal("angle", in: item) ?? doubleVal("rot", in: item) ?? 0
+                    let startDeg = doubleVal("start_deg", in: item) ?? doubleVal("start_angle", in: item) ?? 0
+                    let endDeg = doubleVal("end_deg", in: item) ?? doubleVal("end_angle", in: item) ?? 180
+                    let rep = intVal("count", in: item) ?? intVal("repeat", in: item) ?? intVal("petals", in: item) ?? 1
+                    var pts: [CanvasPoint] = []
+                    if let rawPts = (item["points"] as? [[Any]]) ?? (item["p"] as? [[Any]]) {
+                        for pair in rawPts.prefix(48) where pair.count >= 2 {
+                            if let px = parseScalarInt(pair[0]), let py = parseScalarInt(pair[1]) {
+                                pts.append(CanvasPoint(x: px, y: py))
+                            }
+                        }
+                    }
+                    if !pts.isEmpty {
+                        let xs = pts.map(\.x), ys = pts.map(\.y)
+                        let minX = xs.min() ?? 0, minY = ys.min() ?? 0
+                        let maxX = xs.max() ?? minX + 100, maxY = ys.max() ?? minY + 100
+                        shapes.append(CanvasShape(kind: String(kind.prefix(24)), x: minX, y: minY,
+                                                  width: max(12, maxX - minX), height: max(12, maxY - minY),
+                                                  points: pts, rotation: rot, startDeg: startDeg, endDeg: endDeg, repeatCount: rep))
+                        continue
+                    }
+                    if (kind == "line" || kind == "segment"),
+                       let fx = intVal("from_x", in: item) ?? intVal("start_x", in: item) ?? intVal("x1", in: item),
+                       let fy = intVal("from_y", in: item) ?? intVal("start_y", in: item) ?? intVal("y1", in: item),
+                       let tx = intVal("to_x", in: item) ?? intVal("end_x", in: item) ?? intVal("x2", in: item),
+                       let ty = intVal("to_y", in: item) ?? intVal("end_y", in: item) ?? intVal("y2", in: item) {
+                        shapes.append(CanvasShape(kind: "line", x: min(fx, tx), y: min(fy, ty),
+                                                  width: max(12, abs(tx - fx)), height: max(12, abs(ty - fy)),
+                                                  points: [CanvasPoint(x: fx, y: fy), CanvasPoint(x: tx, y: ty)],
+                                                  rotation: rot))
+                        continue
+                    }
+                    if let cx = intVal("cx", in: item), let cy = intVal("cy", in: item) {
+                        let rx = intVal("rx", in: item) ?? intVal("r", in: item) ?? intVal("radius", in: item) ?? 90
+                        let ry = intVal("ry", in: item) ?? intVal("r", in: item) ?? intVal("radius", in: item) ?? rx
+                        let safeRx = max(8, min(500, rx))
+                        let safeRy = max(8, min(500, ry))
+                        shapes.append(CanvasShape(kind: String(kind.prefix(24)),
+                                                  x: max(0, cx - safeRx), y: max(0, cy - safeRy),
+                                                  width: min(1000, safeRx * 2), height: min(1000, safeRy * 2),
+                                                  rotation: rot, startDeg: startDeg, endDeg: endDeg, repeatCount: rep))
+                        continue
+                    }
+                    guard let x = intVal("x", in: item), let y = intVal("y", in: item) else { continue }
+                    let w = intVal("width", in: item) ?? intVal("w", in: item) ?? intVal("size", in: item) ?? 180
+                    let h = intVal("height", in: item) ?? intVal("h", in: item) ?? intVal("size", in: item) ?? w
+                    shapes.append(CanvasShape(kind: String(kind.prefix(24)), x: x, y: y, width: w, height: h,
+                                              rotation: rot, startDeg: startDeg, endDeg: endDeg, repeatCount: rep))
+                }
+            }
+            if let rawPaths = object["paths"] as? [Any] {
+                for entry in rawPaths.prefix(24) {
+                    if let d = entry as? String, !d.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        shapes.append(CanvasShape.fromSVGPath(d))
+                    } else if let dict = entry as? [String: Any],
+                              let d = (dict["d"] as? String ?? dict["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                              !d.isEmpty {
+                        shapes.append(CanvasShape.fromSVGPath(d))
+                    }
+                }
+            }
+            if let singlePath = (object["path"] as? String ?? object["d"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !singlePath.isEmpty {
+                shapes.append(CanvasShape.fromSVGPath(singlePath))
+            }
+            if let svgMarkup = (object["svg"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !svgMarkup.isEmpty {
+                shapes.append(contentsOf: SVGPathTessellator.parseSVGMarkup(svgMarkup))
+            }
+            // Parse optional viewBox `[w, h]`, `[0, 0, w, h]`, or `"0 0 100 100"`.
+            let viewBox: (Double, Double)? = {
+                if let arr = (object["viewBox"] as? [Any]) ?? (object["viewbox"] as? [Any]) {
+                    let nums = arr.compactMap { v -> Double? in
+                        if let n = v as? NSNumber { return n.doubleValue }
+                        if let s = v as? String { return Double(s) }
+                        return nil
+                    }
+                    if nums.count >= 4 { return (nums[2], nums[3]) }
+                    if nums.count >= 2 { return (nums[0], nums[1]) }
+                } else if let str = (object["viewBox"] as? String) ?? (object["viewbox"] as? String) {
+                    let nums = str.replacingOccurrences(of: ",", with: " ")
+                        .split(whereSeparator: { $0.isWhitespace })
+                        .compactMap { Double($0) }
+                    if nums.count >= 4 { return (nums[2], nums[3]) }
+                    if nums.count >= 2 { return (nums[0], nums[1]) }
+                }
+                return nil
+            }()
+            shapes = CanvasShape.normalizeScaleIfNeeded(shapes, viewBox: viewBox)
+            guard !shapes.isEmpty else { return nil }
+            let clearFirst = boolVal("clear") || boolVal("clear_first") || boolVal("clear_canvas")
+            let rawTool = (object["tool"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let tool = (rawTool?.isEmpty == false) ? String(rawTool!.prefix(32)) : nil
+            action = .drawCanvasShapes(shapes: shapes, clearFirst: clearFirst, tool: tool)
+        case "select_tool":
+            guard let rawTool = (object["tool"] as? String ?? object["name"] as? String ?? object["label"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawTool.isEmpty else { return nil }
+            action = .selectTool(name: PaintToolResolver.canonicalName(for: String(rawTool.prefix(32))))
         case "create_spreadsheet":
             func stringifyCell(_ value: Any) -> String {
                 if let str = value as? String { return String(str.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120)) }
@@ -2925,7 +3996,7 @@ enum AgentPlanGuard {
                 // Screen contents change after scrolling/waiting — never execute queued
                 // post-scroll clicks or a pre-bundled `done` before re-observing.
                 return kept
-            case .drag:
+            case .drag, .drawCanvasShapes:
                 sawDrag = true
                 kept.append(step)
             case .done:
@@ -3163,6 +4234,131 @@ enum DocumentClearPlan {
             AgentStep(thought: "Remove selected table content",
                       action: .key(name: "backspace"))
         ]
+    }
+}
+
+/// Deterministic fast-path plans for paint/canvas apps (ItsPaint, Paintbrush, Sketchbook, Krita, etc.):
+/// 1) Standalone canvas clear ("Clear the screen", "Erase the canvas", "امسح الشاشة") via ⌘A + ⌫.
+/// 2) Detecting compound clear-before-draw ("Erase the screen and start drawing the pyramids again").
+/// 3) Deterministic layout for explicit counted geometric shape requests ("Draw 3 pyramids from the left").
+enum PaintCanvasPlan {
+    private static let leadInRegex = #"(?i)^(?:(?:hey\s+anees|anees|okay|ok|now|so|just|well)[,\s]+)*(?:(?:please|police)[,\s]+)*(?:(?:i\s+(?:need|want|would\s+like)\s+(?:you\s+)?to|can\s+you|could\s+you|would\s+you|go\s+ahead\s+and)\s+)*(?:(?:please|police|just)\s+)*"#
+
+    private static func clean(_ raw: String) -> String {
+        var text = AgentFastPath.deduplicateRepeatedSentence(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        while let last = text.last, [".", "!", "?", "؟", "،"].contains(last) { text.removeLast() }
+        if let r = text.range(of: leadInRegex, options: .regularExpression), !r.isEmpty {
+            text = String(text[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return text
+    }
+
+    static func isInPaintApp(frontApp: String, visibleApp: String? = nil) -> Bool {
+        AgentPromptBuilder.isPaintOrCanvasApp(frontApp) || (visibleApp.map(AgentPromptBuilder.isPaintOrCanvasApp) ?? false)
+    }
+
+    /// Returns true for standalone whole-canvas clear requests inside a paint app (no follow-up drawing requested).
+    static func matchesClearCanvasOnly(_ raw: String, frontApp: String, visibleApp: String? = nil) -> Bool {
+        guard isInPaintApp(frontApp: frontApp, visibleApp: visibleApp) else { return false }
+        let text = clean(raw)
+        guard !text.isEmpty, text.count <= 160, !text.contains(where: \.isNewline) else { return false }
+        let lower = text.lowercased()
+        // Never intercept compound clear + draw goals as clear-only.
+        if lower.range(of: #"\b(?:draw|drawing|sketch|paint|make|create|pyramid|pyramids|triangle|triangles|square|squares|circle|circles|house|star)\b"#, options: .regularExpression) != nil {
+            return false
+        }
+        let englishMatch = lower.range(
+            of: #"^(?:(?:clear|erase|wipe|clean|reset)\s+(?:the\s+|this\s+|that\s+|whole\s+|entire\s+|all\s+)?(?:screen|canvas|drawing|drawings|board|page|everything|all)(?:\s+(?:again|now|please|completely|clean|all))*|start\s+(?:over|fresh|from\s+scratch)(?:\s+(?:again|now|please))*)$"#,
+            options: .regularExpression
+        ) != nil
+        let arabicTargets = [
+            "امسح الشاشة", "امسح الشاشه", "امسح الرسم", "امسح الرسمة", "امسح الرسمه",
+            "امسح اللوحة", "امسح اللوحه", "امسح الكل", "امسح كل حاجة", "امسح كل حاجه",
+            "نظف الشاشة", "نظف الشاشه", "فضي الشاشة", "فضي الشاشه"
+        ]
+        let arabicMatch = arabicTargets.contains { text == $0 || text.hasPrefix($0 + " ") }
+        return englishMatch || arabicMatch
+    }
+
+    /// Returns true when the user explicitly asks to clear/erase the screen/canvas BEFORE drawing.
+    static func wantsClearBeforeDraw(_ raw: String, frontApp: String, visibleApp: String? = nil) -> Bool {
+        guard isInPaintApp(frontApp: frontApp, visibleApp: visibleApp) else { return false }
+        let lower = raw.lowercased()
+        let hasClear = lower.range(
+            of: #"\b(?:clear|erase|wipe|clean|reset)\s+(?:the\s+|this\s+|whole\s+|entire\s+)?(?:screen|canvas|drawing|board|everything|all)\b"#,
+            options: .regularExpression
+        ) != nil || raw.contains("امسح الشاشة") || raw.contains("امسح الشاشه") || raw.contains("امسح الرسم")
+        let hasDraw = lower.range(
+            of: #"\b(?:draw|drawing|sketch|paint)\b"#,
+            options: .regularExpression
+        ) != nil || raw.contains("ارسم")
+        return hasClear && hasDraw
+    }
+
+    /// Standard two-step clear sequence (`⌘A` + `⌫`) using non-destructive "clear" phrasing.
+    static func clearCanvasSteps() -> [AgentStep] {
+        [
+            AgentStep(thought: "Selecting canvas", action: .hotkey(modifiers: ["command"], key: "a")),
+            AgentStep(thought: "Clearing canvas", action: .key(name: "backspace"))
+        ]
+    }
+
+    /// Optional deterministic layout for clear counted geometric shape requests like
+    /// "Draw 3 pyramids from the left" or "Erase the screen and draw 2 squares".
+    /// Leaves uncounted or open-ended requests ("Draw the pyramids", "Draw a house with a sun")
+    /// to Qwen's `canvas_shapes` single-turn planner.
+    static func parseCountedShapes(_ raw: String, frontApp: String, visibleApp: String? = nil) -> AgentStep? {
+        guard isInPaintApp(frontApp: frontApp, visibleApp: visibleApp) else { return nil }
+        let lower = clean(raw).lowercased()
+        guard !lower.isEmpty, lower.count <= 220 else { return nil }
+        let clearFirst = wantsClearBeforeDraw(raw, frontApp: frontApp, visibleApp: visibleApp)
+
+        let numberMap: [String: Int] = [
+            "1": 1, "one": 1, "a": 1, "an": 1,
+            "2": 2, "two": 2,
+            "3": 3, "three": 3,
+            "4": 4, "four": 4,
+            "5": 5, "five": 5,
+            "6": 6, "six": 6
+        ]
+        let shapeMap: [String: String] = [
+            "pyramid": "pyramid", "pyramids": "pyramid",
+            "triangle": "triangle", "triangles": "triangle",
+            "square": "square", "squares": "square",
+            "rectangle": "rectangle", "rectangles": "rectangle",
+            "diamond": "diamond", "diamonds": "diamond",
+            "circle": "circle", "circles": "circle",
+            "star": "star", "stars": "star",
+            "hexagon": "hexagon", "hexagons": "hexagon",
+            "pentagon": "pentagon", "pentagons": "pentagon"
+        ]
+        // Only match pure single-shape-kind counted requests (no extra objects like "and a sun" or "with a tree").
+        let pattern = #"\b(?:start\s+)?(?:draw|drawing|sketch|paint)\s+(1|2|3|4|5|6|one|two|three|four|five|six|a|an)\s+(pyramids?|triangles?|squares?|rectangles?|diamonds?|circles?|stars?|hexagons?|pentagons?)(?:\s+(?:from\s+the\s+left|on\s+the\s+left|in\s+a\s+row|side\s+by\s+side|across\s+the\s+(?:screen|canvas)|again|now|please))*$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
+              match.numberOfRanges >= 3,
+              let countRange = Range(match.range(at: 1), in: lower),
+              let shapeRange = Range(match.range(at: 2), in: lower),
+              let count = numberMap[String(lower[countRange])],
+              let kind = shapeMap[String(lower[shapeRange])] else {
+            return nil
+        }
+
+        // Lay out `count` evenly spaced shapes from left to right inside canvas-relative 0–1000 space.
+        let marginX = 70
+        let gap = count <= 3 ? 60 : 35
+        let usableW = 1000 - marginX * 2 - gap * (count - 1)
+        let shapeW = max(90, min(260, usableW / count))
+        let shapeH = (kind == "square" || kind == "circle") ? shapeW : max(140, min(320, Int(Double(shapeW) * 1.15)))
+        let startY = max(120, (700 - shapeH) / 2)
+        var shapes: [CanvasShape] = []
+        for i in 0..<count {
+            let x = marginX + i * (shapeW + gap)
+            shapes.append(CanvasShape(kind: kind, x: x, y: startY, width: shapeW, height: shapeH))
+        }
+        let noun = count == 1 ? kind : "\(count) \(kind)s"
+        let thought = clearFirst ? "Clearing canvas and drawing \(noun)" : "Drawing \(noun)"
+        return AgentStep(thought: thought, action: .drawCanvasShapes(shapes: shapes, clearFirst: clearFirst, tool: nil))
     }
 }
 
@@ -3471,7 +4667,8 @@ enum AgentPromptBuilder {
                        recentContext: [String] = [], customInstructions: String = "",
                        step: Int, maxSteps: Int, history: [String],
                        preferOfflineDrawIO: Bool = false,
-                       folderContext: (name: String, files: [String])? = nil) -> String {
+                       folderContext: (name: String, files: [String])? = nil,
+                       canvasSummary: String? = nil) -> String {
         var lines = ["Goal: \(goal)"]
         let trimmedInstructions = customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedInstructions.isEmpty {
@@ -3486,8 +4683,13 @@ enum AgentPromptBuilder {
         }
         appLine += " | Step \(step)/\(maxSteps)"
         lines.append(appLine)
+        let inPaintApp = isPaintOrCanvasApp(frontApp) || (visibleApp.map(isPaintOrCanvasApp) ?? false)
+        if let canvasSummary, !canvasSummary.isEmpty, inPaintApp {
+            lines.append("Canvas: \(canvasSummary)")
+        }
         if !history.isEmpty {
-            lines.append("Done:\n" + history.suffix(3).joined(separator: "\n"))
+            let historyWindow = inPaintApp ? 6 : 3
+            lines.append("Done:\n" + history.suffix(historyWindow).joined(separator: "\n"))
         }
         let noRealStepYet = !history.contains(where: { !$0.contains("invalid reply") })
         if isSpreadsheetGoal(goal, frontApp: frontApp, visibleApp: visibleApp) && noRealStepYet {
@@ -3534,7 +4736,6 @@ enum AgentPromptBuilder {
             return lines.joined(separator: "\n")
         }
         let goalLower = goal.lowercased()
-        let inPaintApp = isPaintOrCanvasApp(frontApp) || (visibleApp.map(isPaintOrCanvasApp) ?? false)
         if noRealStepYet, !inPaintApp, let matchedApp = AgentExecutor.resolveInstalledAppHint(inGoal: goal) {
             lines.append("Installed app match: \"\(matchedApp)\" (use {\"action\":\"open_app\",\"app\":\"\(matchedApp)\"} to open it directly).")
         }
@@ -3546,11 +4747,12 @@ enum AgentPromptBuilder {
         }
         let isEraseOrClear = goalLower.contains("remove") || goalLower.contains("delete") || goalLower.contains("clear") ||
             goalLower.contains("erase") || goalLower.contains("undo") || goal.contains("امسح") || goal.contains("احذف")
+        let isAlsoDraw = goalLower.range(of: #"\b(?:draw|drawing|sketch|paint)\b"#, options: .regularExpression) != nil || goal.contains("ارسم")
         if inPaintApp {
-            if isEraseOrClear {
-                lines.append("Paint canvas erase: prefer {\"action\":\"hotkey\",\"keys\":[\"command\",\"z\"]} (undo) or {\"steps\":[{\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]},{\"action\":\"key\",\"key\":\"backspace\"}]} to clear the canvas cleanly instead of single-line eraser drags. If using the eraser tool, drag across the full y-range of the drawn strokes; never emit done until you verify on screen that the drawing is gone.")
+            if isEraseOrClear && !isAlsoDraw {
+                lines.append("Paint canvas erase: prefer {\"action\":\"hotkey\",\"keys\":[\"command\",\"z\"]} (undo) or {\"steps\":[{\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]},{\"action\":\"key\",\"key\":\"backspace\"}]} to clear the canvas cleanly instead of single-line eraser drags. Check Canvas blank=yes before repeating; if blank=yes emit done immediately.")
             } else {
-                lines.append("Paint canvas: use drag(from_x,from_y,to_x,to_y) for strokes (never draw_box/draw_circle/draw_diagram, which are screen overlays). For closed shapes like a triangle or pyramid, batch ALL edges closing back to the start vertex, and omit done so you verify the finished canvas on the next step.")
+                lines.append("Paint canvas: draw ANY subject in ONE compact {\"action\":\"canvas_shapes\",\"tool\":\"pencil\",\"shapes\":[...],\"paths\":[...]} call (0-1000 canvas coords, <=10 items total, close } quickly; never draw_box/draw_circle/draw_diagram overlays). \"paths\" takes SVG path strings (M,L,Q,C,A,Z) for any custom drawing (animals, plants, faces, vehicles, scenes); \"shapes\" takes kinds: circle, ellipse, arc(start_deg,end_deg), petal, leaf, heart, cloud, crescent, triangle, pyramid, rectangle, square, diamond, star, house, line, curve(points), polygon(points), with optional rotation and radial count(cx,cy,r,count) + optional \"clear\":true. Example flower: {\"action\":\"canvas_shapes\",\"tool\":\"pencil\",\"shapes\":[{\"kind\":\"circle\",\"cx\":500,\"cy\":320,\"r\":48},{\"kind\":\"petal\",\"cx\":500,\"cy\":320,\"r\":125,\"count\":6}],\"paths\":[\"M500 370 Q488 570 500 800\",\"M500 610 Q420 560 400 605 Q450 645 500 610\"]}. For plural geometric requests (e.g. pyramids), include 2-3 shapes side by side.")
             }
         } else if isEraseOrClear {
             lines.append("To undo or clear typed text/selection, prefer {\"action\":\"hotkey\",\"keys\":[\"command\",\"z\"]} or batch {\"steps\":[{\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]},{\"action\":\"key\",\"key\":\"backspace\"},{\"action\":\"done\",\"summary\":\"Cleared.\"}]} (use key delete in Excel; never key:command).")
@@ -3568,6 +4770,46 @@ private struct AgentIssue: LocalizedError {
 /// Executes a single validated `AgentAction` on macOS using NSWorkspace and Quartz.
 @MainActor
 enum AgentExecutor {
+    /// Updated by `VoiceSession` before executing paint actions so `canvas_shapes` and `select_tool`
+    /// use the live inferred canvas rectangle, window bounds, active tool, and Accessibility labels
+    /// without changing the executor signature.
+    static var currentPaintCanvasBounds: DesktopChange.PaintCanvasBounds = .standard
+    static var currentPaintWindowBounds: DesktopChange.PaintCanvasBounds? = nil
+    static var currentPaintActiveTool: String? = nil
+    static var currentDesktopLabels: [DesktopLabel] = []
+
+    /// Returns the frontmost visible on-screen window bounds of a paint/canvas app normalized onto
+    /// the 0–1000 display grid, so ink verification and drawing strokes never spill outside floating windows.
+    static func frontPaintWindowBounds(display: CGDirectDisplayID, appName: String) -> DesktopChange.PaintCanvasBounds? {
+        let displayBounds = CGDisplayBounds(display)
+        guard displayBounds.width > 100, displayBounds.height > 100 else { return nil }
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        let targetLower = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let myPID = getpid()
+        for info in list {
+            guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid > 0, pid != myPID,
+                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: boundsDict),
+                  rect.width >= 200, rect.height >= 200 else { continue }
+            let owner = ((info[kCGWindowOwnerName as String] as? String)
+                         ?? NSRunningApplication(processIdentifier: pid)?.localizedName ?? "").lowercased()
+            let matchesTarget = (!targetLower.isEmpty && (owner.contains(targetLower) || targetLower.contains(owner)))
+                || AgentPromptBuilder.isPaintOrCanvasApp(owner)
+            guard matchesTarget else { continue }
+            let inter = rect.intersection(displayBounds)
+            guard !inter.isNull, inter.width >= 200, inter.height >= 200 else { continue }
+            let minX = max(0, min(990, Int(((inter.minX - displayBounds.minX) / displayBounds.width * 1000.0).rounded())))
+            let minY = max(0, min(990, Int(((inter.minY - displayBounds.minY) / displayBounds.height * 1000.0).rounded())))
+            let maxX = max(minX + 100, min(1000, Int(((inter.maxX - displayBounds.minX) / displayBounds.width * 1000.0).rounded())))
+            let maxY = max(minY + 100, min(1000, Int(((inter.maxY - displayBounds.minY) / displayBounds.height * 1000.0).rounded())))
+            return DesktopChange.PaintCanvasBounds(minX: minX, minY: minY, maxX: maxX, maxY: maxY)
+        }
+        return nil
+    }
+
     static func execute(_ action: AgentAction, display: CGDirectDisplayID, overlay: DesktopOverlay) async throws -> String {
         try await execute(action, display: display, overlay: overlay, speed: CopilotSettings.shared.actionSpeed)
     }
@@ -3612,6 +4854,14 @@ enum AgentExecutor {
             return try await openDrawIO(title: title, nodes: nodes, edges: edges, shapes: [], target: browser)
         case .drawShapes(let title, let shapes, let edges, let target):
             return try await openDrawIO(title: title, nodes: [], edges: edges, shapes: shapes, target: target)
+        case .drawCanvasShapes(let shapes, let clearFirst, let tool):
+            return try await executeCanvasShapes(shapes, clearFirst: clearFirst, tool: tool,
+                                                 canvasBounds: currentPaintCanvasBounds,
+                                                 labels: currentDesktopLabels,
+                                                 display: display, overlay: overlay, speed: speed)
+        case .selectTool(let name):
+            return try await executeSelectTool(name: name, labels: currentDesktopLabels,
+                                               display: display, overlay: overlay, speed: speed)
         case .createSpreadsheet(let title, let sheetName, let headers, let rows):
             return try await openExcel(title: title, sheetName: sheetName, headers: headers, rows: rows)
         case .wait(let ms):
@@ -3666,7 +4916,10 @@ enum AgentExecutor {
                                               sourceText: srcText, display: display,
                                               overlay: overlay, speed: speed)
         case .click, .move, .drag, .type, .key, .hotkey, .scroll:
-            try await postInput(action, display: display, overlay: overlay, speed: speed)
+            let note = try await postInput(action, display: display, overlay: overlay, speed: speed)
+            if let note, !note.isEmpty {
+                return "\(action.title) (\(note))"
+            }
             return action.title
         }
     }
@@ -4620,6 +5873,247 @@ enum AgentExecutor {
         }
     }
 
+    /// Fast linear stroke trajectory for paint/canvas drawing: paint apps connect straight
+    /// lines between drag events, so 4–12 evenly spaced points produce crisp edges in ~100 ms.
+    nonisolated static func paintStrokeTrajectory(from start: CGPoint, to end: CGPoint,
+                                                  speed: CopilotActionSpeed = .balanced) -> [CGPoint] {
+        let distance = hypot(end.x - start.x, end.y - start.y)
+        guard distance >= 2 else { return [end] }
+        let maxSteps: Int
+        let pxPerStep: CGFloat
+        switch speed {
+        case .deliberate: maxSteps = 14; pxPerStep = 28
+        case .balanced: maxSteps = 10; pxPerStep = 40
+        case .fast: maxSteps = 6; pxPerStep = 65
+        }
+        let steps = max(4, min(maxSteps, Int((distance / pxPerStep).rounded())))
+        return (1...steps).map { i in
+            let u = CGFloat(i) / CGFloat(steps)
+            return CGPoint(x: start.x + (end.x - start.x) * u,
+                           y: start.y + (end.y - start.y) * u)
+        }
+    }
+
+    private static func strokeStepDelayMs(for speed: CopilotActionSpeed) -> Int {
+        switch speed {
+        case .deliberate: return 10
+        case .balanced: return 6
+        case .fast: return 3
+        }
+    }
+
+    private static func performFastPaintStroke(from start: CGPoint, to end: CGPoint,
+                                               source: CGEventSource, display: CGDirectDisplayID,
+                                               overlay: DesktopOverlay, label: String,
+                                               speed: CopilotActionSpeed,
+                                               moveBeforeDown: Bool = true) async throws {
+        if moveBeforeDown {
+            GlobalSafetyMonitor.shared.markSyntheticMouse(at: start)
+            CGWarpMouseCursorPosition(start)
+            CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: start, mouseButton: .left)?
+                .post(tap: .cghidEventTap)
+            overlay.showLiveCursor(display: display, quartzPoint: start, clicking: false, label: label)
+            try await Task.sleep(for: .milliseconds(min(20, max(8, speed.clickSettleMs / 2))))
+        }
+        _ = try validateForeground(display: display)
+        GlobalSafetyMonitor.shared.markSyntheticMouse(at: start)
+        guard let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left) else {
+            throw AgentIssue("Couldn’t start stroke.")
+        }
+        overlay.showLiveCursor(display: display, quartzPoint: start, clicking: true, label: label)
+        down.post(tap: .cghidEventTap)
+        var currentPos = start
+        defer {
+            GlobalSafetyMonitor.shared.markSyntheticMouse(at: currentPos)
+            CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: currentPos, mouseButton: .left)?
+                .post(tap: .cghidEventTap)
+            overlay.showLiveCursor(display: display, quartzPoint: currentPos, clicking: false, label: label)
+        }
+        let points = paintStrokeTrajectory(from: start, to: end, speed: speed)
+        let delayMs = strokeStepDelayMs(for: speed)
+        for (idx, p) in points.enumerated() {
+            try Task.checkCancellation()
+            try await Task.sleep(for: .milliseconds(delayMs))
+            currentPos = p
+            GlobalSafetyMonitor.shared.markSyntheticMouse(at: p)
+            CGWarpMouseCursorPosition(p)
+            CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)?
+                .post(tap: .cghidEventTap)
+            if idx % 4 == 0 || idx == points.count - 1 {
+                overlay.showLiveCursor(display: display, quartzPoint: p, clicking: true, label: label)
+            }
+        }
+        try await Task.sleep(for: .milliseconds(12))
+    }
+
+    /// Executes a smooth continuous freehand stroke through an ordered polyline (for Pencil/Brush tools):
+    /// holds `leftMouseDown` across all curve/polygon vertices so curved drawings like flowers, clouds,
+    /// hearts, and SVG paths render smoothly and ~5x faster than segment-by-segment drags.
+    private static func performContinuousPolylineStroke(_ points: [CGPoint],
+                                                        source: CGEventSource, display: CGDirectDisplayID,
+                                                        overlay: DesktopOverlay, label: String,
+                                                        speed: CopilotActionSpeed) async throws {
+        guard let first = points.first, points.count >= 2 else { return }
+        GlobalSafetyMonitor.shared.markSyntheticMouse(at: first)
+        CGWarpMouseCursorPosition(first)
+        CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: first, mouseButton: .left)?
+            .post(tap: .cghidEventTap)
+        overlay.showLiveCursor(display: display, quartzPoint: first, clicking: false, label: label)
+        try await Task.sleep(for: .milliseconds(min(18, max(8, speed.clickSettleMs / 2))))
+
+        _ = try validateForeground(display: display)
+        GlobalSafetyMonitor.shared.markSyntheticMouse(at: first)
+        guard let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: first, mouseButton: .left) else {
+            throw AgentIssue("Couldn’t start stroke.")
+        }
+        overlay.showLiveCursor(display: display, quartzPoint: first, clicking: true, label: label)
+        down.post(tap: .cghidEventTap)
+        var currentPos = first
+        defer {
+            GlobalSafetyMonitor.shared.markSyntheticMouse(at: currentPos)
+            CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: currentPos, mouseButton: .left)?
+                .post(tap: .cghidEventTap)
+            overlay.showLiveCursor(display: display, quartzPoint: currentPos, clicking: false, label: label)
+        }
+
+        let baseDelayMs = max(3, min(6, strokeStepDelayMs(for: speed)))
+        var emitted = 0
+        for i in 1..<points.count {
+            try Task.checkCancellation()
+            let segStart = points[i - 1]
+            let segEnd = points[i]
+            let dist = hypot(segEnd.x - segStart.x, segEnd.y - segStart.y)
+            guard dist >= 1.5 else { continue }
+            let substeps: [CGPoint] = dist > 48
+                ? paintStrokeTrajectory(from: segStart, to: segEnd, speed: speed)
+                : [segEnd]
+            for p in substeps {
+                try Task.checkCancellation()
+                try await Task.sleep(for: .milliseconds(baseDelayMs))
+                currentPos = p
+                GlobalSafetyMonitor.shared.markSyntheticMouse(at: p)
+                CGWarpMouseCursorPosition(p)
+                CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)?
+                    .post(tap: .cghidEventTap)
+                emitted += 1
+                if emitted % 5 == 0 {
+                    overlay.showLiveCursor(display: display, quartzPoint: p, clicking: true, label: label)
+                }
+            }
+            if dist > 48 {
+                // Brief corner settle on long straight edges so sharp polygon tips stay crisp.
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        try await Task.sleep(for: .milliseconds(12))
+    }
+
+    private static func executeSelectTool(name: String, labels: [DesktopLabel],
+                                          display: CGDirectDisplayID, overlay: DesktopOverlay,
+                                          speed: CopilotActionSpeed) async throws -> String {
+        guard let match = PaintToolResolver.resolve(tool: name, in: labels, windowBounds: currentPaintWindowBounds) else {
+            throw AgentIssue("Couldn’t find a “\(name)” tool in the paint toolbar.")
+        }
+        if match.alreadySelected {
+            currentPaintActiveTool = match.canonical
+            return "Tool \(match.canonical) is already selected."
+        }
+        _ = try await postInput(.click(x: match.label.x, y: match.label.y, button: .left, clicks: 1),
+                                display: display, overlay: overlay, speed: speed)
+        currentPaintActiveTool = match.canonical
+        return "Selected \(match.canonical) tool (\(match.label.text))."
+    }
+
+    private static func executeCanvasShapes(_ shapes: [CanvasShape], clearFirst: Bool, tool: String?,
+                                            canvasBounds: DesktopChange.PaintCanvasBounds,
+                                            labels: [DesktopLabel],
+                                            display: CGDirectDisplayID, overlay: DesktopOverlay,
+                                            speed: CopilotActionSpeed) async throws -> String {
+        try await ensureTargetForeground(display: display, action: .drawCanvasShapes(shapes: shapes, clearFirst: clearFirst, tool: tool))
+        let (_, area) = try validateForeground(display: display)
+        guard let source = CGEventSource(stateID: .hidSystemState) else {
+            throw AgentIssue("Couldn’t create input event source.")
+        }
+        source.localEventsSuppressionInterval = 0
+
+        if clearFirst {
+            _ = try await postInput(.hotkey(modifiers: ["command"], key: "a"), display: display, overlay: overlay, speed: speed)
+            try await Task.sleep(for: .milliseconds(60))
+            _ = try await postInput(.key(name: "backspace"), display: display, overlay: overlay, speed: speed)
+            try await Task.sleep(for: .milliseconds(180))
+        }
+
+        let hasCurves = shapes.contains(where: \.prefersContinuousStroke)
+        let desiredTool: String? = {
+            if let tool, !tool.isEmpty { return PaintToolResolver.canonicalName(for: tool) }
+            if hasCurves || currentPaintActiveTool == "eraser" || currentPaintActiveTool == "line" {
+                return "pencil"
+            }
+            return nil
+        }()
+        var effectiveTool = currentPaintActiveTool
+        if let desired = desiredTool {
+            let candidates = desired == "pencil" ? ["pencil", "brush"] : [desired]
+            for candidate in candidates {
+                if let match = PaintToolResolver.resolve(tool: candidate, in: labels, windowBounds: currentPaintWindowBounds) {
+                    if !match.alreadySelected && effectiveTool != match.canonical {
+                        _ = try await postInput(.click(x: match.label.x, y: match.label.y, button: .left, clicks: 1),
+                                                display: display, overlay: overlay, speed: speed)
+                        try await Task.sleep(for: .milliseconds(80))
+                    }
+                    effectiveTool = match.canonical
+                    currentPaintActiveTool = match.canonical
+                    break
+                }
+            }
+        }
+        let useContinuous = (effectiveTool != "line")
+
+        var totalStrokes = 0
+        for (shapeIdx, shape) in shapes.enumerated() {
+            try Task.checkCancellation()
+            let label = "Anees · Drawing \(shape.kind) (\(shapeIdx + 1)/\(shapes.count))"
+            if useContinuous {
+                let polys = shape.polylines()
+                for poly in polys where poly.count >= 2 {
+                    let mapped = poly.map { pt -> CGPoint in
+                        let g = canvasBounds.toDisplayGrid(x: pt.x, y: pt.y)
+                        return area.clampedPoint(x: g.x, y: g.y, inset: 4).point
+                    }
+                    try await performContinuousPolylineStroke(mapped, source: source,
+                                                              display: display, overlay: overlay,
+                                                              label: label, speed: speed)
+                    totalStrokes += 1
+                    try await Task.sleep(for: .milliseconds(16))
+                }
+            } else {
+                let segments = shape.segments()
+                for (segStart, segEnd) in segments {
+                    let gStart = canvasBounds.toDisplayGrid(x: segStart.x, y: segStart.y)
+                    let gEnd = canvasBounds.toDisplayGrid(x: segEnd.x, y: segEnd.y)
+                    let pStart = area.clampedPoint(x: gStart.x, y: gStart.y, inset: 4).point
+                    let pEnd = area.clampedPoint(x: gEnd.x, y: gEnd.y, inset: 4).point
+                    try await performFastPaintStroke(from: pStart, to: pEnd, source: source,
+                                                     display: display, overlay: overlay,
+                                                     label: label, speed: speed)
+                    totalStrokes += 1
+                    try await Task.sleep(for: .milliseconds(16))
+                }
+            }
+            if shapeIdx + 1 < shapes.count {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+        }
+        let kindCounts = Dictionary(grouping: shapes, by: { $0.kind.lowercased() })
+        if kindCounts.count == 1, let onlyKind = shapes.first?.kind.lowercased() {
+            let noun = shapes.count == 1 ? "a \(onlyKind)" : "\(shapes.count) \(onlyKind)s"
+            let prefix = clearFirst ? "Cleared canvas and drew" : "Drew"
+            return "\(prefix) \(noun) (\(totalStrokes) strokes)."
+        }
+        let prefix = clearFirst ? "Cleared canvas and drew" : "Drew"
+        return "\(prefix) \(shapes.count) shapes (\(totalStrokes) strokes)."
+    }
+
     private static func smoothMoveMouse(to target: CGPoint, source: CGEventSource,
                                         display: CGDirectDisplayID, overlay: DesktopOverlay,
                                         label: String, speed: CopilotActionSpeed) async throws {
@@ -4695,10 +6189,13 @@ enum AgentExecutor {
         }
     }
 
+    @discardableResult
     private static func postInput(_ action: AgentAction, display: CGDirectDisplayID, overlay: DesktopOverlay,
-                                  speed: CopilotActionSpeed) async throws {
+                                  speed: CopilotActionSpeed) async throws -> String? {
         try await ensureTargetForeground(display: display, action: action)
         let (_, area) = try validateForeground(display: display)
+        let frontAppName = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
+        let inPaintApp = AgentPromptBuilder.isPaintOrCanvasApp(frontAppName)
         guard let source = CGEventSource(stateID: .hidSystemState) else {
             throw AgentIssue("Couldn’t create input event source.")
         }
@@ -4749,6 +6246,14 @@ enum AgentExecutor {
             }
             overlay.showLiveCursor(display: display, quartzPoint: pt, clicking: false, label: clickLabel)
         case .drag(let fx, let fy, let tx, let ty):
+            if inPaintApp {
+                let startMapped = area.clampedPoint(x: fx, y: fy, inset: 4)
+                let endMapped = area.clampedPoint(x: tx, y: ty, inset: 4)
+                try await performFastPaintStroke(from: startMapped.point, to: endMapped.point,
+                                                 source: source, display: display, overlay: overlay,
+                                                 label: "Anees · Drawing", speed: speed)
+                return (startMapped.clamped || endMapped.clamped) ? "clamped to canvas bounds" : nil
+            }
             let start = try area.point(x: fx, y: fy)
             let end = try area.point(x: tx, y: ty)
             try await smoothMoveMouse(to: start, source: source, display: display, overlay: overlay,
@@ -4859,6 +6364,7 @@ enum AgentExecutor {
             }
         default: break
         }
+        return nil
     }
 
     private static func inspectAXControl(at quartzPoint: CGPoint) -> (isSecure: Bool, isEditable: Bool, text: String?) {

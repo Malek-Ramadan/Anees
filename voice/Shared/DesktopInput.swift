@@ -246,6 +246,25 @@ struct DesktopArea: Equatable {
         guard usable.contains(point) else { throw DesktopIssue.point }
         return point
     }
+
+    /// Maps a 0–1000 display-grid coordinate onto the display and clamps it strictly inside
+    /// `usable` (inset from edges, menu bar, and Dock) so paint/canvas strokes near window
+    /// boundaries clamp cleanly instead of failing with an out-of-bounds error.
+    func clampedPoint(x: Int, y: Int, inset: CGFloat = 2) -> (point: CGPoint, clamped: Bool) {
+        let clampedXGrid = max(0, min(1000, x))
+        let clampedYGrid = max(0, min(1000, y))
+        let raw = CGPoint(x: bounds.minX + bounds.width * CGFloat(clampedXGrid) / 1000,
+                          y: bounds.minY + bounds.height * CGFloat(clampedYGrid) / 1000)
+        let safeInset = min(inset, max(0, min(usable.width, usable.height) / 4))
+        let minX = usable.minX + safeInset
+        let maxX = usable.maxX - safeInset
+        let minY = usable.minY + safeInset
+        let maxY = usable.maxY - safeInset
+        let cx = min(max(raw.x, minX), maxX)
+        let cy = min(max(raw.y, minY), maxY)
+        let wasClamped = (clampedXGrid != x) || (clampedYGrid != y) || abs(cx - raw.x) > 0.5 || abs(cy - raw.y) > 0.5
+        return (CGPoint(x: cx, y: cy), wasClamped)
+    }
 }
 
 @MainActor

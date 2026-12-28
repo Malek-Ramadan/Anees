@@ -127,8 +127,8 @@ enum DesktopChange {
         ).intersection(full).integral
         guard !region.isNull, region.width >= 8, region.height >= 8 else { return false }
 
-        let sampleW = max(16, min(96, Int(region.width)))
-        let sampleH = max(16, min(96, Int(region.height)))
+        let sampleW = max(16, min(160, Int(region.width)))
+        let sampleH = max(16, min(160, Int(region.height)))
         func sample(_ image: CGImage) -> [UInt8]? {
             guard let crop = image.cropping(to: region) else { return nil }
             var bytes = [UInt8](repeating: 0, count: sampleW * sampleH)
@@ -144,6 +144,181 @@ enum DesktopChange {
         }
         guard let a = sample(old.image), let b = sample(new.image) else { return false }
         return zip(a, b).filter { abs(Int($0) - Int($1)) > 15 }.count < 6
+    }
+
+    /// Normalized 0–1000 display-grid bounds of the drawable canvas interior inside a paint app.
+    struct PaintCanvasBounds: Equatable, Sendable {
+        let minX: Int
+        let minY: Int
+        let maxX: Int
+        let maxY: Int
+
+        static let standard = PaintCanvasBounds(minX: 65, minY: 72, maxX: 985, maxY: 970)
+
+        /// Maps a canvas-relative 0–1000 coordinate into the 0–1000 display grid,
+        /// inset slightly so strokes never collide with toolbar chrome or window borders.
+        func toDisplayGrid(x: Int, y: Int, padding: Int = 10) -> (x: Int, y: Int) {
+            let safeMinX = min(maxX - 40, minX + padding)
+            let safeMaxX = max(safeMinX + 40, maxX - padding)
+            let safeMinY = min(maxY - 40, minY + padding)
+            let safeMaxY = max(safeMinY + 40, maxY - padding)
+            let cx = max(0, min(1000, x))
+            let cy = max(0, min(1000, y))
+            let gx = safeMinX + Int((Double(safeMaxX - safeMinX) * Double(cx) / 1000.0).rounded())
+            let gy = safeMinY + Int((Double(safeMaxY - safeMinY) * Double(cy) / 1000.0).rounded())
+            return (max(safeMinX, min(safeMaxX, gx)), max(safeMinY, min(safeMaxY, gy)))
+        }
+    }
+
+    /// Infers the interior canvas bounds of a paint app from its actual on-screen window rect
+    /// (when available) plus Accessibility/OCR toolbar labels, excluding left tool palettes,
+    /// top title/toolbars, optional right inspector rails, and anything outside the window.
+    static func inferPaintCanvasBounds(labels: [DesktopLabel],
+                                       windowBounds: PaintCanvasBounds? = nil) -> PaintCanvasBounds {
+        let win = windowBounds ?? PaintCanvasBounds(minX: 0, minY: 0, maxX: 1000, maxY: 1000)
+        var leftEdge = min(win.maxX - 200, win.minX + 62)
+        var topEdge = min(win.maxY - 200, win.minY + 68)
+        var rightEdge = min(985, win.maxX - 16)
+        let bottomEdge = min(970, win.maxY - 16)
+
+        let leftRailControls = labels.filter {
+            $0.x >= win.minX && $0.x < win.minX + 135 && $0.y > win.minY + 45 && $0.y < win.maxY - 30
+        }
+        if !leftRailControls.isEmpty {
+            let maxRight = leftRailControls.map { label -> Int in
+                if let rect = label.rect { return Int((rect.maxX * 1000.0).rounded()) + 12 }
+                return label.x + 28
+            }.max() ?? leftEdge
+            leftEdge = max(win.minX + 48, min(win.minX + 150, maxRight))
+        }
+
+        let topBarControls = labels.filter {
+            $0.y >= win.minY && $0.y < win.minY + 115 && $0.x >= leftEdge - 20 && $0.x <= win.maxX
+        }
+        if !topBarControls.isEmpty {
+            let maxBottom = topBarControls.map { label -> Int in
+                if let rect = label.rect { return Int((rect.maxY * 1000.0).rounded()) + 12 }
+                return label.y + 24
+            }.max() ?? topEdge
+            topEdge = max(win.minY + 56, min(win.minY + 135, maxBottom))
+        }
+
+        let rightRailControls = labels.filter {
+            $0.x > win.maxX - 165 && $0.x <= win.maxX && $0.y > topEdge + 30 && $0.y < win.maxY - 40
+        }
+        if rightRailControls.count >= 4 {
+            let minLeft = rightRailControls.map { label -> Int in
+                if let rect = label.rect { return Int((rect.minX * 1000.0).rounded()) - 12 }
+                return label.x - 28
+            }.min() ?? rightEdge
+            rightEdge = max(win.maxX - 280, min(win.maxX - 16, minLeft))
+        }
+
+        guard rightEdge - leftEdge >= 220, bottomEdge - topEdge >= 200 else {
+            return windowBounds != nil
+                ? PaintCanvasBounds(minX: win.minX + 52, minY: win.minY + 58,
+                                    maxX: max(win.minX + 260, win.maxX - 14),
+                                    maxY: max(win.minY + 240, win.maxY - 14))
+                : .standard
+        }
+        return PaintCanvasBounds(minX: leftEdge, minY: topEdge, maxX: rightEdge, maxY: bottomEdge)
+    }
+
+    /// Counts non-background "ink" pixels inside a paint canvas region on a live frame.
+    /// Uses a high enough grayscale sampling resolution (up to 400×260) that 1-px pencil/line
+    /// strokes stand out clearly from a solid light or dark canvas background.
+    static func canvasInkPixelCount(_ frame: DesktopFrame, bounds: PaintCanvasBounds = .standard) -> Int? {
+        let width = CGFloat(frame.image.width)
+        let height = CGFloat(frame.image.height)
+        guard width >= 64, height >= 64 else { return nil }
+
+        // Inset inside bounds to avoid sampling window borders, rounded corners, or canvas drop shadows.
+        let insetX = max(12, (bounds.maxX - bounds.minX) / 28)
+        let insetY = max(12, (bounds.maxY - bounds.minY) / 28)
+        let x0 = width * CGFloat(max(0, min(990, bounds.minX + insetX))) / 1000.0
+        let y0 = height * CGFloat(max(0, min(990, bounds.minY + insetY))) / 1000.0
+        let x1 = width * CGFloat(max(10, min(1000, bounds.maxX - insetX))) / 1000.0
+        let y1 = height * CGFloat(max(10, min(1000, bounds.maxY - insetY))) / 1000.0
+        guard x1 - x0 >= 24, y1 - y0 >= 24 else { return nil }
+
+        let region = CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0).integral
+        guard let crop = frame.image.cropping(to: region) else { return nil }
+        let sampleW = max(64, min(400, Int(region.width)))
+        let sampleH = max(48, min(260, Int(region.height)))
+        var bytes = [UInt8](repeating: 0, count: sampleW * sampleH)
+        let ok = bytes.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(data: buffer.baseAddress, width: sampleW, height: sampleH,
+                                          bitsPerComponent: 8, bytesPerRow: sampleW,
+                                          space: CGColorSpaceCreateDeviceGray(),
+                                          bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+            context.interpolationQuality = .low
+            context.draw(crop, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
+            return true
+        }
+        guard ok else { return nil }
+
+        // Find dominant background luminance via 16-level histogram mode.
+        var buckets = [Int](repeating: 0, count: 16)
+        for v in bytes { buckets[Int(v >> 4)] += 1 }
+        let modeBucket = buckets.enumerated().max(by: { $0.element < $1.element })?.offset ?? 15
+        let bgLow = modeBucket * 16
+        let bgHigh = bgLow + 15
+        var bgSum = 0
+        var bgCount = 0
+        for v in bytes {
+            let iv = Int(v)
+            if iv >= bgLow && iv <= bgHigh {
+                bgSum += iv
+                bgCount += 1
+            }
+        }
+        let bg = bgCount > 0 ? bgSum / bgCount : 255
+        return bytes.reduce(0) { count, v in
+            abs(Int(v) - bg) > 16 ? count + 1 : count
+        }
+    }
+
+    /// Returns `true` if drawn strokes/ink are detected inside the paint canvas bounds.
+    static func canvasHasInk(_ frame: DesktopFrame, bounds: PaintCanvasBounds = .standard) -> Bool {
+        guard let ink = canvasInkPixelCount(frame, bounds: bounds) else { return false }
+        return ink >= 10
+    }
+
+    /// Checks whether a normalized 0–1000 rectangular region changed visually between two frames
+    /// (used to verify `canvas_shapes` strokes produced visible drawing on the canvas).
+    static func regionChanged(_ old: DesktopFrame, _ new: DesktopFrame,
+                              minX: Int, minY: Int, maxX: Int, maxY: Int) -> Bool {
+        guard old.display == new.display, old.image.width == new.image.width,
+              old.image.height == new.image.height else { return true }
+        if old.stamp == new.stamp { return false }
+        let width = CGFloat(old.image.width)
+        let height = CGFloat(old.image.height)
+        guard width > 0, height > 0 else { return true }
+        let pad = max(24.0, min(width, height) * 0.02)
+        let x0 = max(0, width * CGFloat(max(0, min(1000, minX))) / 1000.0 - pad)
+        let y0 = max(0, height * CGFloat(max(0, min(1000, minY))) / 1000.0 - pad)
+        let x1 = min(width, width * CGFloat(max(0, min(1000, maxX))) / 1000.0 + pad)
+        let y1 = min(height, height * CGFloat(max(0, min(1000, maxY))) / 1000.0 + pad)
+        let region = CGRect(x: x0, y: y0, width: max(8, x1 - x0), height: max(8, y1 - y0)).integral
+        guard !region.isNull, region.width >= 8, region.height >= 8 else { return true }
+        let sampleW = max(32, min(240, Int(region.width)))
+        let sampleH = max(32, min(240, Int(region.height)))
+        func sample(_ image: CGImage) -> [UInt8]? {
+            guard let crop = image.cropping(to: region) else { return nil }
+            var bytes = [UInt8](repeating: 0, count: sampleW * sampleH)
+            let ok = bytes.withUnsafeMutableBytes { buffer -> Bool in
+                guard let context = CGContext(data: buffer.baseAddress, width: sampleW, height: sampleH,
+                                              bitsPerComponent: 8, bytesPerRow: sampleW,
+                                              space: CGColorSpaceCreateDeviceGray(),
+                                              bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+                context.interpolationQuality = .low
+                context.draw(crop, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
+                return true
+            }
+            return ok ? bytes : nil
+        }
+        guard let a = sample(old.image), let b = sample(new.image) else { return true }
+        return zip(a, b).filter { abs(Int($0) - Int($1)) > 14 }.count >= 8
     }
 }
 

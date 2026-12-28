@@ -119,6 +119,8 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
     private var pausedGoal: String?
     private var pausedHistory: [String] = []
     private var recentAgentContext: [String] = []
+    private var paintCanvasState = PaintCanvasState()
+    var overrideFrontAppName: String?
     private var activeTurn: VoiceTurnMetrics?
     private var desktopTask: Task<Void, Never>?
     private var cancelAgentReview: (() -> Void)?
@@ -578,6 +580,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
         pausedGoal = nil
         pausedHistory.removeAll()
         recentAgentContext.removeAll()
+        paintCanvasState = PaintCanvasState()
     }
 
     private func updateBar() {
@@ -857,7 +860,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
             var history = initialHistory
             do {
                 let fastSpan = VoiceTelemetry.shared.begin("fast_path.parse", turnId: metrics.turnId)
-                let initialFrontApp = NSWorkspace.shared.frontmostApplication?.localizedName
+                let initialFrontApp = self.overrideFrontAppName ?? NSWorkspace.shared.frontmostApplication?.localizedName
                 let initialVisibleApp = AgentExecutor.visibleApp()?.localizedName
                 let effectiveBrowser = settings.explicitPreferredBrowser
                     ?? AgentFastPath.activeBrowserName(frontApp: initialFrontApp, visibleApp: initialVisibleApp)
@@ -999,11 +1002,57 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 }
 
                 // Instant local multi-step plan for clearing/removing tables or sheets in Excel/Numbers/editors,
-                // composing a new email in Outlook/Mail, or organizing/moving Finder folder files locally.
+                // clearing or drawing counted shapes on a paint canvas, composing a new email in Outlook/Mail,
+                // or organizing/moving Finder folder files locally.
+                var isPaintClearFastPlan = false
+                var paintFastShapes: [CanvasShape]? = nil
+                var paintFastClearFirst = false
                 if instantPlan.isEmpty, initialHistory.isEmpty {
-                    let frontAppName = NSWorkspace.shared.frontmostApplication?.localizedName ?? "Desktop"
+                    let frontAppName = self.overrideFrontAppName ?? NSWorkspace.shared.frontmostApplication?.localizedName ?? "Desktop"
                     let visibleAppName = AgentExecutor.visibleApp()?.localizedName
-                    if let clearPlan = DocumentClearPlan.parse(effectiveGoal, frontApp: frontAppName, visibleApp: visibleAppName) {
+                    let inPaintApp = PaintCanvasPlan.isInPaintApp(frontApp: frontAppName, visibleApp: visibleAppName)
+                    if inPaintApp {
+                        self.paintCanvasState.syncApp(AgentPromptBuilder.isPaintOrCanvasApp(frontAppName) ? frontAppName : (visibleAppName ?? frontAppName))
+                    }
+                    if PaintCanvasPlan.matchesClearCanvasOnly(effectiveGoal, frontApp: frontAppName, visibleApp: visibleAppName) {
+                        let labels = await loadInstantLabels()
+                        guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
+                        let displayID = desk.newest?.display ?? CGMainDisplayID()
+                        let paintApp = AgentPromptBuilder.isPaintOrCanvasApp(frontAppName) ? frontAppName : (visibleAppName ?? frontAppName)
+                        let winBounds = AgentExecutor.frontPaintWindowBounds(display: displayID, appName: paintApp)
+                        let bounds = DesktopChange.inferPaintCanvasBounds(labels: labels, windowBounds: winBounds)
+                        self.paintCanvasState.bounds = bounds
+                        AgentExecutor.currentPaintWindowBounds = winBounds
+                        AgentExecutor.currentPaintCanvasBounds = bounds
+                        AgentExecutor.currentPaintActiveTool = self.paintCanvasState.activeTool
+                        AgentExecutor.currentDesktopLabels = labels
+                        instantPlan = PaintCanvasPlan.clearCanvasSteps()
+                        isPaintClearFastPlan = true
+                        metrics.route = "fast_plan"
+                    } else if let shapeStep = PaintCanvasPlan.parseCountedShapes(effectiveGoal, frontApp: frontAppName, visibleApp: visibleAppName) {
+                        let labels = await loadInstantLabels()
+                        guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
+                        let displayID = desk.newest?.display ?? CGMainDisplayID()
+                        let paintApp = AgentPromptBuilder.isPaintOrCanvasApp(frontAppName) ? frontAppName : (visibleAppName ?? frontAppName)
+                        let winBounds = AgentExecutor.frontPaintWindowBounds(display: displayID, appName: paintApp)
+                        let bounds = DesktopChange.inferPaintCanvasBounds(labels: labels, windowBounds: winBounds)
+                        self.paintCanvasState.bounds = bounds
+                        AgentExecutor.currentPaintWindowBounds = winBounds
+                        AgentExecutor.currentPaintCanvasBounds = bounds
+                        AgentExecutor.currentPaintActiveTool = self.paintCanvasState.activeTool
+                        AgentExecutor.currentDesktopLabels = labels
+                        if case .drawCanvasShapes(let shapes, let clearFirst, let tool) = shapeStep.action {
+                            let resolvedTool: String? = tool ?? (self.paintCanvasState.activeTool == "eraser" ? "pencil" : nil)
+                            let adjusted = AgentStep(thought: shapeStep.thought,
+                                                     action: .drawCanvasShapes(shapes: shapes, clearFirst: clearFirst, tool: resolvedTool))
+                            instantPlan = [adjusted]
+                            paintFastShapes = shapes
+                            paintFastClearFirst = clearFirst
+                        } else {
+                            instantPlan = [shapeStep]
+                        }
+                        metrics.route = "fast_plan"
+                    } else if let clearPlan = DocumentClearPlan.parse(effectiveGoal, frontApp: frontAppName, visibleApp: visibleAppName) {
                         instantPlan = clearPlan
                         metrics.route = "fast_plan"
                     } else if ComposeMailPlan.matches(effectiveGoal, frontApp: frontAppName, visibleApp: visibleAppName) {
@@ -1088,7 +1137,11 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         "plan_steps": "\(instantPlan.count)"
                     ])
                     let displayID = desk.newest?.display ?? CGMainDisplayID()
-                    let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName
+                    let frontApp = self.overrideFrontAppName ?? NSWorkspace.shared.frontmostApplication?.localizedName
+                    let beforeFastFrame = desk.newest
+                    let beforeClearInkCount: Int? = isPaintClearFastPlan
+                        ? beforeFastFrame.flatMap { DesktopChange.canvasInkPixelCount($0, bounds: self.paintCanvasState.bounds) }
+                        : nil
                     var lastResult = ""
                     for (idx, instant) in instantPlan.enumerated() {
                         try Task.checkCancellation()
@@ -1191,6 +1244,70 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             self.overlay.clearHighlight()
                         }
                     }
+                    if isPaintClearFastPlan {
+                        if desk.liveFrameCount > 1 {
+                            let stampAfterClear = desk.newest?.stamp
+                            try await Task.sleep(for: .milliseconds(180))
+                            _ = await desk.waitForFreshFrame(after: stampAfterClear, timeoutMs: 400)
+                            guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
+                            var hasInk = desk.newest.map { DesktopChange.canvasHasInk($0, bounds: self.paintCanvasState.bounds) } ?? false
+                            if hasInk {
+                                // One deterministic fallback pass: Escape + Command+A + Backspace.
+                                _ = try await executor(.key(name: "escape"), displayID, self.overlay)
+                                try await Task.sleep(for: .milliseconds(60))
+                                _ = try await executor(.hotkey(modifiers: ["command"], key: "a"), displayID, self.overlay)
+                                try await Task.sleep(for: .milliseconds(60))
+                                _ = try await executor(.key(name: "backspace"), displayID, self.overlay)
+                                let stampRetry = desk.newest?.stamp
+                                try await Task.sleep(for: .milliseconds(200))
+                                _ = await desk.waitForFreshFrame(after: stampRetry, timeoutMs: 400)
+                                guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
+                                hasInk = desk.newest.map { DesktopChange.canvasHasInk($0, bounds: self.paintCanvasState.bounds) } ?? false
+                            }
+                            let afterInkCount = desk.newest.flatMap { DesktopChange.canvasInkPixelCount($0, bounds: self.paintCanvasState.bounds) }
+                            self.paintCanvasState.recordClear(blank: !hasInk)
+                            let visiblyCleared = !hasInk || (beforeClearInkCount != nil && afterInkCount != nil && afterInkCount! * 2 < beforeClearInkCount!)
+                            let summary = visiblyCleared
+                                ? "Cleared the canvas."
+                                : "Sent Command+A and Backspace, but strokes still appear on the canvas."
+                            self.recordAgentContext(goal: effectiveGoal, outcome: summary)
+                            self.agentProgress = nil
+                            self.pausedGoal = nil
+                            self.finishOutcome(visiblyCleared ? .verified(summary) : .sentUnverified(summary), turn: turn)
+                            return
+                        }
+                        self.paintCanvasState.recordClear(blank: true)
+                        let summary = "Cleared the canvas."
+                        self.recordAgentContext(goal: effectiveGoal, outcome: summary)
+                        self.agentProgress = nil
+                        self.pausedGoal = nil
+                        self.finishOutcome(.verified(summary), turn: turn)
+                        return
+                    }
+                    if let shapes = paintFastShapes {
+                        if paintFastClearFirst { self.paintCanvasState.recordClear(blank: false) }
+                        self.paintCanvasState.recordShapes(shapes)
+                        if desk.liveFrameCount > 1, let beforeFrame = beforeFastFrame {
+                            let stampAfterDraw = desk.newest?.stamp
+                            try await Task.sleep(for: .milliseconds(180))
+                            _ = await desk.waitForFreshFrame(after: stampAfterDraw, timeoutMs: 400)
+                            guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
+                            if let afterFrame = desk.newest, afterFrame.stamp != beforeFrame.stamp {
+                                let b = self.paintCanvasState.bounds
+                                let changed = DesktopChange.regionChanged(beforeFrame, afterFrame,
+                                                                          minX: b.minX, minY: b.minY,
+                                                                          maxX: b.maxX, maxY: b.maxY)
+                                if !changed {
+                                    let msg = "Drew shapes, but no visible change appeared on the canvas."
+                                    self.recordAgentContext(goal: effectiveGoal, outcome: msg)
+                                    self.agentProgress = nil
+                                    self.pausedGoal = nil
+                                    self.finishOutcome(.sentUnverified(msg), turn: turn)
+                                    return
+                                }
+                            }
+                        }
+                    }
                     self.recordAgentContext(goal: effectiveGoal, outcome: lastResult)
                     self.agentProgress = nil
                     self.pausedGoal = nil
@@ -1237,9 +1354,52 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 var repeatedClickNudges = 0
                 var repeatedDragNudges = 0
                 var repeatedCycleNudges = 0
+                var repeatedActionCycleNudges = 0
                 var oscillationCount = 0
                 var prematureDoneNudges = 0
                 var lastStepWasLoopGuardBlock = false
+
+                // For compound "erase/clear the screen and start drawing ..." goals in a paint app,
+                // execute the deterministic canvas clear up front when auto-run is enabled so Qwen
+                // sees a verified blank canvas on step 1 instead of looping on Command+A / Backspace.
+                if initialHistory.isEmpty && desk.agentAutoRun {
+                    let preFront = self.overrideFrontAppName ?? NSWorkspace.shared.frontmostApplication?.localizedName ?? "Desktop"
+                    let preVisible = AgentExecutor.visibleApp()?.localizedName
+                    if PaintCanvasPlan.wantsClearBeforeDraw(effectiveGoal, frontApp: preFront, visibleApp: preVisible) {
+                        let preLabels = await loadInstantLabels()
+                        guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
+                        let displayID = desk.newest?.display ?? CGMainDisplayID()
+                        let paintApp = AgentPromptBuilder.isPaintOrCanvasApp(preFront) ? preFront : (preVisible ?? preFront)
+                        let winBounds = AgentExecutor.frontPaintWindowBounds(display: displayID, appName: paintApp)
+                        let bounds = DesktopChange.inferPaintCanvasBounds(labels: preLabels, windowBounds: winBounds)
+                        self.paintCanvasState.syncApp(paintApp)
+                        self.paintCanvasState.bounds = bounds
+                        AgentExecutor.currentPaintWindowBounds = winBounds
+                        AgentExecutor.currentPaintCanvasBounds = bounds
+                        AgentExecutor.currentPaintActiveTool = self.paintCanvasState.activeTool
+                        AgentExecutor.currentDesktopLabels = preLabels
+                        self.phase = .executing
+                        self.agentProgress = "Clearing canvas before drawing…"
+                        self.updateBar()
+                        _ = try await executor(.hotkey(modifiers: ["command"], key: "a"), displayID, self.overlay)
+                        try await Task.sleep(for: .milliseconds(80))
+                        _ = try await executor(.key(name: "backspace"), displayID, self.overlay)
+                        let clearStamp = desk.newest?.stamp
+                        try await Task.sleep(for: .milliseconds(180))
+                        _ = await desk.waitForFreshFrame(after: clearStamp, timeoutMs: 400)
+                        guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
+                        let hasInk = desk.liveFrameCount > 1
+                            ? (desk.newest.map { DesktopChange.canvasHasInk($0, bounds: bounds) } ?? false)
+                            : false
+                        self.paintCanvasState.recordClear(blank: !hasInk)
+                        let clearNote = hasInk
+                            ? "Pre-step: Sent Command+A and Backspace to clear the canvas."
+                            : "Pre-step: Cleared the canvas (verified blank) — now draw the requested shapes directly using canvas_shapes."
+                        history.append(clearNote)
+                        self.pausedHistory = history
+                    }
+                }
+
                 for stepNum in (history.count + 1)...maxSteps {
                     try Task.checkCancellation()
                     guard self.epoch == turn, self.desktop === desk, self.handsFree else { return }
@@ -1258,9 +1418,13 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     let stepFromQueue = !plannedQueue.isEmpty
                     metrics.steps = stepNum
                     VoiceTelemetry.shared.activeStep = stepNum
-                    let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName ?? "Desktop"
+                    let frontApp = self.overrideFrontAppName ?? NSWorkspace.shared.frontmostApplication?.localizedName ?? "Desktop"
                     let visibleApp = AgentExecutor.visibleApp()?.localizedName
                     let openApps = AgentExecutor.openRegularAppNames()
+                    let inPaintAppStep = PaintCanvasPlan.isInPaintApp(frontApp: frontApp, visibleApp: visibleApp)
+                    if inPaintAppStep {
+                        self.paintCanvasState.syncApp(AgentPromptBuilder.isPaintOrCanvasApp(frontApp) ? frontApp : (visibleApp ?? frontApp))
+                    }
                     let step: AgentStep
                     if stepFromQueue {
                         step = plannedQueue.removeFirst()
@@ -1278,7 +1442,47 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             fastOrganizeStep = true
                         }
                         fastStructuredStep = fastDiagramStep || fastSpreadsheetStep || fastOrganizeStep
+                        var fastBlankPaintStep = false
+                        var reservedDeskFrame = false
                         var directResolvedStep: AgentStep? = nil
+                        if !fastStructuredStep && inPaintAppStep && noRealStepYet && provider.generateAgentText != nil,
+                           let currentFrame = desk.newest {
+                            let goalLower = effectiveGoal.lowercased()
+                            let isPureDrawGoal = (goalLower.range(of: #"\b(?:draw|drawing|sketch|paint)\b"#, options: .regularExpression) != nil || effectiveGoal.contains("ارسم"))
+                                && !AgentPromptBuilder.isQuestionGoal(effectiveGoal)
+                                && goalLower.range(of: #"\b(?:tool|pencil|brush|eraser|color|colour|red|blue|green|yellow|click|select)\b"#, options: .regularExpression) == nil
+                            if isPureDrawGoal {
+                                let paintApp = AgentPromptBuilder.isPaintOrCanvasApp(frontApp) ? frontApp : (visibleApp ?? frontApp)
+                                let axSpan = VoiceTelemetry.shared.begin("evidence.ax", turnId: metrics.turnId, step: stepNum)
+                                let quickLabels = await desk.labels(for: currentFrame)
+                                stepAxMs = VoiceTelemetry.shared.end(axSpan, meta: ["labels": "\(quickLabels.count)", "paint_blank_check": "true"])
+                                metrics.axMs += stepAxMs
+                                guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
+                                let winBounds = AgentExecutor.frontPaintWindowBounds(display: currentFrame.display, appName: paintApp)
+                                let bounds = DesktopChange.inferPaintCanvasBounds(labels: quickLabels, windowBounds: winBounds)
+                                let isBlankCanvas = !DesktopChange.canvasHasInk(currentFrame, bounds: bounds)
+                                if isBlankCanvas {
+                                    self.paintCanvasState.bounds = bounds
+                                    self.paintCanvasState.isBlank = true
+                                    if self.paintCanvasState.activeTool == nil {
+                                        for lbl in quickLabels where PaintToolResolver.isLabelSelected(lbl) {
+                                            if let inferred = PaintToolResolver.inferToolName(from: lbl.text) {
+                                                self.paintCanvasState.activeTool = inferred
+                                                break
+                                            }
+                                        }
+                                    }
+                                    AgentExecutor.currentPaintWindowBounds = winBounds
+                                    AgentExecutor.currentPaintCanvasBounds = bounds
+                                    AgentExecutor.currentPaintActiveTool = self.paintCanvasState.activeTool
+                                    AgentExecutor.currentDesktopLabels = quickLabels
+                                    evidence = DesktopEvidence(frame: currentFrame, labels: quickLabels, processed: .now, audio: "")
+                                    lastEvidence = evidence
+                                    fastBlankPaintStep = true
+                                    self.agentProgress = "Step \(stepNum) · Designing canvas drawing…"
+                                }
+                            }
+                        }
                         if fastStructuredStep {
                             evidence = nil
                             if fastOrganizeStep {
@@ -1288,12 +1492,13 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                     ? "Step \(stepNum) · Designing Excel template…"
                                     : "Step \(stepNum) · Designing draw.io diagram…"
                             }
-                        } else {
+                        } else if !fastBlankPaintStep {
                             self.agentProgress = "Step \(stepNum)/\(maxSteps) · Reading live screen…"
                             self.phase = .readingScreen
                             let stepHighDetailVision = baseHighDetailVision ||
                                 AgentPromptBuilder.needsHighDetailVision(goal: effectiveGoal, frontApp: frontApp, visibleApp: visibleApp)
                             var reservedEvidence = try await desk.reserve(highDetail: stepHighDetailVision)
+                            reservedDeskFrame = true
                             stepAxMs = desk.lastProcessTimings.axMs
                             stepVisionMs = desk.lastProcessTimings.visionProjectMs
                             metrics.axMs += stepAxMs
@@ -1336,6 +1541,25 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             }
                             evidence = reservedEvidence
                             lastEvidence = reservedEvidence
+                            if inPaintAppStep {
+                                let paintApp = AgentPromptBuilder.isPaintOrCanvasApp(frontApp) ? frontApp : (visibleApp ?? frontApp)
+                                let winBounds = AgentExecutor.frontPaintWindowBounds(display: reservedEvidence.frame.display, appName: paintApp)
+                                let bounds = DesktopChange.inferPaintCanvasBounds(labels: reservedEvidence.labels, windowBounds: winBounds)
+                                self.paintCanvasState.bounds = bounds
+                                self.paintCanvasState.isBlank = !DesktopChange.canvasHasInk(reservedEvidence.frame, bounds: bounds)
+                                if self.paintCanvasState.activeTool == nil {
+                                    for lbl in reservedEvidence.labels where PaintToolResolver.isLabelSelected(lbl) {
+                                        if let inferred = PaintToolResolver.inferToolName(from: lbl.text) {
+                                            self.paintCanvasState.activeTool = inferred
+                                            break
+                                        }
+                                    }
+                                }
+                                AgentExecutor.currentPaintWindowBounds = winBounds
+                                AgentExecutor.currentPaintCanvasBounds = bounds
+                                AgentExecutor.currentPaintActiveTool = self.paintCanvasState.activeTool
+                                AgentExecutor.currentDesktopLabels = reservedEvidence.labels
+                            }
                         }
                         if let resolved = directResolvedStep {
                             desk.release()
@@ -1352,7 +1576,8 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                                                    step: stepNum, maxSteps: maxSteps,
                                                                    history: history,
                                                                    preferOfflineDrawIO: preferOfflineDrawIO,
-                                                                   folderContext: folderOrganizeContext)
+                                                                   folderContext: folderOrganizeContext,
+                                                                   canvasSummary: inPaintAppStep ? self.paintCanvasState.promptLine() : nil)
                             self.agentProgress = fastOrganizeStep
                                 ? "Step \(stepNum) · Organizing \(folderOrganizeContext?.name ?? "folder")…"
                                 : (fastSpreadsheetStep
@@ -1397,7 +1622,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                     else if ids == nil { finishOnce(.failure(ScreenFailure(message: "Stopped."))) }
                                     else { finishOnce(.success(buffer)) }
                                 }
-                                if fastStructuredStep {
+                                if fastStructuredStep || fastBlankPaintStep {
                                     if let runAgentText = provider.generateAgentText {
                                         runAgentText(prompt, self.selection, self.mode, onChunk, onDone)
                                     } else {
@@ -1412,13 +1637,13 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                                       update: onChunk, done: onDone)
                                 }
                             }
-                            desk.release()
+                            if reservedDeskFrame { desk.release() }
                             stepModelMs = VoiceTelemetry.shared.end(modelSpan, meta: [
                                 "model": self.selection,
                                 "mode": self.mode,
                                 "prompt_chars": "\(prompt.count)",
                                 "reply_chars": "\(rawResponse.count)",
-                                "structured": fastStructuredStep ? "true" : "false"
+                                "structured": (fastStructuredStep || fastBlankPaintStep) ? "true" : "false"
                             ])
                             metrics.modelTotalMs += stepModelMs
                             guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
@@ -1470,7 +1695,25 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                 }
                                 continue
                             }
-                            step = firstStep
+                            let normalizedStep: AgentStep = {
+                                // In a paint app, if a small quant emits draw_shapes without targeting draw.io/browser,
+                                // render those shapes directly on the active paint canvas instead of launching draw.io.
+                                if inPaintAppStep, case .drawShapes(_, let dShapes, _, let target) = firstStep.action, target == nil {
+                                    let converted = dShapes.map {
+                                        CanvasShape(kind: $0.kind, x: $0.x, y: $0.y, width: $0.width, height: $0.height)
+                                    }
+                                    let autoTool = self.paintCanvasState.activeTool == "eraser" ? "pencil" : nil
+                                    return AgentStep(thought: firstStep.thought,
+                                                     action: .drawCanvasShapes(shapes: converted, clearFirst: false, tool: autoTool))
+                                }
+                                if inPaintAppStep, case .drawCanvasShapes(let cShapes, let clearFirst, let tool) = firstStep.action,
+                                   tool == nil, self.paintCanvasState.activeTool == "eraser" {
+                                    return AgentStep(thought: firstStep.thought,
+                                                     action: .drawCanvasShapes(shapes: cShapes, clearFirst: clearFirst, tool: "pencil"))
+                                }
+                                return firstStep
+                            }()
+                            step = normalizedStep
                             if parsedPlan.count > 1 {
                                 plannedQueue.append(contentsOf: parsedPlan.dropFirst())
                             }
@@ -1934,6 +2177,50 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         self.pausedGoal = nil
                         self.finishOutcome(.verified(result), turn: turn)
                         return
+                    case .selectTool(let toolName):
+                        self.paintCanvasState.activeTool = PaintToolResolver.canonicalName(for: toolName)
+                    case .drawCanvasShapes(let shapes, let clearFirst, let tool):
+                        if clearFirst { self.paintCanvasState.recordClear(blank: false) }
+                        if let tool, !tool.isEmpty { self.paintCanvasState.activeTool = PaintToolResolver.canonicalName(for: tool) }
+                        self.paintCanvasState.recordShapes(shapes)
+                        var shapesVisible = true
+                        if desk.liveFrameCount > 1, let beforeFrame = beforeExecFrame {
+                            try await Task.sleep(for: .milliseconds(200))
+                            alreadyWaitedPostFrameMs = await desk.waitForFreshFrame(after: afterExecStamp, timeoutMs: 400)
+                            guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
+                            if let afterFrame = desk.newest, afterFrame.stamp != beforeFrame.stamp {
+                                let b = self.paintCanvasState.bounds
+                                let minC = shapes.map { $0.boundingBox().minX }.min() ?? 0
+                                let minY = shapes.map { $0.boundingBox().minY }.min() ?? 0
+                                let maxC = shapes.map { $0.boundingBox().maxX }.max() ?? 1000
+                                let maxY = shapes.map { $0.boundingBox().maxY }.max() ?? 1000
+                                let tl = b.toDisplayGrid(x: minC, y: minY)
+                                let br = b.toDisplayGrid(x: maxC, y: maxY)
+                                shapesVisible = DesktopChange.regionChanged(beforeFrame, afterFrame,
+                                                                            minX: tl.x, minY: tl.y,
+                                                                            maxX: br.x, maxY: br.y)
+                            }
+                        }
+                        if !shapesVisible {
+                            stepNoVisibleChange = true
+                            lastStepWasLoopGuardBlock = true
+                            if let lastIdx = executedActions.indices.last {
+                                executedActions.remove(at: lastIdx)
+                            }
+                            VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
+                                                         turnId: metrics.turnId, step: stepNum,
+                                                         meta: ["reason": "canvas_shapes_no_screen_change",
+                                                                "shapes": "\(shapes.count)"])
+                            history.append("Step \(stepNum): \(step.action.title) produced no visible drawing on the canvas (a non-drawing tool like Eraser may be active). Use {\"action\":\"select_tool\",\"tool\":\"line\"} or {\"action\":\"select_tool\",\"tool\":\"pencil\"} and retry.")
+                            self.pausedHistory = history
+                        } else if plannedQueue.isEmpty {
+                            logStepSummary(postFrameMs: alreadyWaitedPostFrameMs ?? 0)
+                            self.recordAgentContext(goal: goal, outcome: result)
+                            self.agentProgress = nil
+                            self.pausedGoal = nil
+                            self.finishOutcome(.verified(result), turn: turn)
+                            return
+                        }
                     case .openApp(let appName):
                         openedApps.insert(AgentExecutor.normalizeAppName(appName).lowercased())
                         if simpleOpenApp {
@@ -1984,6 +2271,14 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                 self.pausedHistory = history
                             }
                         }
+                        if inPaintAppStep, !stepNoVisibleChange,
+                           let nearest = evidence?.labels.min(by: {
+                               hypot(Double($0.x - cx), Double($0.y - cy)) < hypot(Double($1.x - cx), Double($1.y - cy))
+                           }),
+                           hypot(Double(nearest.x - cx), Double(nearest.y - cy)) <= 45,
+                           let inferredTool = PaintToolResolver.inferToolName(from: nearest.text) {
+                            self.paintCanvasState.activeTool = inferredTool
+                        }
                         // Do not auto-finish an "open/play video/result/link" goal if the click landed
                         // in left-rail navigation or top browser chrome (e.g. clicking the Shorts nav icon).
                         let wantsContentItem = effectiveGoal.lowercased().range(
@@ -2024,6 +2319,9 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                 history.append("Step \(stepNum): \(step.action.title) produced almost no visible change on the canvas (the stroke or eraser likely missed the target or the wrong tool is selected). Check tool selection and coordinates, or use Command+Z / Command+A + Backspace to erase.")
                                 self.pausedHistory = history
                             }
+                        }
+                        if inPaintAppStep && !stepNoVisibleChange {
+                            self.paintCanvasState.recordDrag(fromX: fx, fromY: fy, toX: tx, toY: ty)
                         }
                     case .openURL(let url, _):
                         let host = (url.host ?? url.absoluteString).lowercased()
