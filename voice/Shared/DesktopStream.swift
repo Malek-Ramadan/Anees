@@ -35,6 +35,8 @@ final class DesktopStream: NSObject {
     private var stream: SCStream?
     private var output: DesktopOutput?
     private var activeConfig: SCStreamConfiguration?
+    private var activeDisplayID: CGDirectDisplayID = kCGNullDirectDisplay
+    private var activeDisplayBounds: CGRect = .zero
     private var currentCadence: AdaptiveCaptureCadence = .idle
     private var generation = UUID()
     private var report: (@MainActor (String) -> Void)?
@@ -50,6 +52,8 @@ final class DesktopStream: NSObject {
         let id = CGMainDisplayID()
         let bounds = CGDisplayBounds(id)
         guard Self.available(id, bounds) else { throw DesktopFailure("The main display is unavailable.") }
+        activeDisplayID = id
+        activeDisplayBounds = bounds
         if !CGPreflightScreenCaptureAccess() {
             _ = CGRequestScreenCaptureAccess()
         }
@@ -176,6 +180,8 @@ final class DesktopStream: NSObject {
         output?.close()
         output = nil
         activeConfig = nil
+        activeDisplayID = kCGNullDirectDisplay
+        activeDisplayBounds = .zero
         currentCadence = .idle
         stream?.stopCapture(completionHandler: nil)
         stream = nil
@@ -196,16 +202,34 @@ final class DesktopStream: NSObject {
     }
 
     private func observeChanges() {
-        NotificationCenter.default.addObserver(self, selector: #selector(displayChanged(_:)),
+        NotificationCenter.default.addObserver(self, selector: #selector(screenParametersChanged(_:)),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification,
                      NSWorkspace.sessionDidResignActiveNotification] {
-            center.addObserver(self, selector: #selector(displayChanged(_:)), name: name, object: nil)
+            center.addObserver(self, selector: #selector(sessionInterrupted(_:)), name: name, object: nil)
         }
         for name in [NSWorkspace.willLaunchApplicationNotification, NSWorkspace.didLaunchApplicationNotification] {
             center.addObserver(self, selector: #selector(appLaunched(_:)), name: name, object: nil)
         }
+    }
+
+    /// Returns `true` only when a `didChangeScreenParametersNotification` represents a real
+    /// main-display disconnect, sleep, switch, or resolution change. macOS also fires this
+    /// notification during benign app launches (e.g. Metal/color-profile/ProMotion/Dock updates
+    /// when opening apps like ItsPaint) while the shared main display and bounds stay identical.
+    nonisolated static func shouldStopOnScreenParametersChange(activeID: CGDirectDisplayID,
+                                                               activeBounds: CGRect,
+                                                               currentMainID: CGDirectDisplayID,
+                                                               currentBounds: CGRect,
+                                                               isActive: Bool,
+                                                               isAsleep: Bool) -> Bool {
+        guard activeID != kCGNullDirectDisplay, !activeBounds.isEmpty else { return false }
+        guard currentMainID == activeID, isActive, !isAsleep, !currentBounds.isEmpty else { return true }
+        return abs(currentBounds.origin.x - activeBounds.origin.x) > 1 ||
+            abs(currentBounds.origin.y - activeBounds.origin.y) > 1 ||
+            abs(currentBounds.width - activeBounds.width) > 1 ||
+            abs(currentBounds.height - activeBounds.height) > 1
     }
 
     @objc private func appLaunched(_ notification: Notification) {
@@ -213,7 +237,27 @@ final class DesktopStream: NSObject {
            let bundle = app.bundleIdentifier, Self.editions.contains(bundle) { interrupted() }
     }
 
-    @objc private func displayChanged(_ notification: Notification) { interrupted() }
+    @objc private func screenParametersChanged(_ notification: Notification) {
+        let currentMainID = CGMainDisplayID()
+        let currentBounds = CGDisplayBounds(activeDisplayID)
+        let isActive = CGDisplayIsActive(activeDisplayID) != 0
+        let isAsleep = CGDisplayIsAsleep(activeDisplayID) != 0
+        if Self.shouldStopOnScreenParametersChange(activeID: activeDisplayID,
+                                                   activeBounds: activeDisplayBounds,
+                                                   currentMainID: currentMainID,
+                                                   currentBounds: currentBounds,
+                                                   isActive: isActive,
+                                                   isAsleep: isAsleep) {
+            interrupted()
+        } else {
+            VoiceTelemetry.shared.record(stage: "stream.display_params_ignored", status: "ok", meta: [
+                "display": "\(activeDisplayID)",
+                "bounds": "\(Int(currentBounds.width))x\(Int(currentBounds.height))"
+            ])
+        }
+    }
+
+    @objc private func sessionInterrupted(_ notification: Notification) { interrupted() }
 
     private func interrupted() {
         fail("Display sharing stopped because the display or session changed. Start sharing again when ready.")
