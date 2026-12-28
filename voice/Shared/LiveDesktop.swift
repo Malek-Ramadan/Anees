@@ -954,6 +954,7 @@ final class LiveDesktop: ObservableObject {
         newest = frame
         latest = DesktopEvidence(frame: frame, labels: labels, processed: .now, audio: "")
         latestFrameSignature = Self.frameSignature(frame.image)
+        latestHighDetail = true
         preview = frame.image
         liveFrameCount += 1
     }
@@ -1143,7 +1144,8 @@ final class LiveDesktop: ObservableObject {
                 "dst": "\(pixels.width)x\(pixels.height)",
                 "bytes": "\(pixels.rgb.count)"
             ])
-            guard let project = provider.projectLiveFrame, provider.generateLive != nil else {
+            guard let project = provider.projectLiveFrame,
+                  (provider.generateLive != nil || provider.generateLiveAgent != nil) else {
                 throw ScreenFailure(message: "This build lacks the local live vision provider.")
             }
             let visionSpan = VoiceTelemetry.shared.begin("evidence.vision_project")

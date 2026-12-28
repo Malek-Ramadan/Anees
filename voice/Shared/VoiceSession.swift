@@ -1209,7 +1209,11 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 let preferOfflineDrawIO = AgentExecutor.findInstalledApp(named: "draw.io") != nil
                 let simpleOpenApp = AgentPromptBuilder.isSimpleOpenAppGoal(effectiveGoal)
                 let singleClickGoal = AgentPromptBuilder.isSingleClickGoal(effectiveGoal)
-                let wantsHighDetailVision = AgentPromptBuilder.isVisualAttributeGoal(effectiveGoal)
+                let baseHighDetailVision = AgentPromptBuilder.needsHighDetailVision(
+                    goal: effectiveGoal,
+                    frontApp: initialFrontApp ?? "",
+                    visibleApp: initialVisibleApp
+                )
                 // Carry prior goal keywords into UI ranking when a follow-up references the previous turn
                 // (e.g. "It's not opened yet." after "Open Apple will never make a Mac like this again.").
                 let uiSearchGoal: String = {
@@ -1224,15 +1228,18 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 var openedApps: Set<String> = []
                 var recentActionKeys: [String] = []
                 var recentClickBuckets: [String] = []
+                var recentDragBuckets: [String] = []
                 var recentWaitSteps: [Int] = []
                 var executedActions: [AgentAction] = []
                 var plannedQueue: [AgentStep] = []
                 var lastEvidence: DesktopEvidence?
                 var executionErrorCount = 0
                 var repeatedClickNudges = 0
+                var repeatedDragNudges = 0
                 var repeatedCycleNudges = 0
                 var oscillationCount = 0
                 var prematureDoneNudges = 0
+                var lastStepWasLoopGuardBlock = false
                 for stepNum in (history.count + 1)...maxSteps {
                     try Task.checkCancellation()
                     guard self.epoch == turn, self.desktop === desk, self.handsFree else { return }
@@ -1284,7 +1291,9 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         } else {
                             self.agentProgress = "Step \(stepNum)/\(maxSteps) · Reading live screen…"
                             self.phase = .readingScreen
-                            var reservedEvidence = try await desk.reserve(highDetail: wantsHighDetailVision)
+                            let stepHighDetailVision = baseHighDetailVision ||
+                                AgentPromptBuilder.needsHighDetailVision(goal: effectiveGoal, frontApp: frontApp, visibleApp: visibleApp)
+                            var reservedEvidence = try await desk.reserve(highDetail: stepHighDetailVision)
                             stepAxMs = desk.lastProcessTimings.axMs
                             stepVisionMs = desk.lastProcessTimings.visionProjectMs
                             metrics.axMs += stepAxMs
@@ -1420,6 +1429,9 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             if parsedPlan.count < rawPlan.count {
                                 let stripReason: String = {
                                     if case .wait = parsedPlan.last?.action { return "stripped_post_wait_plan" }
+                                    if parsedPlan.contains(where: { if case .drag = $0.action { return true }; return false }) {
+                                        return "stripped_post_drag_done"
+                                    }
                                     return "stripped_post_scroll_plan"
                                 }()
                                 VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
@@ -1468,7 +1480,28 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     switch step.action {
                     case .done(let summary):
                         // Never report Verified if the user asked to open/click/act on something
-                        // and the agent only scrolled/waited/moved (or took zero substantive actions).
+                        // and the agent only scrolled/waited/moved (or took zero substantive actions),
+                        // or if the model emitted `done` immediately after a loop-guard block without
+                        // taking any new productive action.
+                        if lastStepWasLoopGuardBlock {
+                            let stepDur = stepStartedAt.duration(to: .now)
+                            let stepMs = Double(stepDur.components.seconds) * 1000.0 + Double(stepDur.components.attoseconds) / 1e15
+                            VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
+                                                         turnId: metrics.turnId, step: stepNum,
+                                                         meta: ["reason": "done_after_loop_guard"])
+                            VoiceTelemetry.shared.recordStepSummary(
+                                turnId: metrics.turnId, step: stepNum, action: "done",
+                                thought: step.thought, result: "Unverified: \(summary)", status: "unverified",
+                                durationMs: stepMs, meta: ["model_ms": VoiceTelemetry.formatMs(stepModelMs)]
+                            )
+                            self.overlay.clearHighlight()
+                            let unverifiedMsg = "Could not confirm completion: \(summary)"
+                            self.recordAgentContext(goal: goal, outcome: unverifiedMsg)
+                            self.agentProgress = nil
+                            self.pausedGoal = nil
+                            self.finishOutcome(.sentUnverified(unverifiedMsg), turn: turn)
+                            return
+                        }
                         if AgentPlanGuard.requiresSubstantiveAction(effectiveGoal) && !AgentPlanGuard.hasSubstantiveAction(executedActions) {
                             if stepFromQueue {
                                 VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
@@ -1594,24 +1627,47 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
 
                     let actionKey: String
                     let clickBucket: String?
+                    let dragBucket: String?
                     if case .click(let x, let y, let btn, let clicks) = step.action {
                         actionKey = "click:\(btn):\(clicks):\(x / 12),\(y / 12)"
                         clickBucket = "click:\(btn):\(clicks):\(x / 16),\(y / 16)"
+                        dragBucket = nil
+                    } else if case .drag(let fx, let fy, let tx, let ty) = step.action {
+                        actionKey = "drag:\(fx / 16),\(fy / 16)->\(tx / 16),\(ty / 16)"
+                        clickBucket = nil
+                        dragBucket = actionKey
                     } else {
                         actionKey = step.action.title
                         clickBucket = nil
+                        dragBucket = nil
                     }
                     let consecutiveRepeats = recentActionKeys.reversed().prefix(while: { $0 == actionKey }).count
                     let repeatLimit: Int
-                    if case .click = step.action { repeatLimit = 1 } else if case .wait = step.action { repeatLimit = 1 } else { repeatLimit = 2 }
+                    if case .click = step.action { repeatLimit = 1 }
+                    else if case .wait = step.action { repeatLimit = 1 }
+                    else if case .drag = step.action { repeatLimit = 1 }
+                    else { repeatLimit = 2 }
                     if consecutiveRepeats >= repeatLimit {
                         if case .click = step.action, repeatedClickNudges == 0, stepNum < maxSteps {
                             repeatedClickNudges += 1
+                            lastStepWasLoopGuardBlock = true
                             VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
                                                          turnId: metrics.turnId, step: stepNum,
                                                          meta: ["reason": "repeated_click_nudge", "action": step.action.kindName])
                             logBlockedStep(reason: "repeated_click_nudge")
-                            history.append("Step \(stepNum): avoided repeating \(step.action.title) — you ALREADY clicked there. Do NOT click the same coordinates again; use copy_paste, hotkey (e.g. command+a, command+c, command+v), type_text, click a different target, or done.")
+                            history.append("Step \(stepNum): avoided repeating \(step.action.title) — you ALREADY clicked there. Do NOT click the same coordinates again; use drag, copy_paste, hotkey (e.g. command+z, command+a, command+c, command+v), type_text, click a different target, or ask_user if stuck.")
+                            self.pausedHistory = history
+                            continue
+                        }
+                        if case .drag = step.action, repeatedDragNudges == 0, stepNum < maxSteps {
+                            repeatedDragNudges += 1
+                            lastStepWasLoopGuardBlock = true
+                            plannedQueue.removeAll()
+                            VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
+                                                         turnId: metrics.turnId, step: stepNum,
+                                                         meta: ["reason": "repeated_drag_nudge", "action": step.action.kindName])
+                            logBlockedStep(reason: "repeated_drag_nudge")
+                            history.append("Step \(stepNum): avoided repeating \(step.action.title) — you ALREADY dragged along those exact coordinates. Adjust your drag coordinates to cover the actual target, use hotkey (e.g. command+z or command+a then backspace to clear a canvas), or ask_user if stuck.")
                             self.pausedHistory = history
                             continue
                         }
@@ -1628,19 +1684,20 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         self.finishOutcome(.sentUnverified(summary), turn: turn)
                         return
                     }
-                    // Detect period-2/3+ repeating cycles where the exact same click coordinate keeps
-                    // recurring separated by type_text/wait steps (e.g. Click -> Type "Category N" -> Wait).
+                    // Detect period-2/3+ repeating cycles where the exact same click or drag keeps
+                    // recurring separated by intermediate steps (e.g. Drag -> Click tool -> Drag).
                     if let bucket = clickBucket {
                         let priorHitsInWindow = recentClickBuckets.suffix(9).filter { $0 == bucket }.count
                         if priorHitsInWindow >= 2 {
                             plannedQueue.removeAll()
                             if repeatedCycleNudges == 0 && stepNum < maxSteps {
                                 repeatedCycleNudges += 1
+                                lastStepWasLoopGuardBlock = true
                                 VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
                                                              turnId: metrics.turnId, step: stepNum,
                                                              meta: ["reason": "repeated_cycle_nudge", "action": step.action.kindName])
                                 logBlockedStep(reason: "repeated_cycle_nudge")
-                                history.append("Step \(stepNum): stopped repeating a cycle at \(step.action.title) — you already clicked that spot \(priorHitsInWindow) times. Take a different action, use a structured action, or finish with done/ask_user.")
+                                history.append("Step \(stepNum): stopped repeating a cycle at \(step.action.title) — you already clicked that spot \(priorHitsInWindow) times. Take a different action, use a hotkey or structured action, or ask_user if stuck.")
                                 self.pausedHistory = history
                                 continue
                             }
@@ -1658,14 +1715,44 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             return
                         }
                     }
+                    if let dBucket = dragBucket {
+                        let priorDragHits = recentDragBuckets.suffix(8).filter { $0 == dBucket }.count
+                        if priorDragHits >= 1 {
+                            plannedQueue.removeAll()
+                            if repeatedDragNudges == 0 && stepNum < maxSteps {
+                                repeatedDragNudges += 1
+                                lastStepWasLoopGuardBlock = true
+                                VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
+                                                             turnId: metrics.turnId, step: stepNum,
+                                                             meta: ["reason": "repeated_drag_cycle_nudge", "action": step.action.kindName])
+                                logBlockedStep(reason: "repeated_drag_cycle_nudge")
+                                history.append("Step \(stepNum): stopped repeating \(step.action.title) — you already dragged along that exact path earlier. Drag across different coordinates, use hotkey (command+z or command+a then backspace), or ask_user if stuck.")
+                                self.pausedHistory = history
+                                continue
+                            }
+                            VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
+                                                         turnId: metrics.turnId, step: stepNum,
+                                                         meta: ["reason": "repeated_drag_cycle", "action": step.action.kindName])
+                            logBlockedStep(reason: "repeated_drag_cycle")
+                            self.overlay.clearHighlight()
+                            self.overlay.clearLiveCursor()
+                            let summary = "Stopped repeating “\(step.action.title)” to avoid a loop."
+                            self.recordAgentContext(goal: goal, outcome: summary)
+                            self.agentProgress = nil
+                            self.pausedGoal = nil
+                            self.finishOutcome(.sentUnverified(summary), turn: turn)
+                            return
+                        }
+                    }
                     // Guard against excessive non-productive waits within a short window.
                     if case .wait = step.action, recentWaitSteps.filter({ stepNum - $0 <= 5 }).count >= 2 {
                         plannedQueue.removeAll()
+                        lastStepWasLoopGuardBlock = true
                         VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
                                                      turnId: metrics.turnId, step: stepNum,
                                                      meta: ["reason": "excessive_waits", "action": "wait"])
                         logBlockedStep(reason: "excessive_waits")
-                        history.append("Step \(stepNum): skipped redundant wait — take a concrete action or finish with done/ask_user.")
+                        history.append("Step \(stepNum): skipped redundant wait — take a concrete action or ask_user if stuck.")
                         self.pausedHistory = history
                         continue
                     }
@@ -1673,12 +1760,13 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     if case .click = step.action, recentActionKeys.count >= 2,
                        recentActionKeys[recentActionKeys.count - 2] == actionKey {
                         oscillationCount += 1
+                        lastStepWasLoopGuardBlock = true
                         VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
                                                      turnId: metrics.turnId, step: stepNum,
                                                      meta: ["reason": "click_oscillation", "count": "\(oscillationCount)"])
                         logBlockedStep(reason: "click_oscillation")
                         if oscillationCount == 1 && stepNum < maxSteps {
-                            history.append("Step \(stepNum): avoided repeating \(step.action.title) — you already clicked there. Use hotkey (e.g. command+a, command+c, command+v), type_text, or done instead.")
+                            history.append("Step \(stepNum): avoided repeating \(step.action.title) — you already clicked there. Use drag, hotkey (e.g. command+z, command+a, command+c, command+v), type_text, a different target, or ask_user if stuck.")
                             self.pausedHistory = history
                             continue
                         }
@@ -1807,6 +1895,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     metrics.actionMs += stepActionMs
                     let afterExecStamp = desk.newest?.stamp ?? priorStamp
                     executedActions.append(step.action)
+                    lastStepWasLoopGuardBlock = false
                     guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
 
                     @MainActor func logStepSummary(postFrameMs: Double = 0) {
@@ -1835,6 +1924,8 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     default:
                         self.overlay.clearHighlight()
                     }
+                    var stepNoVisibleChange = false
+                    var alreadyWaitedPostFrameMs: Double? = nil
                     switch step.action {
                     case .drawDiagram, .drawShapes, .createSpreadsheet, .openFolder, .organizeFolder, .windowAction, .copyPaste:
                         logStepSummary()
@@ -1875,11 +1966,13 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                            (queuedDoneNext || (singleClickGoal && plannedQueue.isEmpty)) &&
                            desk.liveFrameCount > 1, let beforeFrame = beforeExecFrame {
                             try await Task.sleep(for: .milliseconds(400))
-                            _ = await desk.waitForFreshFrame(after: afterExecStamp, timeoutMs: 500)
+                            alreadyWaitedPostFrameMs = await desk.waitForFreshFrame(after: afterExecStamp, timeoutMs: 500)
                             guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
                             if let afterFrame = desk.newest, afterFrame.stamp != beforeFrame.stamp,
                                DesktopChange.stable(beforeFrame, afterFrame, .key("return")) {
                                 clickHadNoVisibleChange = true
+                                stepNoVisibleChange = true
+                                lastStepWasLoopGuardBlock = true
                                 plannedQueue.removeAll { if case .done = $0.action { return true }; return false }
                                 if let lastIdx = executedActions.indices.last {
                                     executedActions.remove(at: lastIdx)
@@ -1909,6 +2002,29 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             self.finishOutcome(.verified(result), turn: turn)
                             return
                         }
+                    case .drag(let fx, let fy, let tx, let ty):
+                        // Verify on live streams that a standalone or final drag actually altered pixels
+                        // inside its drag corridor so missed eraser strokes or inactive-tool drags are
+                        // reported to the model instead of silently counted as verified work.
+                        if plannedQueue.isEmpty && desk.liveFrameCount > 1, let beforeFrame = beforeExecFrame {
+                            try await Task.sleep(for: .milliseconds(200))
+                            alreadyWaitedPostFrameMs = await desk.waitForFreshFrame(after: afterExecStamp, timeoutMs: 400)
+                            guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
+                            if let afterFrame = desk.newest, afterFrame.stamp != beforeFrame.stamp,
+                               DesktopChange.dragRegionUnchanged(beforeFrame, afterFrame, fromX: fx, fromY: fy, toX: tx, toY: ty) {
+                                stepNoVisibleChange = true
+                                lastStepWasLoopGuardBlock = true
+                                if let lastIdx = executedActions.indices.last {
+                                    executedActions.remove(at: lastIdx)
+                                }
+                                VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
+                                                             turnId: metrics.turnId, step: stepNum,
+                                                             meta: ["reason": "drag_no_screen_change",
+                                                                    "from": "\(fx),\(fy)", "to": "\(tx),\(ty)"])
+                                history.append("Step \(stepNum): \(step.action.title) produced almost no visible change on the canvas (the stroke or eraser likely missed the target or the wrong tool is selected). Check tool selection and coordinates, or use Command+Z / Command+A + Backspace to erase.")
+                                self.pausedHistory = history
+                            }
+                        }
                     case .openURL(let url, _):
                         let host = (url.host ?? url.absoluteString).lowercased()
                         openedURLHosts.insert(host)
@@ -1931,23 +2047,28 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     }
                     recentActionKeys.append(actionKey)
                     if let bucket = clickBucket { recentClickBuckets.append(bucket) }
+                    if let dBucket = dragBucket { recentDragBuckets.append(dBucket) }
                     if case .wait = step.action { recentWaitSteps.append(stepNum) }
-                    let historyDetail: String
-                    if case .openURL(let url, _) = step.action {
-                        historyDetail = "Step \(stepNum): \(step.action.title) (\(url.absoluteString.prefix(120))) -> \(result)"
-                    } else if case .click(let x, let y, _, _) = step.action,
-                              let nearest = evidence?.labels.min(by: {
-                                  hypot(Double($0.x - x), Double($0.y - y)) < hypot(Double($1.x - x), Double($1.y - y))
-                              }),
-                              hypot(Double(nearest.x - x), Double(nearest.y - y)) <= 40 {
-                        historyDetail = "Step \(stepNum): \(step.action.title) [\(nearest.text.prefix(32))] -> \(result)"
-                    } else {
-                        historyDetail = "Step \(stepNum): \(step.action.title) -> \(result)"
+                    if !stepNoVisibleChange {
+                        let historyDetail: String
+                        if case .openURL(let url, _) = step.action {
+                            historyDetail = "Step \(stepNum): \(step.action.title) (\(url.absoluteString.prefix(120))) -> \(result)"
+                        } else if case .click(let x, let y, _, _) = step.action,
+                                  let nearest = evidence?.labels.min(by: {
+                                      hypot(Double($0.x - x), Double($0.y - y)) < hypot(Double($1.x - x), Double($1.y - y))
+                                  }),
+                                  hypot(Double(nearest.x - x), Double(nearest.y - y)) <= 40 {
+                            historyDetail = "Step \(stepNum): \(step.action.title) [\(nearest.text.prefix(32))] -> \(result)"
+                        } else {
+                            historyDetail = "Step \(stepNum): \(step.action.title) -> \(result)"
+                        }
+                        history.append(historyDetail)
+                        self.pausedHistory = history
                     }
-                    history.append(historyDetail)
-                    self.pausedHistory = history
                     let postMs: Double
-                    if !plannedQueue.isEmpty {
+                    if let waited = alreadyWaitedPostFrameMs {
+                        postMs = waited
+                    } else if !plannedQueue.isEmpty {
                         try await Task.sleep(for: .milliseconds(max(120, settings.actionSpeed.interStepPauseMs)))
                         postMs = 0
                     } else if desk.liveFrameCount > 1 {

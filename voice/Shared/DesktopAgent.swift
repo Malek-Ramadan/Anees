@@ -734,6 +734,10 @@ struct AgentStep: Equatable {
         if lower.contains("\"draw_diagram\"") && (lower.contains("\"from_x\"") || lower.contains("\"to_x\"")) {
             return "use {\"action\":\"drag\",\"from_x\":400,\"from_y\":300,\"to_x\":600,\"to_y\":500} to draw strokes on a canvas (draw_diagram is only for draw.io nodes/shapes)."
         }
+        if (lower.contains("\"draw_box\"") || lower.contains("\"draw_rect\"") || lower.contains("\"draw_circle\"") || lower.contains("\"draw_arrow\"") || lower.contains("\"draw_line\"")) &&
+            (lower.contains("\"from_x\"") || lower.contains("\"to_x\"") || lower.contains("\"x1\"") || lower.contains("\"y1\"") || lower.contains("\"stroke\"") || lower.contains("\"fill\"") || lower.contains("\"line_")) {
+            return "draw_box/draw_circle/draw_arrow are screen overlay annotations, NOT canvas drawing tools. To draw or erase strokes on a paint canvas, use {\"action\":\"drag\",\"from_x\":400,\"from_y\":300,\"to_x\":450,\"to_y\":400} or a {\"steps\":[...]} batch of drags."
+        }
         if lower.contains("\"drag\"") {
             return "drag needs integer 0-1000 coordinates from_x, from_y, to_x, to_y (or use hotkey/key)."
         }
@@ -820,6 +824,7 @@ struct AgentStep: Equatable {
         case "scroll_up": rawKind = "scroll"; if object["direction"] == nil && object["dy"] == nil { object["direction"] = "up" }
         case "create_excel", "draw_excel", "build_spreadsheet", "make_spreadsheet", "excel_template", "create_table":
             rawKind = "create_spreadsheet"
+        case "draw_line", "draw_stroke", "stroke": rawKind = "drag"
         case "open": rawKind = object["url"] != nil ? "open_url" : "open_app"
         default: rawKind = rawAction
         }
@@ -892,7 +897,10 @@ struct AgentStep: Equatable {
             if let browser, !browser.isEmpty, browserBundleIDs[browser] == nil { return nil }
             action = .openURL(url: url, browser: browser?.isEmpty == true ? nil : browser)
         case "open_app":
-            guard let name = (object["app"] as? String ?? object["name"] as? String)?
+            guard let name = (object["app"] as? String
+                              ?? object["name"] as? String
+                              ?? object["app_name"] as? String
+                              ?? object["application"] as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines),
                   !name.isEmpty, name.count <= 80,
                   !AgentExecutor.isBlockedAppQuery(name) else { return nil }
@@ -984,10 +992,12 @@ struct AgentStep: Equatable {
             }
             let fromPair = pairCoords("from") ?? pairCoords("start")
             let toPair = pairCoords("to") ?? pairCoords("end")
-            guard let fx = coord("from_x") ?? coord("start_x") ?? coord("x0") ?? fromPair?.0,
-                  let fy = coord("from_y") ?? coord("start_y") ?? coord("y0") ?? fromPair?.1,
-                  let tx = coord("to_x") ?? coord("end_x") ?? coord("x1") ?? toPair?.0,
-                  let ty = coord("to_y") ?? coord("end_y") ?? coord("y1") ?? toPair?.1 else { return nil }
+            let hasX1ToX2 = coord("from_x") == nil && coord("start_x") == nil && coord("x0") == nil &&
+                coord("x1") != nil && coord("y1") != nil && coord("x2") != nil && coord("y2") != nil
+            guard let fx = hasX1ToX2 ? coord("x1") : (coord("from_x") ?? coord("start_x") ?? coord("x0") ?? fromPair?.0),
+                  let fy = hasX1ToX2 ? coord("y1") : (coord("from_y") ?? coord("start_y") ?? coord("y0") ?? fromPair?.1),
+                  let tx = hasX1ToX2 ? coord("x2") : (coord("to_x") ?? coord("end_x") ?? coord("x1") ?? toPair?.0),
+                  let ty = hasX1ToX2 ? coord("y2") : (coord("to_y") ?? coord("end_y") ?? coord("y1") ?? toPair?.1) else { return nil }
             action = .drag(fromX: fx, fromY: fy, toX: tx, toY: ty)
         case "type":
             guard let text = object["text"] as? String, validAgentText(text) else { return nil }
@@ -2901,11 +2911,13 @@ enum AgentPlanGuard {
     }
 
     /// Strips queued steps predicted after a screen-changing exploratory action (`.scroll` / `.wait`),
-    /// and drops a premature queued `.done` if the plan contains only exploratory actions for a
-    /// goal that requires clicking, opening, typing, or another substantive action.
+    /// drops a pre-bundled `.done` after `.drag` so canvas/GUI drag results are visually re-observed
+    /// before claiming completion, and drops a premature queued `.done` if the plan contains only
+    /// exploratory actions for a goal that requires a substantive action.
     static func sanitizePlan(_ steps: [AgentStep], goal: String) -> [AgentStep] {
         guard !steps.isEmpty, !isScrollOrWaitOnlyGoal(goal) else { return steps }
         var kept: [AgentStep] = []
+        var sawDrag = false
         for step in steps {
             switch step.action {
             case .scroll, .wait:
@@ -2913,7 +2925,16 @@ enum AgentPlanGuard {
                 // Screen contents change after scrolling/waiting — never execute queued
                 // post-scroll clicks or a pre-bundled `done` before re-observing.
                 return kept
+            case .drag:
+                sawDrag = true
+                kept.append(step)
             case .done:
+                if sawDrag {
+                    // Never accept a pre-bundled `done` right after canvas/mouse drags;
+                    // re-observe the resulting screen first so incomplete strokes or missed erasures
+                    // are caught instead of blindly marked Verified.
+                    return kept
+                }
                 if requiresSubstantiveAction(goal) && !hasSubstantiveAction(kept.map(\.action)) && !kept.isEmpty {
                     return kept
                 }
@@ -3418,10 +3439,32 @@ enum AgentPromptBuilder {
         return ["حسب المشروع", "حسب العميل", "حسب الموضوع", "حسب التاريخ", "حسب السنة"].contains { goal.contains($0) }
     }
 
+    static func isPaintOrCanvasApp(_ appName: String) -> Bool {
+        let lower = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        if lower.contains("draw.io") || lower.contains("drawio") || lower.contains("diagrams.net") { return false }
+        let paintApps = [
+            "itspaint", "paint", "paintbrush", "sketchbook", "krita", "gimp",
+            "pixelmator", "photoshop", "freeform", "procreate", "affinity", "inkpad", "tayasi"
+        ]
+        return paintApps.contains { lower.contains($0) }
+    }
+
     static func isVisualAttributeGoal(_ goal: String) -> Bool {
         let lower = goal.lowercased()
         let visualCues = #"\b(?:red|blue|green|yellow|black|white|orange|purple|pink|brown|gray|grey|gold|silver|scarf|shirt|hat|jacket|glasses|dress|coat|wearing|holding|smiling|thumbnail|photo|picture|portrait|background|color|colour|looks?\s+like|icon\s+with)\b"#
         return lower.range(of: visualCues, options: .regularExpression) != nil
+    }
+
+    static func needsHighDetailVision(goal: String, frontApp: String = "", visibleApp: String? = nil) -> Bool {
+        if isVisualAttributeGoal(goal) { return true }
+        if isPaintOrCanvasApp(frontApp) || (visibleApp.map(isPaintOrCanvasApp) ?? false) { return true }
+        if isSpreadsheetGoal(goal, frontApp: frontApp, visibleApp: visibleApp) ||
+           isDiagramGoal(goal, frontApp: frontApp, visibleApp: visibleApp) { return false }
+        let lower = goal.lowercased()
+        let canvasCues = #"\b(?:draw|drawing|sketch|paint|erase|eraser|canvas|pyramid|pyramids|triangle|stroke|strokes|brush|pencil|shape|shapes|missing\s+(?:side|edge|line|part))\b"#
+        if lower.range(of: canvasCues, options: .regularExpression) != nil { return true }
+        return ["ارسم", "رسم", "امسح", "مثلث", "هرم"].contains { goal.contains($0) }
     }
 
     static func prompt(goal: String, frontApp: String, visibleApp: String? = nil, openApps: [String] = [],
@@ -3491,7 +3534,8 @@ enum AgentPromptBuilder {
             return lines.joined(separator: "\n")
         }
         let goalLower = goal.lowercased()
-        if noRealStepYet, let matchedApp = AgentExecutor.resolveInstalledAppHint(inGoal: goal) {
+        let inPaintApp = isPaintOrCanvasApp(frontApp) || (visibleApp.map(isPaintOrCanvasApp) ?? false)
+        if noRealStepYet, !inPaintApp, let matchedApp = AgentExecutor.resolveInstalledAppHint(inGoal: goal) {
             lines.append("Installed app match: \"\(matchedApp)\" (use {\"action\":\"open_app\",\"app\":\"\(matchedApp)\"} to open it directly).")
         }
         if goalLower.contains("go back") || goalLower.contains("navigate back") {
@@ -3500,10 +3544,18 @@ enum AgentPromptBuilder {
         if goalLower.contains("copy") || goalLower.contains("paste") || goal.contains("انسخ") || goal.contains("الصق") {
             lines.append("Copy/paste: prefer {\"action\":\"copy_paste\",\"from_x\":X,\"from_y\":Y,\"to_x\":X2,\"to_y\":Y2} when both fields are visible; otherwise batch {\"steps\":[click source, hotkey [\"command\",\"a\"], hotkey [\"command\",\"c\"], click target, hotkey [\"command\",\"v\"], done]}.")
         }
-        if goalLower.contains("remove") || goalLower.contains("delete") || goalLower.contains("clear") || goalLower.contains("erase") || goalLower.contains("undo") {
+        let isEraseOrClear = goalLower.contains("remove") || goalLower.contains("delete") || goalLower.contains("clear") ||
+            goalLower.contains("erase") || goalLower.contains("undo") || goal.contains("امسح") || goal.contains("احذف")
+        if inPaintApp {
+            if isEraseOrClear {
+                lines.append("Paint canvas erase: prefer {\"action\":\"hotkey\",\"keys\":[\"command\",\"z\"]} (undo) or {\"steps\":[{\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]},{\"action\":\"key\",\"key\":\"backspace\"}]} to clear the canvas cleanly instead of single-line eraser drags. If using the eraser tool, drag across the full y-range of the drawn strokes; never emit done until you verify on screen that the drawing is gone.")
+            } else {
+                lines.append("Paint canvas: use drag(from_x,from_y,to_x,to_y) for strokes (never draw_box/draw_circle/draw_diagram, which are screen overlays). For closed shapes like a triangle or pyramid, batch ALL edges closing back to the start vertex, and omit done so you verify the finished canvas on the next step.")
+            }
+        } else if isEraseOrClear {
             lines.append("To undo or clear typed text/selection, prefer {\"action\":\"hotkey\",\"keys\":[\"command\",\"z\"]} or batch {\"steps\":[{\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]},{\"action\":\"key\",\"key\":\"backspace\"},{\"action\":\"done\",\"summary\":\"Cleared.\"}]} (use key delete in Excel; never key:command).")
         }
-        lines.append("Return ONE JSON object only (single action or short steps batch; never bundle done after scroll/wait).")
+        lines.append("Return ONE JSON object only (single action or short steps batch; never bundle done after scroll/wait/drag).")
         return lines.joined(separator: "\n")
     }
 }

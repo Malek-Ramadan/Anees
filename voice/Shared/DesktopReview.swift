@@ -101,6 +101,50 @@ enum DesktopChange {
         guard let a = sample(old.image), let b = sample(new.image) else { return false }
         return zip(a, b).filter { abs(Int($0) - Int($1)) > 20 }.count < 70
     }
+
+    /// Checks whether a drag stroke between normalized 0–1000 points produced almost no
+    /// visible pixel change inside its padded bounding box (e.g. an eraser drag missing
+    /// a drawn shape or a drag performed with an inactive tool).
+    static func dragRegionUnchanged(_ old: DesktopFrame, _ new: DesktopFrame,
+                                    fromX: Int, fromY: Int, toX: Int, toY: Int) -> Bool {
+        guard old.display == new.display, old.image.width == new.image.width,
+              old.image.height == new.image.height else { return false }
+        if old.stamp == new.stamp { return true }
+        let width = CGFloat(old.image.width)
+        let height = CGFloat(old.image.height)
+        guard width > 0, height > 0 else { return false }
+        let x1 = width * CGFloat(max(0, min(1000, fromX))) / 1000.0
+        let y1 = height * CGFloat(max(0, min(1000, fromY))) / 1000.0
+        let x2 = width * CGFloat(max(0, min(1000, toX))) / 1000.0
+        let y2 = height * CGFloat(max(0, min(1000, toY))) / 1000.0
+        let pad = max(36.0, min(width, height) * 0.03)
+        let full = CGRect(x: 0, y: 0, width: width, height: height)
+        let region = CGRect(
+            x: min(x1, x2) - pad,
+            y: min(y1, y2) - pad,
+            width: abs(x2 - x1) + pad * 2,
+            height: abs(y2 - y1) + pad * 2
+        ).intersection(full).integral
+        guard !region.isNull, region.width >= 8, region.height >= 8 else { return false }
+
+        let sampleW = max(16, min(96, Int(region.width)))
+        let sampleH = max(16, min(96, Int(region.height)))
+        func sample(_ image: CGImage) -> [UInt8]? {
+            guard let crop = image.cropping(to: region) else { return nil }
+            var bytes = [UInt8](repeating: 0, count: sampleW * sampleH)
+            let ok = bytes.withUnsafeMutableBytes { buffer -> Bool in
+                guard let context = CGContext(data: buffer.baseAddress, width: sampleW, height: sampleH,
+                                              bitsPerComponent: 8, bytesPerRow: sampleW,
+                                              space: CGColorSpaceCreateDeviceGray(),
+                                              bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+                context.draw(crop, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
+                return true
+            }
+            return ok ? bytes : nil
+        }
+        guard let a = sample(old.image), let b = sample(new.image) else { return false }
+        return zip(a, b).filter { abs(Int($0) - Int($1)) > 15 }.count < 6
+    }
 }
 
 private struct InputReviewView: View {

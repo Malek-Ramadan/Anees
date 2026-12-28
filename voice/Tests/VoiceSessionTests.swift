@@ -2886,5 +2886,181 @@ extension VoiceSessionTests {
         XCTAssertFalse(DesktopStream.shouldIgnoreFrameStatus(.complete, hasImageBuffer: true))
         XCTAssertFalse(DesktopStream.shouldIgnoreFrameStatus(.stopped, hasImageBuffer: false))
     }
+
+    func testPaintCanvasVerificationDragGuardsParserAndTrailingStopListening() async throws {
+        // 1. Parser accepts `app_name`/`application` for open_app, `x1/y1/x2/y2` for drag,
+        // `draw_line`/`draw_stroke` aliases, and gives targeted draw_box overlay vs canvas drag hints.
+        let openAppName = try XCTUnwrap(AgentStep.parse(#"{"action":"open_app","app_name":"ItsPaint"}"#))
+        XCTAssertEqual(openAppName.action, .openApp(name: "ItsPaint"))
+        let openApplication = try XCTUnwrap(AgentStep.parse(#"{"action":"open_app","application":"ItsPaint"}"#))
+        XCTAssertEqual(openApplication.action, .openApp(name: "ItsPaint"))
+        let dragX1X2 = try XCTUnwrap(AgentStep.parse(#"{"action":"drag","x1":350,"y1":400,"x2":400,"y2":300}"#))
+        XCTAssertEqual(dragX1X2.action, .drag(fromX: 350, fromY: 400, toX: 400, toY: 300))
+        let drawLine = try XCTUnwrap(AgentStep.parse(#"{"action":"draw_line","from_x":350,"from_y":400,"to_x":400,"to_y":300}"#))
+        XCTAssertEqual(drawLine.action, .drag(fromX: 350, fromY: 400, toX: 400, toY: 300))
+        let boxHint = AgentStep.parseFailureHint(#"{"action":"draw_box","from_x":300,"from_y":300,"to_x":500,"to_y":500,"fill":null}"#)
+        XCTAssertTrue(boxHint.contains("overlay"))
+        XCTAssertTrue(boxHint.contains("drag"))
+
+        // 2. AgentPlanGuard strips pre-bundled `done` after `drag` while keeping multi-drag batches intact.
+        let pyramidPlan = AgentStep.parsePlan(#"{"steps":[{"action":"drag","from_x":400,"from_y":300,"to_x":450,"to_y":400},{"action":"drag","from_x":450,"from_y":400,"to_x":350,"to_y":400},{"action":"done","summary":"draw the pyramids"}]}"#)
+        XCTAssertEqual(pyramidPlan.count, 3)
+        let sanitizedPyramid = AgentPlanGuard.sanitizePlan(pyramidPlan, goal: "Draw the pyramids.")
+        XCTAssertEqual(sanitizedPyramid.count, 2)
+        XCTAssertEqual(sanitizedPyramid[0].action, .drag(fromX: 400, fromY: 300, toX: 450, toY: 400))
+        XCTAssertEqual(sanitizedPyramid[1].action, .drag(fromX: 450, fromY: 400, toX: 350, toY: 400))
+
+        // 3. Paint/canvas app detection, high-detail vision escalation, and paint-specific prompt guidance.
+        XCTAssertTrue(AgentPromptBuilder.isPaintOrCanvasApp("ItsPaint"))
+        XCTAssertFalse(AgentPromptBuilder.isPaintOrCanvasApp("draw.io"))
+        XCTAssertTrue(AgentPromptBuilder.needsHighDetailVision(goal: "Draw the pyramids.", frontApp: "ItsPaint"))
+        XCTAssertTrue(AgentPromptBuilder.needsHighDetailVision(goal: "Erase it again.", frontApp: "ItsPaint"))
+        XCTAssertFalse(AgentPromptBuilder.needsHighDetailVision(goal: "Open settings", frontApp: "Safari"))
+        let drawPrompt = AgentPromptBuilder.prompt(goal: "Draw the pyramids.", frontApp: "ItsPaint", step: 1, maxSteps: 25, history: [])
+        XCTAssertTrue(drawPrompt.contains("Paint canvas:"))
+        XCTAssertTrue(drawPrompt.contains("never draw_box"))
+        let erasePrompt = AgentPromptBuilder.prompt(goal: "Erase the pyramid.", frontApp: "ItsPaint", step: 1, maxSteps: 25, history: [])
+        XCTAssertTrue(erasePrompt.contains("Paint canvas erase:"))
+        XCTAssertTrue(erasePrompt.contains("command"))
+
+        // 4. Trailing "stop listening" clause stops hands-free reliably without breaking embedded rejections.
+        XCTAssertEqual(SpokenCommand.parse("It's not done. Thank you. Please stop listening."), .stopListening)
+        XCTAssertEqual(SpokenCommand.parse("Okay, thank you, stop listening."), .stopListening)
+        XCTAssertEqual(SpokenCommand.parse("خلاص شكراً، توقف عن الاستماع"), .stopListening)
+        XCTAssertNil(SpokenCommand.parse("Stop listening now and send"))
+        XCTAssertNil(SpokenCommand.parse("Don't stop listening."))
+        XCTAssertNil(SpokenCommand.parse("No, don't stop listening."))
+        XCTAssertNil(SpokenCommand.parse("Say: stop listening"))
+        XCTAssertNil(SpokenCommand.parse("“Stop listening.”"))
+
+        // 5. DesktopChange.dragRegionUnchanged distinguishes a real stroke/erase from a missed drag.
+        func makeCanvasImage(drawTriangle: Bool) throws -> CGImage {
+            let img = NSImage(size: NSSize(width: 400, height: 300), flipped: true) { rect in
+                NSColor.white.setFill()
+                rect.fill()
+                if drawTriangle {
+                    NSColor.black.setStroke()
+                    let path = NSBezierPath()
+                    path.lineWidth = 2
+                    path.move(to: NSPoint(x: 160, y: 90))   // (400, 300)
+                    path.line(to: NSPoint(x: 180, y: 120))  // (450, 400)
+                    path.line(to: NSPoint(x: 140, y: 120))  // (350, 400)
+                    path.stroke()
+                }
+                return true
+            }
+            var r = NSRect(origin: .zero, size: img.size)
+            return try XCTUnwrap(img.cgImage(forProposedRect: &r, context: nil, hints: nil))
+        }
+        let blankImg = try makeCanvasImage(drawTriangle: false)
+        let triImg = try makeCanvasImage(drawTriangle: true)
+        let fBlank1 = DesktopFrame(display: CGMainDisplayID(), image: blankImg)
+        let fBlank2 = DesktopFrame(display: CGMainDisplayID(), image: blankImg)
+        let fTri = DesktopFrame(display: CGMainDisplayID(), image: triImg)
+        XCTAssertTrue(DesktopChange.dragRegionUnchanged(fBlank1, fBlank2, fromX: 350, fromY: 300, toX: 450, toY: 300))
+        XCTAssertFalse(DesktopChange.dragRegionUnchanged(fBlank1, fTri, fromX: 400, fromY: 300, toX: 450, toY: 400))
+
+        // 6. End-to-end: `done` emitted immediately after `click_oscillation` is downgraded to Sent (unverified),
+        // never falsely stamped Verified.
+        final class OscillationThenDoneProvider: NSObject, AneesVoiceProvider {
+            var step = 0
+            func unavailableReason(_ model: String, mode: String) -> String? { nil }
+            func generate(_ text: String, model: String, mode: String, prior: Data,
+                          update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                done(Data(), nil)
+            }
+            func projectLiveFrame(_ rgb: Data, width: Int, height: Int, stamp: String, done: @escaping (String?) -> Void) {
+                done(nil)
+            }
+            func generateLiveAgent(_ text: String, model: String, mode: String, stamp: String, ocr: String,
+                                   update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                step += 1
+                let reply: String
+                switch step {
+                case 1: reply = #"{"action":"click","x":82,"y":188}"#
+                case 2: reply = #"{"action":"click","x":400,"y":300}"#
+                case 3: reply = #"{"action":"click","x":82,"y":188}"#
+                default: reply = #"{"action":"done","summary":"Done"}"#
+                }
+                update(reply)
+                done(Data(), nil)
+            }
+            func cancelGeneration() {}
+        }
+
+        let oscSettings = CopilotSettings(defaults: UserDefaults(suiteName: "test-osc-\(UUID().uuidString)")!)
+        oscSettings.actionSpeed = .fast
+        let oscSession = VoiceSession(provider: OscillationThenDoneProvider(), model: "qwen.q4", mode: "Hybrid", settings: oscSettings, close: {})
+        oscSession.muted = true
+        oscSession.startLiveStream = { desk in
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: triImg), labels: [
+                DesktopLabel(text: "Pencil", x: 82, y: 188, role: "button")
+            ])
+        }
+        oscSession.executeAgentAction = { action, _, _ in action.title }
+        oscSession.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        for _ in 0..<25 where oscSession.phase != .idle { try await Task.sleep(for: .milliseconds(20)) }
+        oscSession.submitDesktopText("But I still can see the drawn pyramid.")
+        for _ in 0..<200 where oscSession.phase != .idle { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(oscSession.lastActionOutcome?.tag, "Sent (unverified)")
+        oscSession.end()
+
+        // 7. End-to-end: missed drag with no canvas change (`drag_no_screen_change`) followed by `done`
+        // is downgraded to Sent (unverified), and repeating Drag -> Click -> Drag stops as a loop.
+        final class MissedDragCycleProvider: NSObject, AneesVoiceProvider {
+            var step = 0
+            func unavailableReason(_ model: String, mode: String) -> String? { nil }
+            func generate(_ text: String, model: String, mode: String, prior: Data,
+                          update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                done(Data(), nil)
+            }
+            func projectLiveFrame(_ rgb: Data, width: Int, height: Int, stamp: String, done: @escaping (String?) -> Void) {
+                done(nil)
+            }
+            func generateLiveAgent(_ text: String, model: String, mode: String, stamp: String, ocr: String,
+                                   update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                step += 1
+                let reply: String
+                switch step {
+                case 1: reply = #"{"action":"click","x":82,"y":224}"#
+                case 2: reply = #"{"action":"drag","from_x":350,"from_y":300,"to_x":450,"to_y":300}"#
+                case 3: reply = #"{"steps":[{"action":"click","x":82,"y":224},{"action":"drag","from_x":350,"from_y":300,"to_x":450,"to_y":300},{"action":"done","summary":"Erased the pyramid"}]}"#
+                default: reply = #"{"action":"drag","from_x":350,"from_y":300,"to_x":450,"to_y":300}"#
+                }
+                update(reply)
+                done(Data(), nil)
+            }
+            func cancelGeneration() {}
+        }
+
+        let dragSettings = CopilotSettings(defaults: UserDefaults(suiteName: "test-drag-\(UUID().uuidString)")!)
+        dragSettings.actionSpeed = .fast
+        let dragSession = VoiceSession(provider: MissedDragCycleProvider(), model: "qwen.q4", mode: "Hybrid", settings: dragSettings, close: {})
+        dragSession.muted = true
+        var activeDesk: LiveDesktop?
+        dragSession.startLiveStream = { desk in
+            activeDesk = desk
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: triImg), labels: [
+                DesktopLabel(text: "Eraser", x: 82, y: 224, role: "button")
+            ])
+            // Increment liveFrameCount > 1 so post-drag pixel check activates
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: triImg), labels: [
+                DesktopLabel(text: "Eraser", x: 82, y: 224, role: "button")
+            ])
+        }
+        dragSession.executeAgentAction = { action, _, _ in
+            // Simulate a fresh captured frame where the pyramid is still untouched (unchanged canvas)
+            activeDesk?.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: triImg), labels: [
+                DesktopLabel(text: "Eraser", x: 82, y: 224, role: "button")
+            ])
+            return action.title
+        }
+        dragSession.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        for _ in 0..<25 where dragSession.phase != .idle { try await Task.sleep(for: .milliseconds(20)) }
+        dragSession.submitDesktopText("Can you try to erase the pyramid again?")
+        for _ in 0..<250 where dragSession.phase != .idle { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(dragSession.lastActionOutcome?.tag, "Sent (unverified)")
+        dragSession.end()
+    }
 }
 #endif
