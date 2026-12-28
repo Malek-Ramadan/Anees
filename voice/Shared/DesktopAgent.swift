@@ -4594,12 +4594,16 @@ enum AgentPromptBuilder {
 
     static func isQuestionGoal(_ goal: String) -> Bool {
         let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = trimmed.lowercased()
+        var lower = trimmed.lowercased()
             .replacingOccurrences(of: "draw.io", with: "drawio")
         let actionPattern = #"\b(open|launch|start|draw|drawing|click|double[- ]?click|right[- ]?click|drag|type|press|scroll|close|create|make|build|move|switch|highlight|search|go to)\b"#
         if lower.range(of: actionPattern, options: .regularExpression) != nil { return false }
         if trimmed.hasSuffix("?") { return true }
-        let questionStarts = ["what ", "where ", "who ", "why ", "how ", "which ", "is ", "are ", "do you see", "can you see", "describe ", "explain ", "read ", "tell me"]
+        let leadIn = #"^(?:(?:hey\s+anees|anees|cool|great|nice|awesome|okay|ok|alright|now|so|well|please|can\s+you|could\s+you)[,\s]+)+"#
+        if let r = lower.range(of: leadIn, options: .regularExpression) {
+            lower = String(lower[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let questionStarts = ["what ", "where ", "who ", "why ", "how ", "which ", "is ", "are ", "do you see", "can you see", "describe ", "explain ", "read ", "tell me", "look at"]
         return questionStarts.contains { lower.hasPrefix($0) }
     }
 

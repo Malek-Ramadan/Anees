@@ -3390,6 +3390,10 @@ extension VoiceSessionTests {
             XCTFail("Expected salvaged SVG paths")
         }
 
+        // 3. Conversational lead-in question detection ("Cool, now read the screen.").
+        XCTAssertTrue(AgentPromptBuilder.isQuestionGoal("Cool, now read the screen."))
+        XCTAssertTrue(AgentPromptBuilder.isQuestionGoal("Okay, please describe what is on the canvas."))
+        XCTAssertFalse(AgentPromptBuilder.isQuestionGoal("Cool, now draw a flower."))
 
         // 4. Floating paint window bounds prevent surrounding desktop wallpaper from breaking blank detection.
         let floatingWindow = DesktopChange.PaintCanvasBounds(minX: 80, minY: 60, maxX: 780, maxY: 760)
