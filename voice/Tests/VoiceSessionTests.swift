@@ -2419,6 +2419,62 @@ extension VoiceSessionTests {
         XCTAssertTrue(FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("Documents/report.pdf").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("notes.txt").path))
 
+        // 7. Period-3 cycle loop guard catches repeating Click(228,181) -> Type("Category N") -> Wait
+        // instead of burning all 25 steps!
+        final class CycleProvider: NSObject, AneesVoiceProvider {
+            var turnIndex = 0
+            func unavailableReason(_ model: String, mode: String) -> String? { nil }
+            func generate(_ text: String, model: String, mode: String, prior: Data,
+                          update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                done(Data(), nil)
+            }
+            func projectLiveFrame(_ rgb: Data, width: Int, height: Int, stamp: String, done: @escaping (String?) -> Void) {
+                done(nil)
+            }
+            func generateLiveAgent(_ text: String, model: String, mode: String, stamp: String, ocr: String,
+                                   update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                turnIndex += 1
+                let reply: String
+                switch turnIndex % 3 {
+                case 1: reply = #"{"action":"click","x":228,"y":181}"#
+                case 2: reply = #"{"action":"type_text","text":"Category \#(turnIndex)","submit":true}"#
+                default: reply = #"{"action":"wait","ms":200}"#
+                }
+                update(reply)
+                done(Data(), nil)
+            }
+            func cancelGeneration() {}
+        }
+
+        let cycleProvider = CycleProvider()
+        let cycleSettings = CopilotSettings(defaults: UserDefaults(suiteName: "test-cycle-\(UUID().uuidString)")!)
+        cycleSettings.actionSpeed = .fast
+        let cycleSession = VoiceSession(provider: cycleProvider, model: "qwen.q4", mode: "Hybrid", settings: cycleSettings, close: {})
+        cycleSession.muted = true
+        let frameImg = NSImage(size: NSSize(width: 320, height: 200), flipped: false) { r in
+            NSColor.white.setFill(); r.fill(); return true
+        }
+        var frameRect = NSRect(origin: .zero, size: frameImg.size)
+        let frameCG = try XCTUnwrap(frameImg.cgImage(forProposedRect: &frameRect, context: nil, hints: nil))
+        cycleSession.startLiveStream = { desk in
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: frameCG), labels: [
+                DesktopLabel(text: "Sidebar", x: 50, y: 200, role: "text")
+            ])
+        }
+        var executedCount = 0
+        cycleSession.executeAgentAction = { action, _, _ in
+            executedCount += 1
+            return action.title
+        }
+        cycleSession.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        for _ in 0..<25 where cycleSession.phase != .idle { try await Task.sleep(for: .milliseconds(20)) }
+        cycleSession.submitDesktopText("Do a custom multi-step UI task")
+        for _ in 0..<200 where cycleSession.phase != .idle { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertLessThan(executedCount, 12, "Period-3 click cycle must stop early instead of hitting 25-step limit")
+        XCTAssertEqual(cycleSession.lastActionOutcome?.tag, "Sent (unverified)")
+        XCTAssertTrue(cycleSession.lastActionOutcome?.summary.lowercased().contains("loop") ?? false)
+        cycleSession.end()
+    }
 
     func testFinderUnicodeScreenshotsShortcutsDeterministicOrganizeAndMoveFiles() throws {
         let fm = FileManager.default
