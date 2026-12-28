@@ -3973,6 +3973,34 @@ extension VoiceSessionTests {
         XCTAssertFalse(AgentExecutor.isExcelClearAllMenuTitle("Contents"))
         XCTAssertTrue(AgentExecutor.isExcelClearContentsMenuTitle("Contents"))
 
+        // 4. "Create a new blank workbook." must NOT trigger create_spreadsheet template generation
+        XCTAssertFalse(AgentPromptBuilder.isSpreadsheetGoal("Create a new blank workbook.", frontApp: "Microsoft Excel"))
+        XCTAssertFalse(AgentPromptBuilder.isSpreadsheetGoal("Open a blank workbook.", frontApp: "Microsoft Excel"))
+        XCTAssertFalse(AgentPromptBuilder.isSpreadsheetGoal("Create a new workbook.", frontApp: "Microsoft Excel"))
+        XCTAssertTrue(AgentPromptBuilder.isSpreadsheetGoal("Create a budget workbook in Excel.", frontApp: "Microsoft Excel"))
+        XCTAssertTrue(AgentPromptBuilder.isSpreadsheetGoal("Create a payroll template in Excel"))
+
+        // ExcelBlankWorkbookPlan resolves to Blank Workbook double-click on Gallery or Cmd+N in an open workbook
+        XCTAssertTrue(ExcelBlankWorkbookPlan.matches("Create a new blank workbook.", frontApp: "Microsoft Excel"))
+        XCTAssertTrue(ExcelBlankWorkbookPlan.matches("Open a new blank workbook", frontApp: "Microsoft Excel"))
+        XCTAssertTrue(ExcelBlankWorkbookPlan.matches("New blank workbook", frontApp: "Finder"))
+        XCTAssertFalse(ExcelBlankWorkbookPlan.matches("Create a budget template in Excel", frontApp: "Microsoft Excel"))
+        XCTAssertNil(AgentClickIntent.parse("Open a blank workbook"))
+
+        let galleryLabels = [DesktopLabel(text: "Blank Workbook", x: 140, y: 240, role: "button")]
+        XCTAssertEqual(
+            ExcelBlankWorkbookPlan.resolve(in: galleryLabels, excelIsActive: true).map(\.action),
+            [.click(x: 140, y: 240, button: .left, clicks: 2)]
+        )
+        XCTAssertEqual(
+            ExcelBlankWorkbookPlan.resolve(in: [], excelIsActive: true).map(\.action),
+            [.hotkey(modifiers: ["command"], key: "n")]
+        )
+        XCTAssertEqual(
+            ExcelBlankWorkbookPlan.resolve(in: [], excelIsActive: false).map(\.action),
+            [.openApp(name: "Microsoft Excel"), .hotkey(modifiers: ["command"], key: "n")]
+        )
+
         // 5. Excel erase prompt guidance references clear_spreadsheet instead of Forward Delete
         let excelErasePrompt = AgentPromptBuilder.prompt(
             goal: "Get rid of that budget grid",

@@ -1069,6 +1069,13 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         instantPlan = clearPlan
                         isExcelClearFastPlan = clearPlan.contains { $0.action == .clearSpreadsheet }
                         metrics.route = "fast_plan"
+                    } else if ExcelBlankWorkbookPlan.matches(effectiveGoal, frontApp: frontAppName, visibleApp: visibleAppName) {
+                        let excelIsActive = [frontAppName.lowercased(), (visibleAppName ?? "").lowercased()].contains { $0.contains("excel") }
+                        let labels = excelIsActive ? await loadInstantLabels() : []
+                        guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
+                        let steps = ExcelBlankWorkbookPlan.resolve(in: labels, excelIsActive: excelIsActive)
+                        instantPlan = steps
+                        metrics.route = steps.count == 1 && steps[0].action.kindName == "click" ? "ax_click" : "fast_plan"
                     } else if ComposeMailPlan.matches(effectiveGoal, frontApp: frontAppName, visibleApp: visibleAppName) {
                         let labels = await loadInstantLabels()
                         guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }

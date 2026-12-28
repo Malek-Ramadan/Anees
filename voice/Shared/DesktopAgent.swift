@@ -3929,7 +3929,7 @@ struct AgentClickIntent: Equatable {
         ]
 
         for entry in prefixes where lower.hasPrefix(entry.prefix) {
-            if entry.isOpenVerb && (AgentPromptBuilder.isDiagramGoal(text) || AgentPromptBuilder.isSpreadsheetGoal(text)) {
+            if entry.isOpenVerb && (AgentPromptBuilder.isDiagramGoal(text) || AgentPromptBuilder.isSpreadsheetGoal(text) || ExcelBlankWorkbookPlan.matches(text, frontApp: "Microsoft Excel")) {
                 return nil
             }
             var target = String(text.dropFirst(entry.prefix.count)).trimmingCharacters(in: CharacterSet(charactersIn: " \t\"'“”"))
@@ -4545,6 +4545,51 @@ enum DocumentClearPlan {
     }
 }
 
+/// Deterministic fast-path for opening a blank Excel workbook (e.g. "Create a new blank workbook",
+/// "Open a blank workbook", "New workbook"), preventing Qwen from generating a populated sample template.
+enum ExcelBlankWorkbookPlan {
+    static func matches(_ raw: String, frontApp: String, visibleApp: String? = nil) -> Bool {
+        var text = AgentFastPath.deduplicateRepeatedSentence(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 140, !text.contains(where: \.isNewline) else { return false }
+        while let last = text.last, [".", "!", "?", "؟", "،"].contains(last) { text.removeLast() }
+        let leadIn = #"(?i)^(?:(?:hey\s+anees|anees|no|actually|wait|okay|ok|alright|now|so|just|well)[,\s]+)*(?:(?:please|police)[,\s]+)*(?:(?:i\s+(?:need|want|would\s+like)\s+(?:you\s+)?to|can\s+you|could\s+you|would\s+you|go\s+ahead\s+and|let(?:'s|\s+us))\s+)*(?:(?:please|police|just)\s+)*"#
+        if let r = text.range(of: leadIn, options: .regularExpression), !r.isEmpty {
+            text = String(text[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let lower = text.lowercased()
+        let activeApps = [frontApp.lowercased(), (visibleApp ?? "").lowercased()]
+        let inExcel = activeApps.contains { $0.contains("excel") }
+        let mentionsExcelOrWorkbook = lower.contains("workbook") || lower.contains("excel")
+        guard inExcel || mentionsExcelOrWorkbook else { return false }
+
+        let englishMatch = lower.range(
+            of: #"^(?:(?:create|open|start|make|add)\s+)?(?:a\s+)?(?:new\s+)?(?:blank|empty)\s+(?:excel\s+)?(?:workbook|spreadsheet|sheet)(?:\s+in\s+(?:microsoft\s+)?excel)?(?:\s+(?:please|now))*$"#,
+            options: .regularExpression
+        ) != nil || lower.range(
+            of: #"^(?:(?:create|open|start|make|add)\s+)?(?:a\s+)?new\s+(?:excel\s+)?workbook(?:\s+in\s+(?:microsoft\s+)?excel)?(?:\s+(?:please|now))*$"#,
+            options: .regularExpression
+        ) != nil
+        let trimmedAr = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let arabicMatch = ["ملف اكسل فاضي", "ملف إكسل فاضي", "شيت فاضي جديد", "ورك بوك جديد", "افتح ورك بوك جديد", "افتح ملف اكسل فاضي"]
+            .contains(trimmedAr)
+        return englishMatch || arabicMatch
+    }
+
+    static func resolve(in labels: [DesktopLabel], excelIsActive: Bool) -> [AgentStep] {
+        if excelIsActive {
+            if let hit = AgentClickIntent(label: "Blank Workbook", button: .left, clicks: 2, moveOnly: false).resolve(in: labels) {
+                return [hit]
+            }
+            return [AgentStep(thought: "Creating a new blank workbook in Excel",
+                              action: .hotkey(modifiers: ["command"], key: "n"))]
+        }
+        return [
+            AgentStep(thought: "Opening Microsoft Excel", action: .openApp(name: "Microsoft Excel")),
+            AgentStep(thought: "Creating a new blank workbook in Excel", action: .hotkey(modifiers: ["command"], key: "n"))
+        ]
+    }
+}
+
 /// Deterministic fast-path plans for paint/canvas apps (ItsPaint, Paintbrush, Sketchbook, Krita, etc.):
 /// 1) Standalone canvas clear ("Clear the screen", "Erase the canvas", "امسح الشاشة") via ⌘A + ⌫.
 /// 2) Detecting compound clear-before-draw ("Erase the screen and start drawing the pyramids again").
@@ -4752,6 +4797,16 @@ enum AgentPromptBuilder {
             lower.contains("payroll") || lower.contains("budget") || lower.contains("invoice") ||
             lower.contains("tracker") || lower.contains("schedule") || lower.contains("sheet") ||
             lower.contains("report") || lower.contains("expense") || lower.contains("inventory")
+        // Never hijack "create a new blank workbook" / "create a new workbook" into a sample template.
+        let wantsBlankWorkbook = lower.range(
+            of: #"\b(?:blank|empty)\s+(?:excel\s+)?(?:workbook|spreadsheet|sheet)\b|\bnew\s+(?:excel\s+)?workbook\b"#,
+            options: .regularExpression
+        ) != nil
+        if wantsBlankWorkbook && !wantsTemplate { return false }
+        if lower.range(of: #"\b(?:blank|empty)\s+(?:excel\s+)?(?:workbook|spreadsheet|sheet)\b"#, options: .regularExpression) != nil &&
+           !lower.contains("template") && !lower.contains("table") && !lower.contains("budget") && !lower.contains("payroll") {
+            return false
+        }
         let hasCreateVerb = lower.range(of: #"\b(draw|drawing|create|design|build|make|generate|fill|populate|prepare|format)\b"#, options: .regularExpression) != nil
         if mentionsExcel && hasCreateVerb && (wantsTemplate || lower.contains("workbook")) { return true }
         if excelActive && hasCreateVerb && wantsTemplate { return true }
