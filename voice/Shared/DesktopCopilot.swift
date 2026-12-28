@@ -392,8 +392,8 @@ public final class CopilotSettings: ObservableObject {
         }
     }
 
-    /// Infers a preferred default browser from custom instructions if mentioned.
-    public var preferredBrowser: String {
+    /// Returns a browser explicitly requested in custom instructions, or `nil` when none is set.
+    public var explicitPreferredBrowser: String? {
         let lower = customInstructions.lowercased()
         let candidates = ["safari", "arc", "firefox", "brave", "edge", "vivaldi", "chrome"]
         for name in candidates {
@@ -404,7 +404,12 @@ public final class CopilotSettings: ObservableObject {
                 return name
             }
         }
-        return "chrome"
+        return nil
+    }
+
+    /// Infers a preferred default browser from custom instructions if mentioned.
+    public var preferredBrowser: String {
+        explicitPreferredBrowser ?? "chrome"
     }
 
     /// Returns a bounded, sanitized custom instructions block ready for system/prompt injection.

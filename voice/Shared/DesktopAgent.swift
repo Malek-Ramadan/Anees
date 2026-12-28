@@ -1561,8 +1561,54 @@ enum AgentFastPath {
         return trimmed
     }
 
+    /// Detects if the frontmost (or visible non-Anees) application is a supported web browser.
+    static func activeBrowserName(frontApp: String?, visibleApp: String? = nil) -> String? {
+        for raw in [frontApp, visibleApp] {
+            guard let name = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !name.isEmpty, !name.contains("anees") else { continue }
+            if let exact = AgentStep.browserBundleIDs.keys.first(where: { $0 == name }) {
+                return exact == "google chrome" ? "chrome" : (exact == "microsoft edge" ? "edge" : exact)
+            }
+            if name.contains("safari") { return "safari" }
+            if name.contains("chrome") { return "chrome" }
+            if name.contains("firefox") { return "firefox" }
+            if name.contains("edge") { return "edge" }
+            if name.contains("brave") { return "brave" }
+            if name.contains("arc") { return "arc" }
+            if name.contains("vivaldi") { return "vivaldi" }
+        }
+        return nil
+    }
+
+    /// Detects if the active browser is currently displaying a searchable site (e.g. YouTube)
+    /// so a generic "Search for X" searches inside that site instead of hijacking to Google.
+    static func activeSearchSite(windowTitle: String?, frontApp: String?, visibleApp: String? = nil,
+                                 recentContext: [String] = []) -> String? {
+        guard activeBrowserName(frontApp: frontApp, visibleApp: visibleApp) != nil else { return nil }
+        let siteSignals: [(site: String, tokens: [String])] = [
+            ("youtube", ["youtube", "youtube.com"]),
+            ("github", ["github", "github.com"]),
+            ("wikipedia", ["wikipedia", "wikipedia.org"]),
+            ("amazon", ["amazon", "amazon.com"]),
+            ("reddit", ["reddit", "reddit.com"]),
+            ("stack overflow", ["stack overflow", "stackoverflow.com"])
+        ]
+        if let title = windowTitle?.lowercased(), !title.isEmpty {
+            for entry in siteSignals where entry.tokens.contains(where: { title.contains($0) }) {
+                return entry.site
+            }
+        }
+        if let last = recentContext.last?.lowercased() {
+            for entry in siteSignals where entry.tokens.contains(where: { last.contains($0) }) {
+                return entry.site
+            }
+        }
+        return nil
+    }
+
     static func parse(_ raw: String,
                       preferredBrowser: String = "chrome",
+                      activeSearchSite: String? = nil,
                       hasInstalledApp: (String) -> Bool = { AgentExecutor.findInstalledApp(named: $0) != nil }) -> AgentStep? {
         var text = deduplicateRepeatedSentence(raw).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.count <= 300, !text.contains(where: \.isNewline) else { return nil }
@@ -1693,19 +1739,25 @@ enum AgentFastPath {
             return AgentStep(thought: "Opening \(canonical) folder in Finder", action: .openFolder(name: canonical))
         }
 
-        // 1. "open <site> and search [for] <query>" / "go to <site> and search [for] <query>"
+        // 1. "open <site> [again] and search [for] <query> [inside <site>]" / "search [for] <query> on/in/inside <site>"
         for entry in searchTemplates {
             for site in entry.names {
+                let escSite = NSRegularExpression.escapedPattern(for: site)
                 let patterns = [
-                    #"^(?:please\s+)?(?:open|go to|launch)\s+\#(site)(?:\.com)?(?:\s+website)?\s+(?:and\s+|then\s+)?(?:search|look up|find)(?:\s+for)?\s+(.+)$"#,
-                    #"^(?:please\s+)?(?:search|look up|find)\s+(?:on\s+|in\s+)?\#(site)(?:\.com)?(?:\s+for)?\s+(.+)$"#,
-                    #"^(?:please\s+)?(?:search|look up|find)(?:\s+for)?\s+(.+?)\s+(?:on|in)\s+\#(site)(?:\.com)?$"#
+                    #"^(?:please\s+)?(?:open|go to|launch)\s+(?:the\s+)?\#(escSite)(?:\.com)?(?:\s+(?:website|site|again|back|now))*\s+(?:and\s+|then\s+)?(?:search|look up|find)(?:\s+for)?\s+(.+)$"#,
+                    #"^(?:please\s+)?(?:search|look up|find)\s+(?:(?:on|in|inside)\s+)?\#(escSite)(?:\.com)?(?:\s+for)?\s+(.+)$"#,
+                    #"^(?:please\s+)?(?:search|look up|find)(?:\s+for)?\s+(.+?)\s+(?:on|in|inside)\s+(?:the\s+)?\#(escSite)(?:\.com)?(?:\s+(?:again|now))?$"#
                 ]
                 for pattern in patterns {
                     if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
                        let match = regex.firstMatch(in: cleaned, range: NSRange(cleaned.startIndex..., in: cleaned)),
                        let qRange = Range(match.range(at: 1), in: cleaned) {
-                        let query = String(cleaned[qRange]).trimmingCharacters(in: CharacterSet(charactersIn: " \"'“”"))
+                        var query = String(cleaned[qRange]).trimmingCharacters(in: CharacterSet(charactersIn: " \"'“”"))
+                        // Strip redundant trailing "inside/in/on <site>" (e.g. "Open YouTube again and search for X inside YouTube")
+                        if let trail = query.range(of: #"(?i)\s+(?:on|in|inside)\s+(?:the\s+)?\#(escSite)(?:\.com)?$"#, options: .regularExpression) {
+                            query.removeSubrange(trail)
+                            query = query.trimmingCharacters(in: CharacterSet(charactersIn: " \"'“”"))
+                        }
                         if !query.isEmpty, let url = searchURL(template: entry.template, query: query) {
                             return AgentStep(thought: "Searching \(entry.display) for “\(query)”",
                                              action: .openURL(url: url, browser: browser))
@@ -1715,18 +1767,36 @@ enum AgentFastPath {
             }
         }
 
-        // 2. Generic "search [for] <query>" or "google <query>"
-        let genericSearchPatterns = [
-            #"^(?:please\s+)?(?:open\s+chrome\s+(?:and\s+|then\s+)?)?(?:search|look up)(?:\s+for)?\s+(.+)$"#,
-            #"^(?:please\s+)?google\s+(.+)$"#
+        // 2. Generic "search [for] <query>" (respecting active searchable site like YouTube) or "google <query>"
+        let explicitGooglePatterns = [
+            #"^(?:please\s+)?google\s+(.+)$"#,
+            #"^(?:please\s+)?open\s+chrome\s+(?:and\s+|then\s+)?(?:search|look up)(?:\s+for)?\s+(.+)$"#
         ]
-        for pattern in genericSearchPatterns {
+        for pattern in explicitGooglePatterns {
             if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
                let match = regex.firstMatch(in: cleaned, range: NSRange(cleaned.startIndex..., in: cleaned)),
                let qRange = Range(match.range(at: 1), in: cleaned) {
                 let query = String(cleaned[qRange]).trimmingCharacters(in: CharacterSet(charactersIn: " \"'“”"))
                 if !query.isEmpty, !query.lowercased().contains(" and "),
                    let url = searchURL(template: "https://www.google.com/search?q=%@", query: query) {
+                    return AgentStep(thought: "Searching Google for “\(query)”",
+                                     action: .openURL(url: url, browser: browser))
+                }
+            }
+        }
+        let genericSearchPattern = #"^(?:please\s+)?(?:search|look up)(?:\s+for)?\s+(.+)$"#
+        if let regex = try? NSRegularExpression(pattern: genericSearchPattern, options: .caseInsensitive),
+           let match = regex.firstMatch(in: cleaned, range: NSRange(cleaned.startIndex..., in: cleaned)),
+           let qRange = Range(match.range(at: 1), in: cleaned) {
+            let query = String(cleaned[qRange]).trimmingCharacters(in: CharacterSet(charactersIn: " \"'“”"))
+            if !query.isEmpty, !query.lowercased().contains(" and ") {
+                if let activeSite = activeSearchSite?.lowercased(),
+                   let entry = searchTemplates.first(where: { $0.names.contains(activeSite) }),
+                   let url = searchURL(template: entry.template, query: query) {
+                    return AgentStep(thought: "Searching \(entry.display) for “\(query)”",
+                                     action: .openURL(url: url, browser: browser))
+                }
+                if let url = searchURL(template: "https://www.google.com/search?q=%@", query: query) {
                     return AgentStep(thought: "Searching Google for “\(query)”",
                                      action: .openURL(url: url, browser: browser))
                 }

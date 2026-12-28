@@ -2317,6 +2317,46 @@ extension VoiceSessionTests {
         XCTAssertEqual(firstEvidence.labels.count, secondEvidence.labels.count)
         session.end()
     }
+
+    func testVoicePipelineLogFailureRegressions() async throws {
+        // 1. Active browser detection preserves Safari instead of hijacking to Chrome.
+        XCTAssertEqual(AgentFastPath.activeBrowserName(frontApp: "Safari"), "safari")
+        XCTAssertEqual(AgentFastPath.activeBrowserName(frontApp: "Anees", visibleApp: "Safari"), "safari")
+        let ytInSafari = try XCTUnwrap(AgentFastPath.parse("Go to YouTube.", preferredBrowser: "safari"))
+        if case .openURL(let url, let browser) = ytInSafari.action {
+            XCTAssertEqual(url.host, "www.youtube.com")
+            XCTAssertEqual(browser, "safari")
+        } else {
+            XCTFail("Expected openURL in Safari, got \(ytInSafari.action)")
+        }
+
+        // 2. Active site search keeps "Search for Amredyeb." inside YouTube instead of hijacking to Google.
+        let activeYT = AgentFastPath.activeSearchSite(windowTitle: "YouTube", frontApp: "Safari")
+        XCTAssertEqual(activeYT, "youtube")
+        let searchOnYT = try XCTUnwrap(AgentFastPath.parse("Search for Amredyeb.", preferredBrowser: "safari", activeSearchSite: activeYT))
+        if case .openURL(let url, let browser) = searchOnYT.action {
+            XCTAssertEqual(url.host, "www.youtube.com")
+            XCTAssertEqual(url.absoluteString, "https://www.youtube.com/results?search_query=Amredyeb")
+            XCTAssertEqual(browser, "safari")
+        } else {
+            XCTFail("Expected YouTube search URL, got \(searchOnYT.action)")
+        }
+        // Explicit "Google ..." still searches Google even when YouTube is active.
+        let explicitGoogle = try XCTUnwrap(AgentFastPath.parse("Google Amredyeb", preferredBrowser: "safari", activeSearchSite: activeYT))
+        if case .openURL(let url, _) = explicitGoogle.action {
+            XCTAssertEqual(url.host, "www.google.com")
+        } else {
+            XCTFail("Expected Google search URL")
+        }
+
+        // 3. Compound YouTube search with "again" and trailing "inside YouTube" hits fast_path cleanly.
+        let ytCompound = try XCTUnwrap(AgentFastPath.parse("Open YouTube again and search for Amrit Yab inside YouTube.", preferredBrowser: "chrome"))
+        if case .openURL(let url, _) = ytCompound.action {
+            XCTAssertEqual(url.absoluteString, "https://www.youtube.com/results?search_query=Amrit%20Yab")
+        } else {
+            XCTFail("Expected YouTube search URL, got \(ytCompound.action)")
+        }
+
 }
 #endif
 

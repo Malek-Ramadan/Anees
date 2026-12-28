@@ -856,9 +856,24 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
             var history = initialHistory
             do {
                 let fastSpan = VoiceTelemetry.shared.begin("fast_path.parse", turnId: metrics.turnId)
+                let initialFrontApp = NSWorkspace.shared.frontmostApplication?.localizedName
+                let initialVisibleApp = AgentExecutor.visibleApp()?.localizedName
+                let effectiveBrowser = settings.explicitPreferredBrowser
+                    ?? AgentFastPath.activeBrowserName(frontApp: initialFrontApp, visibleApp: initialVisibleApp)
+                    ?? settings.preferredBrowser
+                let activeBrowserSite: String? = {
+                    guard AgentFastPath.activeBrowserName(frontApp: initialFrontApp, visibleApp: initialVisibleApp) != nil else { return nil }
+                    let winTitle = AgentExecutor.frontWindowTitle()
+                    return AgentFastPath.activeSearchSite(windowTitle: winTitle,
+                                                          frontApp: initialFrontApp,
+                                                          visibleApp: initialVisibleApp,
+                                                          recentContext: self.recentAgentContext)
+                }()
                 var instantPlan: [AgentStep] = []
                 if initialHistory.isEmpty,
-                   let fastStep = AgentFastPath.parse(effectiveGoal, preferredBrowser: settings.preferredBrowser) {
+                   let fastStep = AgentFastPath.parse(effectiveGoal,
+                                                      preferredBrowser: effectiveBrowser,
+                                                      activeSearchSite: activeBrowserSite) {
                     instantPlan = [fastStep]
                     VoiceTelemetry.shared.end(fastSpan, status: "hit", meta: ["action": fastStep.action.kindName])
                     metrics.route = "fast_path"
