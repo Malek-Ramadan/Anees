@@ -34,6 +34,11 @@ struct DiagramShape: Equatable {
     let rotation: Int
 }
 
+struct FolderCategoryPlan: Equatable {
+    let name: String
+    let files: [String]
+}
+
 /// Generates a clean, color-coded editable draw.io diagram or vector scene as
 /// `.drawio` XML (for the offline draw.io app) or a compressed `app.diagrams.net/#R...` URL.
 enum DrawIOBuilder {
@@ -464,6 +469,7 @@ enum AgentAction: Equatable {
     case openURL(url: URL, browser: String?)
     case openApp(name: String)
     case openFolder(name: String)
+    case organizeFolder(folder: String, categories: [FolderCategoryPlan])
     case windowAction(operation: String, app: String?)
     case drawDiagram(title: String, nodes: [DiagramNode], edges: [DiagramEdge], browser: String?)
     case drawShapes(title: String, shapes: [DiagramShape], edges: [DiagramEdge], target: String?)
@@ -496,6 +502,8 @@ enum AgentAction: Equatable {
             return "Open \(host)"
         case .openApp(let name): return "Open \(name)"
         case .openFolder(let name): return "Open \(name) folder"
+        case .organizeFolder(let folder, let categories):
+            return "Organize \(folder) into \(categories.count) category folders"
         case .windowAction(let op, let app):
             let verb = op == "close_window" ? "Close window" : op.capitalized
             if let app, !app.isEmpty { return "\(verb) \(app)" }
@@ -576,6 +584,7 @@ enum AgentAction: Equatable {
         case .openURL: return "open_url"
         case .openApp: return "open_app"
         case .openFolder: return "open_folder"
+        case .organizeFolder: return "organize_folder"
         case .windowAction(let op, _): return op
         case .drawDiagram: return "draw_diagram"
         case .drawShapes: return "draw_shapes"
@@ -1039,6 +1048,35 @@ struct AgentStep: Equatable {
                 .trimmingCharacters(in: .whitespacesAndNewlines),
                   let canonical = AgentExecutor.canonicalFolderName(raw) else { return nil }
             action = .openFolder(name: canonical)
+        case "organize_folder", "categorize_folder", "categorize_files", "create_category_folders":
+            let rawFolder = (object["folder"] as? String ?? object["directory"] as? String ?? object["target"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? "Desktop"
+            let folderName = AgentExecutor.canonicalFolderName(rawFolder) ?? (rawFolder.isEmpty ? "Desktop" : String(rawFolder.prefix(64)))
+            let rawCategories = (object["categories"] as? [[String: Any]])
+                ?? (object["folders"] as? [[String: Any]])
+                ?? (object["groups"] as? [[String: Any]])
+                ?? []
+            var categories: [FolderCategoryPlan] = []
+            var seenNames = Set<String>()
+            var totalFiles = 0
+            for item in rawCategories.prefix(24) {
+                guard let rawName = (item["name"] as? String ?? item["folder"] as? String ?? item["category"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                      let safeName = AgentExecutor.sanitizeCategoryFolderName(rawName),
+                      seenNames.insert(safeName.lowercased()).inserted else { continue }
+                let rawFiles = (item["files"] as? [Any]) ?? (item["items"] as? [Any]) ?? []
+                var safeFiles: [String] = []
+                for f in rawFiles {
+                    guard totalFiles < 200,
+                          let fname = (f as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          AgentExecutor.isSafeDirectFileName(fname) else { continue }
+                    safeFiles.append(fname)
+                    totalFiles += 1
+                }
+                categories.append(FolderCategoryPlan(name: safeName, files: safeFiles))
+            }
+            guard !categories.isEmpty else { return nil }
+            action = .organizeFolder(folder: folderName, categories: categories)
         case "minimize", "minimize_window":
             let app = (object["app"] as? String ?? object["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             if let app, !app.isEmpty, AgentStep.blockedAppNames.contains(app.lowercased()) { return nil }
@@ -3200,6 +3238,21 @@ enum AgentPromptBuilder {
         return false
     }
 
+    static func isFolderOrganizeGoal(_ goal: String, frontApp: String = "", visibleApp: String? = nil) -> Bool {
+        let lower = goal.lowercased()
+        if wantsManualMouseControl(lower) { return false }
+        let finderActive = [frontApp, visibleApp ?? ""].contains { $0.lowercased().contains("finder") }
+        let mentionsFolderPlace = lower.range(of: #"\b(?:finder|desktop|downloads|documents|pictures|movies|music|files?)\b"#, options: .regularExpression) != nil
+        guard finderActive || mentionsFolderPlace else { return false }
+        let hasStrongCategorizeVerb = lower.range(of: #"\b(?:categorize|categorise|organize|organise|classify)\b"#, options: .regularExpression) != nil ||
+            ["صنف", "نظم"].contains { goal.contains($0) }
+        let hasOrganizeVerb = hasStrongCategorizeVerb ||
+            lower.range(of: #"\b(?:group|sort|order|arrange|tidy|clean\s+up)\b"#, options: .regularExpression) != nil ||
+            ["رتب", "قسم"].contains { goal.contains($0) }
+        let wantsFolders = lower.range(of: #"\b(?:folders?|director(?:y|ies)|categor(?:y|ies)|subfolders?)\b"#, options: .regularExpression) != nil ||
+            ["مجلد", "فولدر", "تصنيف", "فئة"].contains { goal.contains($0) }
+        return (hasOrganizeVerb && wantsFolders) || (hasStrongCategorizeVerb && mentionsFolderPlace)
+    }
 
     /// True only when the user asks for custom semantic grouping (e.g. by project, client, topic,
     /// or specific custom folder names) rather than standard file-type categorization.
@@ -3224,7 +3277,8 @@ enum AgentPromptBuilder {
     static func prompt(goal: String, frontApp: String, visibleApp: String? = nil, openApps: [String] = [],
                        recentContext: [String] = [], customInstructions: String = "",
                        step: Int, maxSteps: Int, history: [String],
-                       preferOfflineDrawIO: Bool = false) -> String {
+                       preferOfflineDrawIO: Bool = false,
+                       folderContext: (name: String, files: [String])? = nil) -> String {
         var lines = ["Goal: \(goal)"]
         let trimmedInstructions = customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedInstructions.isEmpty {
@@ -3268,6 +3322,20 @@ enum AgentPromptBuilder {
                 {"action":"draw_diagram","app":"\(targetApp)","title":"WhatsApp Architecture","nodes":[{"id":"c","label":"Mobile & Web Clients","tier":0,"kind":"client"},{"id":"gw","label":"Chat Gateway","tier":1,"kind":"gateway"},{"id":"msg","label":"Messaging Service","tier":2,"kind":"service"},{"id":"media","label":"Media Service","tier":2,"kind":"service"},{"id":"db","label":"Message DB","tier":3,"kind":"database"}],"edges":[{"from":"c","to":"gw","label":"WebSocket"},{"from":"gw","to":"msg","label":"Route"},{"from":"gw","to":"media","label":"Upload"},{"from":"msg","to":"db","label":"Store"}]}
                 For shapes/scenes/drawings (e.g. pyramids, houses, geometry), use shapes (kind: triangle|pyramid|rectangle|ellipse|diamond|hexagon|star|cloud|cylinder|line|text; x:0..950, y:0..700, width, height, optional fill/stroke hex):
                 {"action":"draw_diagram","app":"\(targetApp)","title":"Pyramids","shapes":[{"id":"p1","kind":"pyramid","label":"Great Pyramid","x":140,"y":220,"width":260,"height":240,"fill":"#ffe6cc","stroke":"#d79b00"},{"id":"sun","kind":"ellipse","label":"Sun","x":680,"y":60,"width":90,"height":90,"fill":"#fff2cc","stroke":"#d6b656"}]}
+                Output ONLY valid JSON starting with {.
+                """)
+            return lines.joined(separator: "\n")
+        }
+        if let folderContext, noRealStepYet {
+            let fileList = folderContext.files.isEmpty
+                ? "(folder is currently empty)"
+                : folderContext.files.prefix(80).joined(separator: ", ")
+            lines.append("""
+                Active folder: \(folderContext.name)
+                Files: \(fileList)
+                Return ONLY ONE organize_folder JSON object (start with { and end with }) to create meaningful category folders (like Images, Documents, Videos, Archives, Code, Spreadsheets, PDFs, Audio, Other) and move matching files into them in one step. Do NOT output click, type_text, or wait.
+                Only include exact filenames from the Files list above; omit empty categories unless there are no files.
+                {"action":"organize_folder","folder":"\(folderContext.name)","categories":[{"name":"Images","files":["photo.png"]},{"name":"Documents","files":["notes.pdf"]}]}
                 Output ONLY valid JSON starting with {.
                 """)
             return lines.joined(separator: "\n")
@@ -3328,6 +3396,8 @@ enum AgentExecutor {
             return "Opened \(name)."
         case .openFolder(let name):
             return try openFolder(named: name)
+        case .organizeFolder(let folder, let categories):
+            return try organizeFolder(named: folder, categories: categories)
         case .windowAction(let operation, let appName):
             return try await performWindowAction(operation: operation, appName: appName, display: display)
         case .drawDiagram(let title, let nodes, let edges, let browser):
@@ -4111,18 +4181,8 @@ enum AgentExecutor {
     }
 
     private static func openFolder(named canonical: String) throws -> String {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let url: URL
-        switch canonical {
-        case "Desktop": url = home.appendingPathComponent("Desktop", isDirectory: true)
-        case "Downloads": url = home.appendingPathComponent("Downloads", isDirectory: true)
-        case "Documents": url = home.appendingPathComponent("Documents", isDirectory: true)
-        case "Applications": url = URL(fileURLWithPath: "/Applications", isDirectory: true)
-        case "Pictures": url = home.appendingPathComponent("Pictures", isDirectory: true)
-        case "Movies": url = home.appendingPathComponent("Movies", isDirectory: true)
-        case "Music": url = home.appendingPathComponent("Music", isDirectory: true)
-        case "Home": url = home
-        default: throw AgentIssue("Unsupported folder “\(canonical)”.")
+        guard let url = safeStandardFolderURL(named: canonical) else {
+            throw AgentIssue("Unsupported folder “\(canonical)”.")
         }
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw AgentIssue("The \(canonical) folder was not found.")
@@ -4131,6 +4191,308 @@ enum AgentExecutor {
             throw AgentIssue("Couldn’t open the \(canonical) folder in Finder.")
         }
         return "Opened \(canonical) folder in Finder."
+    }
+
+    nonisolated static func safeStandardFolderURL(named canonical: String) -> URL? {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        switch canonical {
+        case "Desktop": return home.appendingPathComponent("Desktop", isDirectory: true)
+        case "Downloads": return home.appendingPathComponent("Downloads", isDirectory: true)
+        case "Documents": return home.appendingPathComponent("Documents", isDirectory: true)
+        case "Applications": return URL(fileURLWithPath: "/Applications", isDirectory: true)
+        case "Pictures": return home.appendingPathComponent("Pictures", isDirectory: true)
+        case "Movies": return home.appendingPathComponent("Movies", isDirectory: true)
+        case "Music": return home.appendingPathComponent("Music", isDirectory: true)
+        case "Home": return home
+        default: return nil
+        }
+    }
+
+    nonisolated static func sanitizeCategoryFolderName(_ raw: String) -> String? {
+        var name = raw.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r\"'“”"))
+        name = name.replacingOccurrences(of: #"[/\\:]+"#, with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: " ."))
+        guard !name.isEmpty, name.count <= 64,
+              !name.hasPrefix("."), !name.contains(".."),
+              name.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+        return name
+    }
+
+    nonisolated static func isSafeDirectFileName(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 255,
+              !trimmed.hasPrefix("."), !trimmed.contains("/"), !trimmed.contains("\\"),
+              !trimmed.contains(".."),
+              !trimmed.lowercased().hasSuffix(".app"),
+              trimmed.rangeOfCharacter(from: .controlCharacters) == nil else { return false }
+        return true
+    }
+
+    /// Reads the active non-Anees app's focused/main window title via read-only Accessibility.
+    static func frontWindowTitle() -> String? {
+        guard AXIsProcessTrusted() else { return nil }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let targetApp: NSRunningApplication?
+        if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ownPID {
+            targetApp = front
+        } else {
+            targetApp = visibleApp()
+        }
+        guard let app = targetApp, !app.isTerminated else { return nil }
+        let appEl = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(appEl, 0.08)
+        func axStr(_ el: AXUIElement, _ attr: String) -> String? {
+            var ref: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(el, attr as CFString, &ref) == .success,
+                  let s = ref as? String, !s.isEmpty else { return nil }
+            return s
+        }
+        func axEl(_ el: AXUIElement, _ attr: String) -> AXUIElement? {
+            var ref: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(el, attr as CFString, &ref) == .success,
+                  let val = ref, CFGetTypeID(val) == AXUIElementGetTypeID() else { return nil }
+            return (val as! AXUIElement)
+        }
+        if let win = axEl(appEl, kAXFocusedWindowAttribute) ?? axEl(appEl, kAXMainWindowAttribute),
+           let title = axStr(win, kAXTitleAttribute) {
+            return title
+        }
+        return nil
+    }
+
+    /// Returns true only for safe user-owned directories inside ~/Desktop, ~/Downloads,
+    /// ~/Documents, ~/Pictures, ~/Movies, or ~/Music (never /, /System, /Applications, or hidden paths).
+    nonisolated static func isAllowedOrganizeDirectory(_ url: URL) -> Bool {
+        let resolved = url.standardizedFileURL.resolvingSymlinksInPath().path
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.resolvingSymlinksInPath().path
+        let allowedRoots = ["Desktop", "Downloads", "Documents", "Pictures", "Movies", "Music"].map {
+            home + "/" + $0
+        }
+        return allowedRoots.contains { root in
+            resolved == root || resolved.hasPrefix(root + "/")
+        }
+    }
+
+    nonisolated static func normalizeFilenameForMatch(_ name: String) -> String {
+        var out = ""
+        out.reserveCapacity(name.count)
+        var lastWasSpace = false
+        for scalar in name.precomposedStringWithCanonicalMapping.unicodeScalars {
+            let v = scalar.value
+            let isSpace = CharacterSet.whitespacesAndNewlines.contains(scalar) ||
+                v == 0x00A0 || v == 0x202F || v == 0x2007 || (v >= 0x2000 && v <= 0x200B)
+            if isSpace {
+                if !lastWasSpace {
+                    out.append(" ")
+                    lastWasSpace = true
+                }
+            } else {
+                out.unicodeScalars.append(scalar)
+                lastWasSpace = false
+            }
+        }
+        return out.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    struct OrganizableEntry: Equatable, Sendable {
+        let url: URL
+        let name: String
+        let isShortcut: Bool
+    }
+
+    /// Resolves the active Finder window folder (without inspecting destination names in the goal).
+    static func resolveActiveFinderFolder() -> (name: String, url: URL)? {
+        if let title = frontWindowTitle(), let canonical = canonicalFolderName(title),
+           let url = safeStandardFolderURL(named: canonical),
+           isAllowedOrganizeDirectory(url),
+           FileManager.default.fileExists(atPath: url.path) {
+            return (canonical, url)
+        }
+        if let script = NSAppleScript(source: "tell application \"Finder\" to if (count of windows) > 0 then return POSIX path of (target of front Finder window as alias)"),
+           let descriptor = script.executeAndReturnError(nil).stringValue, !descriptor.isEmpty {
+            let url = URL(fileURLWithPath: descriptor, isDirectory: true)
+            if isAllowedOrganizeDirectory(url), FileManager.default.fileExists(atPath: url.path) {
+                return (url.lastPathComponent, url)
+            }
+        }
+        if let desktop = safeStandardFolderURL(named: "Desktop"), FileManager.default.fileExists(atPath: desktop.path) {
+            return ("Desktop", desktop)
+        }
+        return nil
+    }
+
+    /// Resolves the target user folder to organize (explicitly named in goal, or active Finder window).
+    static func resolveOrganizableFolder(goal: String) -> (name: String, url: URL)? {
+        let lower = goal.lowercased()
+        let namedCandidates: [(String, String)] = [
+            ("desktop", "Desktop"), ("downloads", "Downloads"), ("documents", "Documents"),
+            ("pictures", "Pictures"), ("movies", "Movies"), ("music", "Music")
+        ]
+        for (kw, canonical) in namedCandidates {
+            if lower.range(of: #"\b\#(kw)\b"#, options: .regularExpression) != nil,
+               let url = safeStandardFolderURL(named: canonical),
+               FileManager.default.fileExists(atPath: url.path) {
+                return (canonical, url)
+            }
+        }
+        return resolveActiveFinderFolder()
+    }
+
+    /// Pure testable enumerator for direct, non-hidden organizable entries (regular files plus Finder
+    /// aliases/symlinks, excluding folders, hidden files, and `.app` bundles) in an explicit directory.
+    nonisolated static func listOrganizableEntriesInDirectory(_ folderURL: URL, limit: Int = 200) -> [OrganizableEntry] {
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isPackageKey, .isSymbolicLinkKey, .isAliasFileKey, .isHiddenKey]
+        guard let items = try? fm.contentsOfDirectory(
+            at: folderURL,
+            includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+        var entries: [OrganizableEntry] = []
+        for item in items {
+            let name = item.lastPathComponent
+            guard isSafeDirectFileName(name) else { continue }
+            guard let vals = try? item.resourceValues(forKeys: Set(keys)) else { continue }
+            if vals.isHidden == true { continue }
+            let isShortcut = (vals.isSymbolicLink == true || vals.isAliasFile == true)
+            if isShortcut {
+                entries.append(OrganizableEntry(url: item, name: name, isShortcut: true))
+                continue
+            }
+            if vals.isPackage == true || vals.isDirectory == true { continue }
+            if vals.isRegularFile == true {
+                entries.append(OrganizableEntry(url: item, name: name, isShortcut: false))
+            }
+        }
+        return Array(entries.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }.prefix(limit))
+    }
+
+    /// Lists direct, non-hidden organizable entries inside a validated safe user directory.
+    nonisolated static func listOrganizableEntries(in folderURL: URL, limit: Int = 200) -> [OrganizableEntry] {
+        guard isAllowedOrganizeDirectory(folderURL) else { return [] }
+        return listOrganizableEntriesInDirectory(folderURL, limit: limit)
+    }
+
+    /// Lists direct, non-hidden organizable filenames inside a safe user directory for categorization.
+    nonisolated static func listOrganizableFiles(in folderURL: URL, limit: Int = 80) -> [String] {
+        listOrganizableEntries(in: folderURL, limit: limit).map(\.name)
+    }
+
+    /// Creates category subfolders and non-destructively moves matching direct files into them.
+    /// Never deletes files, never overwrites existing destinations, and never escapes the target directory.
+    static func organizeFolder(named folder: String, categories: [FolderCategoryPlan], explicitURL: URL? = nil) throws -> String {
+        let folderURL: URL
+        if let explicitURL {
+            folderURL = explicitURL
+        } else if let canonical = canonicalFolderName(folder), let std = safeStandardFolderURL(named: canonical) {
+            folderURL = std
+        } else if let resolved = resolveOrganizableFolder(goal: folder) {
+            folderURL = resolved.url
+        } else {
+            throw AgentIssue("Folder “\(folder)” is not an allowed user folder.")
+        }
+        guard isAllowedOrganizeDirectory(folderURL) else {
+            throw AgentIssue("Organizing “\(folderURL.lastPathComponent)” is restricted to user folders (Desktop, Downloads, Documents, Pictures, Movies, Music).")
+        }
+        return try organizeDirectory(at: folderURL, displayName: folderURL.lastPathComponent, categories: categories)
+    }
+
+    /// Pure testable directory organizer operating on an explicit validated directory URL.
+    /// Matches filenames across Unicode whitespace (e.g. macOS U+202F before AM/PM) and NFD/NFC forms,
+    /// moves both regular files and Finder alias/symlink shortcuts, reuses existing subfolders case-insensitively,
+    /// and never creates empty category folders.
+    nonisolated static func organizeDirectory(at folderURL: URL, displayName: String, categories: [FolderCategoryPlan]) throws -> String {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: folderURL.path, isDirectory: &isDir), isDir.boolValue else {
+            throw AgentIssue("The \(displayName) folder was not found.")
+        }
+        let entries = listOrganizableEntriesInDirectory(folderURL, limit: 1000)
+        var exactByName: [String: OrganizableEntry] = [:]
+        var normalizedByName: [String: OrganizableEntry] = [:]
+        for entry in entries {
+            exactByName[entry.name] = entry
+            let norm = normalizeFilenameForMatch(entry.name)
+            if normalizedByName[norm] == nil {
+                normalizedByName[norm] = entry
+            }
+        }
+        var existingSubdirsByLower: [String: String] = [:]
+        if let rawItems = try? fm.contentsOfDirectory(at: folderURL, includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey], options: [.skipsHiddenFiles]) {
+            for item in rawItems {
+                if let vals = try? item.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey]),
+                   vals.isDirectory == true, vals.isPackage != true {
+                    existingSubdirsByLower[item.lastPathComponent.lowercased()] = item.lastPathComponent
+                }
+            }
+        }
+
+        var usedFolders: [String] = []
+        var usedFolderSet = Set<String>()
+        var movedCount = 0
+        var skippedCount = 0
+        var movedActualNames = Set<String>()
+        let baseResolved = folderURL.standardizedFileURL.resolvingSymlinksInPath().path
+
+        for plan in categories {
+            guard let safeName = sanitizeCategoryFolderName(plan.name) else { continue }
+            var matchedEntries: [OrganizableEntry] = []
+            var seenInPlan = Set<String>()
+            for rawFile in plan.files {
+                guard isSafeDirectFileName(rawFile) else { continue }
+                let resolved = exactByName[rawFile] ?? normalizedByName[normalizeFilenameForMatch(rawFile)]
+                guard let entry = resolved,
+                      !movedActualNames.contains(entry.name),
+                      !seenInPlan.contains(entry.name) else { continue }
+                seenInPlan.insert(entry.name)
+                matchedEntries.append(entry)
+            }
+            // Never create empty folders when no matching files actually exist on disk.
+            guard !matchedEntries.isEmpty else { continue }
+
+            let targetFolderName = existingSubdirsByLower[safeName.lowercased()] ?? safeName
+            let destDir = folderURL.appendingPathComponent(targetFolderName, isDirectory: true)
+            let destDirResolved = destDir.standardizedFileURL.path
+            guard destDirResolved.hasPrefix(baseResolved + "/") else { continue }
+
+            var existingIsDir: ObjCBool = false
+            if fm.fileExists(atPath: destDir.path, isDirectory: &existingIsDir) {
+                guard existingIsDir.boolValue else { continue }
+            } else {
+                try fm.createDirectory(at: destDir, withIntermediateDirectories: false)
+                existingSubdirsByLower[targetFolderName.lowercased()] = targetFolderName
+            }
+
+            var movedIntoThisFolder = 0
+            for entry in matchedEntries {
+                let dstURL = destDir.appendingPathComponent(entry.name, isDirectory: false)
+                if fm.fileExists(atPath: dstURL.path) {
+                    skippedCount += 1
+                    continue
+                }
+                try fm.moveItem(at: entry.url, to: dstURL)
+                movedActualNames.insert(entry.name)
+                movedCount += 1
+                movedIntoThisFolder += 1
+            }
+            if movedIntoThisFolder > 0 && !usedFolderSet.contains(targetFolderName) {
+                usedFolderSet.insert(targetFolderName)
+                usedFolders.append(targetFolderName)
+            }
+        }
+
+        let folderPreview = usedFolders.prefix(5).joined(separator: ", ")
+        if movedCount > 0 {
+            let skipNote = skippedCount > 0 ? " (\(skippedCount) skipped to avoid overwriting)" : ""
+            if usedFolders.count == 1, let onlyFolder = usedFolders.first {
+                return "Moved \(movedCount) file\(movedCount == 1 ? "" : "s") into \(onlyFolder) in \(displayName)\(skipNote)."
+            }
+            return "Organized \(movedCount) file\(movedCount == 1 ? "" : "s") in \(displayName) into \(usedFolders.count) folders (\(folderPreview))\(skipNote)."
+        }
+        if skippedCount > 0 {
+            return "Skipped \(skippedCount) file\(skippedCount == 1 ? "" : "s") in \(displayName) to avoid overwriting existing copies."
+        }
+        return "No matching files were found to organize in \(displayName)."
     }
 
     private static func findRunningApp(named rawName: String?) -> NSRunningApplication? {
@@ -4238,6 +4600,351 @@ enum AgentExecutor {
             return operation == "minimize" ? "Minimized \(displayName)." : "Closed \(displayName) window."
         }
         throw AgentIssue("Couldn’t \(operation) \(displayName). Ensure Accessibility permission is enabled.")
+    }
+}
+
+/// Deterministic zero-latency file-type categorizer for Finder folders.
+/// Classifies regular files by extension and Finder aliases/symlinks as `Shortcuts`,
+/// omitting empty categories so no empty folders are ever created.
+enum FolderOrganizer {
+    private static let categoryOrder = [
+        "Images", "Videos", "Documents", "Spreadsheets",
+        "Audio", "Archives", "Code", "Shortcuts", "Other"
+    ]
+
+    private static let imageExts: Set<String> = [
+        "png", "jpg", "jpeg", "heic", "heif", "webp", "gif", "bmp", "tiff", "tif",
+        "svg", "ico", "psd", "raw", "cr2", "nef", "arw", "dng", "avif"
+    ]
+    private static let videoExts: Set<String> = [
+        "mov", "mp4", "m4v", "mkv", "avi", "webm", "wmv", "flv", "mpeg", "mpg", "3gp"
+    ]
+    private static let documentExts: Set<String> = [
+        "pdf", "doc", "docx", "txt", "md", "rtf", "pages", "odt",
+        "ppt", "pptx", "key", "odp", "epub", "tex"
+    ]
+    private static let spreadsheetExts: Set<String> = [
+        "xls", "xlsx", "csv", "tsv", "numbers", "ods"
+    ]
+    private static let audioExts: Set<String> = [
+        "mp3", "wav", "m4a", "aac", "flac", "ogg", "aiff", "aif", "opus", "wma"
+    ]
+    private static let archiveExts: Set<String> = [
+        "zip", "tar", "gz", "tgz", "bz2", "xz", "rar", "7z", "dmg", "pkg", "iso"
+    ]
+    private static let codeExts: Set<String> = [
+        "swift", "py", "js", "ts", "tsx", "jsx", "html", "htm", "css", "scss",
+        "json", "xml", "yaml", "yml", "toml", "sh", "zsh", "bash",
+        "c", "cpp", "cc", "h", "hpp", "mm", "m", "java", "kt", "go", "rs",
+        "sql", "rb", "php", "ipynb"
+    ]
+
+    nonisolated static func categoryName(for entry: AgentExecutor.OrganizableEntry) -> String {
+        if entry.isShortcut { return "Shortcuts" }
+        let ext = entry.url.pathExtension.lowercased()
+        if imageExts.contains(ext) { return "Images" }
+        if videoExts.contains(ext) { return "Videos" }
+        if documentExts.contains(ext) { return "Documents" }
+        if spreadsheetExts.contains(ext) { return "Spreadsheets" }
+        if audioExts.contains(ext) { return "Audio" }
+        if archiveExts.contains(ext) { return "Archives" }
+        if codeExts.contains(ext) { return "Code" }
+        return "Other"
+    }
+
+    nonisolated static func buildCategoryPlan(entries: [AgentExecutor.OrganizableEntry]) -> [FolderCategoryPlan] {
+        var buckets: [String: [String]] = [:]
+        for entry in entries {
+            let cat = categoryName(for: entry)
+            buckets[cat, default: []].append(entry.name)
+        }
+        return categoryOrder.compactMap { cat in
+            guard let files = buckets[cat], !files.isEmpty else { return nil }
+            return FolderCategoryPlan(name: cat, files: files)
+        }
+    }
+
+    /// Pure testable planner for any explicit directory URL.
+    nonisolated static func buildCategoryPlanInDirectory(_ folderURL: URL, limit: Int = 500) -> [FolderCategoryPlan] {
+        let entries = AgentExecutor.listOrganizableEntriesInDirectory(folderURL, limit: limit)
+        return buildCategoryPlan(entries: entries)
+    }
+
+    /// Safe planner restricted to allowed user folders (Desktop, Downloads, Documents, etc.).
+    nonisolated static func buildCategoryPlan(in folderURL: URL, limit: Int = 500) -> [FolderCategoryPlan] {
+        let entries = AgentExecutor.listOrganizableEntries(in: folderURL, limit: limit)
+        return buildCategoryPlan(entries: entries)
+    }
+}
+
+/// Deterministic zero-latency parser and resolver for Finder file-move requests
+/// (e.g. "Okay now please move all the screenshots into images", "Move all PDFs to Documents",
+/// "Move app shortcuts into Shortcuts", and Arabic equivalents).
+struct MoveFilesIntent: Equatable, Sendable {
+    enum FileFilter: Equatable, Sendable {
+        case screenshots
+        case screenRecordings
+        case images
+        case videos
+        case documents
+        case spreadsheets
+        case audio
+        case archives
+        case code
+        case shortcuts
+        case allFiles
+        case fileExtension(String)
+        case nameContains(String)
+
+        var displayName: String {
+            switch self {
+            case .screenshots: return "screenshots"
+            case .screenRecordings: return "screen recordings"
+            case .images: return "images"
+            case .videos: return "videos"
+            case .documents: return "documents"
+            case .spreadsheets: return "spreadsheets"
+            case .audio: return "audio files"
+            case .archives: return "archives"
+            case .code: return "code files"
+            case .shortcuts: return "shortcuts"
+            case .allFiles: return "files"
+            case .fileExtension(let ext): return ".\(ext) files"
+            case .nameContains(let kw): return "“\(kw)” files"
+            }
+        }
+
+        nonisolated func matches(_ entry: AgentExecutor.OrganizableEntry) -> Bool {
+            let norm = AgentExecutor.normalizeFilenameForMatch(entry.name)
+            switch self {
+            case .screenshots:
+                return !entry.isShortcut && (norm.contains("screenshot") || norm.contains("screen shot"))
+            case .screenRecordings:
+                if entry.isShortcut { return false }
+                if norm.contains("screen recording") { return true }
+                return norm.contains("recording") && FolderOrganizer.categoryName(for: entry) == "Videos"
+            case .images:
+                return FolderOrganizer.categoryName(for: entry) == "Images"
+            case .videos:
+                return FolderOrganizer.categoryName(for: entry) == "Videos"
+            case .documents:
+                return FolderOrganizer.categoryName(for: entry) == "Documents"
+            case .spreadsheets:
+                return FolderOrganizer.categoryName(for: entry) == "Spreadsheets"
+            case .audio:
+                return FolderOrganizer.categoryName(for: entry) == "Audio"
+            case .archives:
+                return FolderOrganizer.categoryName(for: entry) == "Archives"
+            case .code:
+                return FolderOrganizer.categoryName(for: entry) == "Code"
+            case .shortcuts:
+                return entry.isShortcut
+            case .allFiles:
+                return true
+            case .fileExtension(let ext):
+                return !entry.isShortcut && entry.url.pathExtension.lowercased() == ext
+            case .nameContains(let kw):
+                return norm.contains(kw)
+            }
+        }
+    }
+
+    enum Resolution: Equatable {
+        case plan(AgentStep)
+        case noMatches(String)
+    }
+
+    let filter: FileFilter
+    let destinationFolder: String
+    let sourceFolder: String?
+
+    nonisolated static func parse(_ raw: String) -> MoveFilesIntent? {
+        var text = raw.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r.,!?؟،؛"))
+        guard !text.isEmpty, text.count <= 220 else { return nil }
+        let leadIns = #"(?i)^(?:(?:okay|ok|alright|hey|hi|please|now|so|well|just|can\s+you|could\s+you|would\s+you|anees|من\s+فضلك|لو\s+سمحت|طيب|حسنا|الآن|أنيس)[,\s]+)+"#
+        if let r = text.range(of: leadIns, options: .regularExpression) {
+            text = String(text[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        // Parse English: "move/put/transfer [all] [the] <filter> [from/on/in <source>] into/to/in/inside [the] <dest> [folder]"
+        let enPattern = #"(?i)^(?:move|put|transfer|place)\s+(.+?)\s+(?:into|to|inside|in)\s+(.+)$"#
+        let arPattern = #"^(?:انقل|نقل|حط)\s+(.+?)\s+(?:إلى|الى|داخل|في|ل)\s+(.+)$"#
+        let rawFilterPart: String
+        let rawDestPart: String
+        if let regex = try? NSRegularExpression(pattern: enPattern),
+           let m = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+           let r1 = Range(m.range(at: 1), in: text),
+           let r2 = Range(m.range(at: 2), in: text) {
+            rawFilterPart = String(text[r1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            rawDestPart = String(text[r2]).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let regex = try? NSRegularExpression(pattern: arPattern),
+                  let m = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+                  let r1 = Range(m.range(at: 1), in: text),
+                  let r2 = Range(m.range(at: 2), in: text) {
+            rawFilterPart = String(text[r1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            rawDestPart = String(text[r2]).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            return nil
+        }
+
+        let lowerFilterRaw = rawFilterPart.lowercased()
+        let lowerDestRaw = rawDestPart.lowercased()
+        // Reject pointer/window/selection moves and coordinate destinations.
+        let nonFileTarget = #"\b(?:mouse|cursor|pointer|window|focus|selection|selected\s+text|tab|tabs|slider|scrollbar|caret)\b"#
+        if lowerFilterRaw.range(of: nonFileTarget, options: .regularExpression) != nil { return nil }
+        let nonFolderDest = #"^(?:\d+\s*,?\s*\d+|the\s+)?(?:left|right|top|bottom|up|down|center|middle|front|back|screen|display|monitor)$"#
+        if lowerDestRaw.range(of: nonFolderDest, options: .regularExpression) != nil { return nil }
+        if lowerDestRaw.range(of: #"^\d+\s*,?\s*\d+$"#, options: .regularExpression) != nil { return nil }
+
+        // Extract optional explicit source folder (e.g. "all screenshots from Desktop")
+        var filterChunk = rawFilterPart
+        var sourceFolder: String? = nil
+        if let srcRegex = try? NSRegularExpression(pattern: #"(?i)^(.+?)\s+(?:from|on|in)\s+(?:the\s+)?(desktop|downloads|documents|pictures|movies|music)(?:\s+folder)?$"#),
+           let m = srcRegex.firstMatch(in: filterChunk, range: NSRange(filterChunk.startIndex..., in: filterChunk)),
+           let r1 = Range(m.range(at: 1), in: filterChunk),
+           let r2 = Range(m.range(at: 2), in: filterChunk) {
+            let extractedFilter = String(filterChunk[r1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let extractedSource = String(filterChunk[r2])
+            filterChunk = extractedFilter
+            sourceFolder = AgentExecutor.canonicalFolderName(extractedSource)
+        }
+
+        // Clean destination folder name
+        var dest = rawDestPart
+            .replacingOccurrences(of: #"(?i)^(?:the\s+|my\s+|مجلد\s+|فولدر\s+)+"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(?i)\s+(?:folder|directory|subfolder|dir)$"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r.,!?؟،؛\"'“”"))
+        guard let sanitizedDest = AgentExecutor.sanitizeCategoryFolderName(dest), !sanitizedDest.isEmpty else {
+            return nil
+        }
+        // Normalize lowercase ASCII single-word destinations (e.g. "images" -> "Images")
+        let normalizedDest: String
+        if sanitizedDest == sanitizedDest.lowercased(),
+           let first = sanitizedDest.first, first.isASCII && first.isLetter {
+            normalizedDest = sanitizedDest.prefix(1).uppercased() + sanitizedDest.dropFirst()
+        } else {
+            normalizedDest = sanitizedDest
+        }
+
+        guard let filter = parseFilter(filterChunk) else { return nil }
+        return MoveFilesIntent(filter: filter, destinationFolder: normalizedDest, sourceFolder: sourceFolder)
+    }
+
+    private nonisolated static func parseFilter(_ raw: String) -> FileFilter? {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        cleaned = cleaned.replacingOccurrences(
+            of: #"(?i)^(?:all\s+(?:of\s+)?|every\s+|the\s+|these\s+|those\s+|my\s+|كل\s+|جميع\s+|هذه\s+)+"#,
+            with: "",
+            options: .regularExpression
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        let lower = cleaned.lowercased()
+
+        // Explicit well-known categories
+        if lower == "screenshot" || lower == "screenshots" || lower == "screen shot" || lower == "screen shots" ||
+            lower == "screenshot files" || lower == "screen shot files" ||
+            cleaned.contains("سكرين شوت") || cleaned.contains("لقطات الشاشة") {
+            return .screenshots
+        }
+        if lower == "screen recording" || lower == "screen recordings" || lower == "recordings" || lower == "recording" ||
+            lower == "screen recording files" || cleaned.contains("تسجيلات الشاشة") {
+            return .screenRecordings
+        }
+        if ["image", "images", "photo", "photos", "picture", "pictures", "pic", "pics", "image files", "photo files"].contains(lower) ||
+            cleaned.contains("الصور") || cleaned == "صور" {
+            return .images
+        }
+        if ["video", "videos", "movie", "movies", "clip", "clips", "video files"].contains(lower) ||
+            cleaned.contains("الفيديوهات") || cleaned == "فيديوهات" {
+            return .videos
+        }
+        if ["document", "documents", "doc", "docs", "document files"].contains(lower) ||
+            cleaned.contains("المستندات") || cleaned == "مستندات" {
+            return .documents
+        }
+        if ["spreadsheet", "spreadsheets", "excel", "excel files", "sheets", "csvs", "csv files"].contains(lower) {
+            return .spreadsheets
+        }
+        if ["audio", "audio files", "music", "songs", "sound files"].contains(lower) ||
+            cleaned.contains("الصوتيات") {
+            return .audio
+        }
+        if ["archive", "archives", "zip", "zips", "zip files", "dmg", "dmgs", "dmg files", "compressed files"].contains(lower) {
+            return .archives
+        }
+        if ["code", "code files", "scripts", "source files"].contains(lower) {
+            return .code
+        }
+        if ["shortcut", "shortcuts", "app shortcut", "app shortcuts", "alias", "aliases", "app alias", "app aliases", "apps", "app links", "symlinks"].contains(lower) ||
+            cleaned.contains("الاختصارات") || cleaned == "اختصارات" {
+            return .shortcuts
+        }
+        if ["file", "files", "items", "everything", "them"].contains(lower) ||
+            cleaned.contains("الملفات") || cleaned == "ملفات" {
+            return .allFiles
+        }
+
+        // Explicit extension patterns: "pdfs", "pdf files", ".png files", "movs", "jpgs"
+        let extTrimmed = lower
+            .replacingOccurrences(of: #"^\."#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+files?$"#, with: "", options: .regularExpression)
+        let knownExts: Set<String> = [
+            "pdf", "png", "jpg", "jpeg", "heic", "webp", "gif", "svg",
+            "mov", "mp4", "mkv", "avi", "webm",
+            "doc", "docx", "txt", "md", "rtf", "ppt", "pptx", "xls", "xlsx", "csv",
+            "mp3", "wav", "m4a", "zip", "dmg", "pkg", "tar", "gz", "json", "swift", "py", "js", "ts"
+        ]
+        if knownExts.contains(extTrimmed) {
+            return .fileExtension(extTrimmed)
+        }
+        if extTrimmed.hasSuffix("s"), extTrimmed.count >= 3 {
+            let singular = String(extTrimmed.dropLast())
+            if knownExts.contains(singular) {
+                return .fileExtension(singular)
+            }
+        }
+
+        // Named file filter: "<keyword> files" (e.g. "invoice files", "report files")
+        if lower.hasSuffix(" files") || lower.hasSuffix(" file") {
+            let kw = lower.replacingOccurrences(of: #"\s+files?$"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if kw.count >= 2 && kw.count <= 40 {
+                return .nameContains(kw)
+            }
+        }
+        return nil
+    }
+
+    /// Resolves matching files in `folderURL` and builds a single non-destructive `organize_folder` step.
+    nonisolated func resolve(in folderURL: URL, folderDisplayName: String) -> Resolution {
+        let entries = AgentExecutor.listOrganizableEntriesInDirectory(folderURL, limit: 1000)
+        let matched = entries.filter { filter.matches($0) }
+        guard !matched.isEmpty else {
+            return .noMatches("No matching \(filter.displayName) found in \(folderDisplayName).")
+        }
+        var targetDest = destinationFolder
+        if let rawItems = try? FileManager.default.contentsOfDirectory(
+            at: folderURL,
+            includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for item in rawItems {
+                if let vals = try? item.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey]),
+                   vals.isDirectory == true, vals.isPackage != true,
+                   item.lastPathComponent.lowercased() == destinationFolder.lowercased() {
+                    targetDest = item.lastPathComponent
+                    break
+                }
+            }
+        }
+        let step = AgentStep(
+            thought: "Move \(matched.count) \(filter.displayName) into \(targetDest) in \(folderDisplayName)",
+            action: .organizeFolder(
+                folder: folderDisplayName,
+                categories: [FolderCategoryPlan(name: targetDest, files: matched.map(\.name))]
+            )
+        )
+        return .plan(step)
     }
 }
 #endif

@@ -2383,6 +2383,149 @@ extension VoiceSessionTests {
         let resolvedShort = try XCTUnwrap(shortsOrdinal.resolve(in: shelfLabels))
         XCTAssertEqual(resolvedShort.action, .click(x: 240, y: 520, button: .left, clicks: 1))
 
+        // 6. Structured Finder folder categorization goal detection, parsing, safety, and execution.
+        XCTAssertTrue(AgentPromptBuilder.isFolderOrganizeGoal("Can you order them and create a folder for every category?", frontApp: "Finder"))
+        XCTAssertTrue(AgentPromptBuilder.isFolderOrganizeGoal("Can you categorize the files and create folders for every category?", frontApp: "Finder"))
+        let organizeJSON = """
+        {"action":"organize_folder","folder":"Desktop","categories":[
+            {"name":"Images","files":["photo.png","../escape.txt",".hidden"]},
+            {"name":"Documents","files":["report.pdf","Tool.app"]}
+        ]}
+        """
+        let parsedOrg = try XCTUnwrap(AgentStep.parse(organizeJSON))
+        XCTAssertEqual(parsedOrg.action, .organizeFolder(folder: "Desktop", categories: [
+            FolderCategoryPlan(name: "Images", files: ["photo.png"]),
+            FolderCategoryPlan(name: "Documents", files: ["report.pdf"])
+        ]))
+        XCTAssertEqual(SafetyInterceptor.evaluate(step: parsedOrg, frontApp: "Finder", nearbyLabels: []), .allow)
+
+        // Execute organizeDirectory in an isolated temporary folder and verify non-destructive moves.
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("anees-org-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try Data("png".utf8).write(to: tempDir.appendingPathComponent("photo.png"))
+        try Data("pdf".utf8).write(to: tempDir.appendingPathComponent("report.pdf"))
+        try Data("keep".utf8).write(to: tempDir.appendingPathComponent("notes.txt"))
+        let orgSummary = try AgentExecutor.organizeDirectory(
+            at: tempDir,
+            displayName: "Desktop",
+            categories: [
+                FolderCategoryPlan(name: "Images", files: ["photo.png"]),
+                FolderCategoryPlan(name: "Documents", files: ["report.pdf"])
+            ]
+        )
+        XCTAssertTrue(orgSummary.contains("Organized 2 files"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("Images/photo.png").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("Documents/report.pdf").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("notes.txt").path))
+
+
+    func testFinderUnicodeScreenshotsShortcutsDeterministicOrganizeAndMoveFiles() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("anees-desktop-\(UUID().uuidString)", isDirectory: true)
+        let targetApp = fm.temporaryDirectory.appendingPathComponent("anees-dummy-\(UUID().uuidString).app", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: targetApp, withIntermediateDirectories: true)
+        defer {
+            try? fm.removeItem(at: tempDir)
+            try? fm.removeItem(at: targetApp)
+        }
+
+        // Exact macOS screenshot & screen recording filenames with U+202F narrow no-break space before AM/PM
+        let shot1 = "Screenshot 2025-12-27 at 8.26\u{202F}PM.png"
+        let shot2 = "Screenshot 2026-01-12 at 3.35\u{202F}AM.png"
+        let rec1 = "Screen Recording 2026-01-12 at 3.30.51\u{202F}PM.mov"
+        let shortcutName = "IBKR Desktop"
+        let bundleName = "RealApp.app"
+
+        try Data("png1".utf8).write(to: tempDir.appendingPathComponent(shot1))
+        try Data("png2".utf8).write(to: tempDir.appendingPathComponent(shot2))
+        try Data("mov1".utf8).write(to: tempDir.appendingPathComponent(rec1))
+        try Data("hidden".utf8).write(to: tempDir.appendingPathComponent(".DS_Store"))
+        try fm.createDirectory(at: tempDir.appendingPathComponent(bundleName), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: tempDir.appendingPathComponent(shortcutName), withDestinationURL: targetApp)
+
+        // 1. Unicode filename normalization matches ASCII spaces against macOS U+202F narrow no-break spaces
+        XCTAssertEqual(
+            AgentExecutor.normalizeFilenameForMatch(shot1),
+            AgentExecutor.normalizeFilenameForMatch("Screenshot 2025-12-27 at 8.26 PM.png")
+        )
+
+        // 2. Deterministic FolderOrganizer classifies screenshots, recordings, and symlinks/shortcuts,
+        // ignores hidden files and .app bundles, and emits zero empty categories.
+        let plan = FolderOrganizer.buildCategoryPlanInDirectory(tempDir)
+        XCTAssertEqual(plan.map(\.name), ["Images", "Videos", "Shortcuts"])
+        XCTAssertEqual(Set(plan[0].files), Set([shot1, shot2]))
+        XCTAssertEqual(plan[1].files, [rec1])
+        XCTAssertEqual(plan[2].files, [shortcutName])
+
+        // 3. organizeDirectory resolves ASCII-space LLM names to U+202F disk files, moves shortcuts safely,
+        // and NEVER creates empty folders for unmatched categories (Archives, Documents).
+        let summary = try AgentExecutor.organizeDirectory(
+            at: tempDir,
+            displayName: "Desktop",
+            categories: [
+                FolderCategoryPlan(name: "Images", files: ["Screenshot 2025-12-27 at 8.26 PM.png"]),
+                FolderCategoryPlan(name: "Archives", files: ["nonexistent.zip"]),
+                FolderCategoryPlan(name: "Documents", files: [])
+            ]
+        )
+        XCTAssertTrue(summary.contains("Moved 1 file into Images"))
+        XCTAssertTrue(fm.fileExists(atPath: tempDir.appendingPathComponent("Images/\(shot1)").path))
+        XCTAssertFalse(fm.fileExists(atPath: tempDir.appendingPathComponent("Archives").path), "Must not create empty Archives folder")
+        XCTAssertFalse(fm.fileExists(atPath: tempDir.appendingPathComponent("Documents").path), "Must not create empty Documents folder")
+
+        // 4. MoveFilesIntent parses and resolves "Okay now please move all the screenshots into images."
+        let moveIntent = try XCTUnwrap(MoveFilesIntent.parse("Okay now please move all the screenshots into images."))
+        XCTAssertEqual(moveIntent.filter, .screenshots)
+        XCTAssertEqual(moveIntent.destinationFolder, "Images")
+        XCTAssertNil(moveIntent.sourceFolder)
+        guard case .plan(let moveStep) = moveIntent.resolve(in: tempDir, folderDisplayName: "Desktop"),
+              case .organizeFolder(let targetFolder, let moveCats) = moveStep.action else {
+            return XCTFail("Expected organizeFolder step for remaining screenshot")
+        }
+        XCTAssertEqual(targetFolder, "Desktop")
+        XCTAssertEqual(moveCats, [FolderCategoryPlan(name: "Images", files: [shot2])])
+        _ = try AgentExecutor.organizeDirectory(at: tempDir, displayName: "Desktop", categories: moveCats)
+        XCTAssertTrue(fm.fileExists(atPath: tempDir.appendingPathComponent("Images/\(shot2)").path))
+        XCTAssertTrue(fm.fileExists(atPath: tempDir.appendingPathComponent(rec1).path), "Screen recording should stay untouched")
+        XCTAssertTrue(fm.fileExists(atPath: tempDir.appendingPathComponent(shortcutName).path), "Shortcut should stay untouched")
+
+        // Repeating the same screenshot move finds 0 matches cleanly (no empty folder, no GUI drag loop)
+        if case .noMatches(let noMatchMsg) = moveIntent.resolve(in: tempDir, folderDisplayName: "Desktop") {
+            XCTAssertTrue(noMatchMsg.contains("No matching screenshots"))
+        } else {
+            XCTFail("Expected .noMatches once all screenshots have been moved")
+        }
+
+        // 5. Remaining deterministic organize moves Videos and Shortcuts without touching .app or .DS_Store
+        let remainingPlan = FolderOrganizer.buildCategoryPlanInDirectory(tempDir)
+        XCTAssertEqual(remainingPlan.map(\.name), ["Videos", "Shortcuts"])
+        let remainingSummary = try AgentExecutor.organizeDirectory(at: tempDir, displayName: "Desktop", categories: remainingPlan)
+        XCTAssertTrue(remainingSummary.contains("Organized 2 files"))
+        XCTAssertTrue(fm.fileExists(atPath: tempDir.appendingPathComponent("Videos/\(rec1)").path))
+        XCTAssertTrue(fm.fileExists(atPath: tempDir.appendingPathComponent("Shortcuts/\(shortcutName)").path))
+        XCTAssertTrue(fm.fileExists(atPath: targetApp.path), "Moving symlink must not delete or move target app")
+        XCTAssertTrue(fm.fileExists(atPath: tempDir.appendingPathComponent(bundleName).path), ".app bundle must remain untouched")
+        XCTAssertTrue(fm.fileExists(atPath: tempDir.appendingPathComponent(".DS_Store").path), "Hidden file must remain untouched")
+
+        // 6. MoveFilesIntent edge cases (destination Documents != source, Arabic, explicit source, non-file rejections)
+        let pdfMove = try XCTUnwrap(MoveFilesIntent.parse("Move all PDFs into Documents"))
+        XCTAssertEqual(pdfMove, MoveFilesIntent(filter: .fileExtension("pdf"), destinationFolder: "Documents", sourceFolder: nil))
+        let explicitSrc = try XCTUnwrap(MoveFilesIntent.parse("Move all screenshots from Desktop into Images folder."))
+        XCTAssertEqual(explicitSrc, MoveFilesIntent(filter: .screenshots, destinationFolder: "Images", sourceFolder: "Desktop"))
+        let arMove = try XCTUnwrap(MoveFilesIntent.parse("انقل كل الصور إلى مجلد Images"))
+        XCTAssertEqual(arMove.filter, .images)
+        XCTAssertEqual(arMove.destinationFolder, "Images")
+        XCTAssertNil(MoveFilesIntent.parse("Move mouse to 400 300"))
+        XCTAssertNil(MoveFilesIntent.parse("Move cursor to Search"))
+        XCTAssertNil(MoveFilesIntent.parse("Move window to the right"))
+
+        // 7. Standard categorization uses deterministic fast-path; semantic grouping keeps LLM fallback
+        XCTAssertTrue(AgentPromptBuilder.isFolderOrganizeGoal("Please categorize all these files and create their own folders.", frontApp: "Finder"))
+        XCTAssertFalse(AgentPromptBuilder.wantsCustomSemanticCategories("Please categorize all these files and create their own folders."))
+        XCTAssertTrue(AgentPromptBuilder.wantsCustomSemanticCategories("Categorize these files by project and create folders."))
+    }
 }
 #endif
 

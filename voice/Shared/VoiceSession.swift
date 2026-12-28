@@ -998,7 +998,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 }
 
                 // Instant local multi-step plan for clearing/removing tables or sheets in Excel/Numbers/editors,
-                // or composing a new email in Outlook/Mail.
+                // composing a new email in Outlook/Mail, or organizing/moving Finder folder files locally.
                 if instantPlan.isEmpty, initialHistory.isEmpty {
                     let frontAppName = NSWorkspace.shared.frontmostApplication?.localizedName ?? "Desktop"
                     let visibleAppName = AgentExecutor.visibleApp()?.localizedName
@@ -1011,6 +1011,63 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         let step = ComposeMailPlan.resolve(in: labels)
                         instantPlan = [step]
                         metrics.route = step.action.kindName == "click" ? "ax_click" : "fast_path"
+                    } else if let moveIntent = MoveFilesIntent.parse(effectiveGoal) {
+                        let resolvedFolder: (name: String, url: URL)? = {
+                            if let src = moveIntent.sourceFolder, let url = AgentExecutor.safeStandardFolderURL(named: src),
+                               FileManager.default.fileExists(atPath: url.path) {
+                                return (src, url)
+                            }
+                            return AgentExecutor.resolveActiveFinderFolder()
+                        }()
+                        if let resolvedFolder {
+                            switch moveIntent.resolve(in: resolvedFolder.url, folderDisplayName: resolvedFolder.name) {
+                            case .plan(let step):
+                                instantPlan = [step]
+                                metrics.route = "fast_path"
+                            case .noMatches(let summary):
+                                metrics.route = "fast_path"
+                                VoiceTelemetry.shared.updateCommandRoute(turnId: metrics.turnId, route: "fast_path")
+                                VoiceTelemetry.shared.record(stage: "route.dispatch", turnId: metrics.turnId, step: 1, meta: [
+                                    "source": source, "route": "fast_path", "action": "organize_folder", "matches": "0"
+                                ])
+                                VoiceTelemetry.shared.recordStepSummary(
+                                    turnId: metrics.turnId, step: 1, action: "organize_folder",
+                                    thought: summary, result: summary, status: "ok", durationMs: 0
+                                )
+                                self.recordAgentContext(goal: effectiveGoal, outcome: summary)
+                                self.agentProgress = nil
+                                self.pausedGoal = nil
+                                self.finishOutcome(.verified(summary), turn: turn)
+                                return
+                            }
+                        }
+                    } else if AgentPromptBuilder.isFolderOrganizeGoal(effectiveGoal, frontApp: frontAppName, visibleApp: visibleAppName),
+                              !AgentPromptBuilder.wantsCustomSemanticCategories(effectiveGoal),
+                              let resolvedFolder = AgentExecutor.resolveOrganizableFolder(goal: effectiveGoal) {
+                        let categories = FolderOrganizer.buildCategoryPlan(in: resolvedFolder.url)
+                        if categories.isEmpty {
+                            let summary = "No files found to organize in \(resolvedFolder.name)."
+                            metrics.route = "fast_path"
+                            VoiceTelemetry.shared.updateCommandRoute(turnId: metrics.turnId, route: "fast_path")
+                            VoiceTelemetry.shared.record(stage: "route.dispatch", turnId: metrics.turnId, step: 1, meta: [
+                                "source": source, "route": "fast_path", "action": "organize_folder", "matches": "0"
+                            ])
+                            VoiceTelemetry.shared.recordStepSummary(
+                                turnId: metrics.turnId, step: 1, action: "organize_folder",
+                                thought: summary, result: summary, status: "ok", durationMs: 0
+                            )
+                            self.recordAgentContext(goal: effectiveGoal, outcome: summary)
+                            self.agentProgress = nil
+                            self.pausedGoal = nil
+                            self.finishOutcome(.verified(summary), turn: turn)
+                            return
+                        }
+                        let step = AgentStep(
+                            thought: "Organize \(resolvedFolder.name) into \(categories.count) category folders",
+                            action: .organizeFolder(folder: resolvedFolder.name, categories: categories)
+                        )
+                        instantPlan = [step]
+                        metrics.route = "fast_path"
                     }
                 }
 
@@ -1176,6 +1233,8 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     var stepModelMs: Double = 0
                     var fastStructuredStep = false
                     var fastSpreadsheetStep = false
+                    var fastOrganizeStep = false
+                    var folderOrganizeContext: (name: String, files: [String])? = nil
                     var stepFromDirectResolve = false
                     var evidence: DesktopEvidence?
                     let stepFromQueue = !plannedQueue.isEmpty
@@ -1193,13 +1252,24 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         let fastDiagramStep = AgentPromptBuilder.isDiagramGoal(effectiveGoal, frontApp: frontApp, visibleApp: visibleApp) && noRealStepYet
                         fastSpreadsheetStep = !fastDiagramStep &&
                             AgentPromptBuilder.isSpreadsheetGoal(effectiveGoal, frontApp: frontApp, visibleApp: visibleApp) && noRealStepYet
-                        fastStructuredStep = fastDiagramStep || fastSpreadsheetStep
+                        if !fastDiagramStep && !fastSpreadsheetStep && noRealStepYet &&
+                           AgentPromptBuilder.isFolderOrganizeGoal(effectiveGoal, frontApp: frontApp, visibleApp: visibleApp),
+                           let resolvedFolder = AgentExecutor.resolveOrganizableFolder(goal: effectiveGoal) {
+                            let files = AgentExecutor.listOrganizableFiles(in: resolvedFolder.url)
+                            folderOrganizeContext = (resolvedFolder.name, files)
+                            fastOrganizeStep = true
+                        }
+                        fastStructuredStep = fastDiagramStep || fastSpreadsheetStep || fastOrganizeStep
                         var directResolvedStep: AgentStep? = nil
                         if fastStructuredStep {
                             evidence = nil
-                            self.agentProgress = fastSpreadsheetStep
-                                ? "Step \(stepNum) · Designing Excel template…"
-                                : "Step \(stepNum) · Designing draw.io diagram…"
+                            if fastOrganizeStep {
+                                self.agentProgress = "Step \(stepNum) · Categorizing \(folderOrganizeContext?.name ?? "folder") files…"
+                            } else {
+                                self.agentProgress = fastSpreadsheetStep
+                                    ? "Step \(stepNum) · Designing Excel template…"
+                                    : "Step \(stepNum) · Designing draw.io diagram…"
+                            }
                         } else {
                             self.agentProgress = "Step \(stepNum)/\(maxSteps) · Reading live screen…"
                             self.phase = .readingScreen
@@ -1261,12 +1331,15 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                                                    customInstructions: settings.promptContextBlock,
                                                                    step: stepNum, maxSteps: maxSteps,
                                                                    history: history,
-                                                                   preferOfflineDrawIO: preferOfflineDrawIO)
-                            self.agentProgress = fastSpreadsheetStep
-                                ? "Step \(stepNum) · Building Excel template…"
-                                : (fastDiagramStep
-                                    ? "Step \(stepNum) · Building draw.io diagram…"
-                                    : "Step \(stepNum)/\(maxSteps) · Planning next action…")
+                                                                   preferOfflineDrawIO: preferOfflineDrawIO,
+                                                                   folderContext: folderOrganizeContext)
+                            self.agentProgress = fastOrganizeStep
+                                ? "Step \(stepNum) · Organizing \(folderOrganizeContext?.name ?? "folder")…"
+                                : (fastSpreadsheetStep
+                                    ? "Step \(stepNum) · Building Excel template…"
+                                    : (fastDiagramStep
+                                        ? "Step \(stepNum) · Building draw.io diagram…"
+                                        : "Step \(stepNum)/\(maxSteps) · Planning next action…"))
                             self.phase = .proposing
                             self.updateBar()
 
@@ -1686,7 +1759,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         self.overlay.clearHighlight()
                     }
                     switch step.action {
-                    case .drawDiagram, .drawShapes, .createSpreadsheet, .openFolder, .windowAction, .copyPaste:
+                    case .drawDiagram, .drawShapes, .createSpreadsheet, .openFolder, .organizeFolder, .windowAction, .copyPaste:
                         logStepSummary()
                         self.recordAgentContext(goal: goal, outcome: result)
                         self.agentProgress = nil

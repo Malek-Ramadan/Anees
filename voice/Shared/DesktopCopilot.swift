@@ -521,10 +521,10 @@ enum SafetyInterceptor {
             targetLabelText = hits.map(\.text).joined(separator: " ").lowercased()
         }
 
-        // Non-mutating or read-only actions never need safety interception.
+        // Non-mutating, read-only, or strictly non-destructive actions never need safety interception.
         switch step.action {
         case .move, .wait, .annotate, .drawCircle, .drawBox, .drawArrow, .drawSpotlight,
-             .showText, .clearOverlay, .setOverlayStyle, .askUser, .done, .scroll, .openFolder:
+             .showText, .clearOverlay, .setOverlayStyle, .askUser, .done, .scroll, .openFolder, .organizeFolder:
             return .allow
         case .windowAction(let op, _) where op != "close_window":
             return .allow
