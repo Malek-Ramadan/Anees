@@ -2357,6 +2357,10 @@ extension VoiceSessionTests {
             XCTFail("Expected YouTube search URL, got \(ytCompound.action)")
         }
 
+        // 4. Trailing Whisper "into" email write resolves to field "to" with normalized email.
+        let trailingEmail = try XCTUnwrap(WriteInFieldIntent.parse("Write Ramadan.a at adapt.ai into."))
+        XCTAssertEqual(trailingEmail, WriteInFieldIntent(fieldName: "to", text: "ramadan.a@adapt.ai", submit: false))
+
         // 5. Ordinal Shorts and visual-attribute requests never get misclassified as literal AX/OCR button names.
         XCTAssertNil(AgentClickIntent.parse("Now open the first video in short."))
         XCTAssertNil(AgentClickIntent.parse("Open the video which have a red scarf."))

@@ -2818,6 +2818,14 @@ struct WriteInFieldIntent: Equatable {
             }
         }
 
+        // Pattern 0b: Whisper also merges trailing "write <email> in To" into "write <email> into"
+        // (e.g. "Write Ramadan.a at adapt.ai into." -> field "to", text "ramadan.a@adapt.ai").
+        let trailingIntoPat = #"(?i)^(?:write|type|enter|put|input)\s+(.+?)\s+(?:into|in\s+to|in\s+two|in\s+too)$"#
+        if let g = firstGroups(trailingIntoPat, in: cleaned), g.count == 1,
+           let text = cleanText(g[0], isEmailField: true) {
+            return WriteInFieldIntent(fieldName: "to", text: text, submit: submit)
+        }
+
         // Pattern 1: "write/type/enter/put on/in/into [the] <field>[,|:|that|saying] <text>"
         // e.g. "write on the subject, Hello World" / "type in the search box: Swift"
         let fieldFirstPat = #"(?i)^(?:write|type|enter|put|input)\s+(?:on|in|into|inside)\s+(?:the\s+)?([a-z0-9][a-z0-9\s\-]{0,36}?)(?:\s*(?:,|:)\s*|\s+(?:saying|that|text)\s+)(.+)$"#
