@@ -146,7 +146,9 @@ struct Session : ChatSession {
         if(o.batch==MaxBatch && P>MaxBatch){
             while(pos<P){
                 if(cancelled()) throw Cancelled();
-                unsigned chunkCap=e.hotBudget.level>=3?128u:Engine::PrefillMax;
+                unsigned chunkCap=e.hotBudget.level>=3 ? 128u :
+                    (e.hotBudget.level==2 || e.hotBudget.headroom<3072*HotBudget::MiB) ? 512u :
+                    (e.hotBudget.headroom<4608*HotBudget::MiB) ? 1024u : Engine::PrefillMax;
                 unsigned n=std::min(chunkCap,P-pos);
                 if(n>MaxBatch){
                     if(!e.prefill(tokens,pos,n,Engine::None,last.data(),cancelled))
@@ -367,9 +369,10 @@ struct Session : ChatSession {
             return 0;
         };
         if(unsigned n=matchLen(8,maxCount)) return n;
-        if(inRam){
+        const bool warmCache=!inRam && e.active && e.active->cache && e.active->cache->quota>=32;
+        if(inRam || warmCache){
             if(unsigned n=matchLen(6,maxCount)) return n;
-            if(unsigned n=matchLen(4,std::min(maxCount,4u))) return n;
+            if(inRam) if(unsigned n=matchLen(4,std::min(maxCount,4u))) return n;
         }
         return 0;
     }
@@ -475,7 +478,9 @@ struct Session : ChatSession {
             const unsigned remaining=prompt-pos;
             if(o.batch==MaxBatch && remaining>MaxBatch){
                 if(pendingMtpCount) flushMtp();
-                const unsigned chunkCap=e.hotBudget.level>=3?128u:Engine::PrefillMax;
+                const unsigned chunkCap=e.hotBudget.level>=3 ? 128u :
+                    (e.hotBudget.level==2 || e.hotBudget.headroom<3072*HotBudget::MiB) ? 512u :
+                    (e.hotBudget.headroom<4608*HotBudget::MiB) ? 1024u : Engine::PrefillMax;
                 const unsigned n=std::min(chunkCap,remaining);
                 const unsigned baseDone=pos-prefillStart;
                 auto layerProgress=[&](unsigned layerDone,unsigned layerTotal){
@@ -532,7 +537,10 @@ struct Session : ChatSession {
                 if(!cancelled()) flushMtp();
             } else if(e.withDraft && o.draft && room) {
                 const bool inRam=!e.config.streamed();
-                const unsigned maxDepth=(inRam && o.adaptive) ? 4u : o.draft;
+                const unsigned cachedSlots=(!inRam && e.active && e.active->cache) ? e.active->cache->quota : 0u;
+                const unsigned maxDepth=!o.adaptive ? o.draft :
+                    (inRam ? 4u : (cachedSlots>=48 ? std::max(o.draft,4u) :
+                                   cachedSlots>=32 ? std::max(o.draft,3u) : o.draft));
                 const unsigned depth=std::min(room,maxDepth);
                 Buffer prevDraftHidden=e.draftHidden;
                 for(unsigned i=0;i<depth;i++){
@@ -543,8 +551,16 @@ struct Session : ChatSession {
                     bool confident=false;
                     const float minGap=!o.adaptive ? 0.f :
                         (inRam ? (i==0 ? 0.f : (i==1 ? 1.5f : (i==2 ? 2.5f : 3.5f)))
-                               : (i ? 3.f : 1.f));
-                    const float strongGap=inRam ? (i==0 ? 1.5f : (i==1 ? 2.5f : 3.5f)) : 5.f;
+                               : (cachedSlots>=48
+                                   ? (i==0 ? 0.5f : (i==1 ? 2.0f : (i==2 ? 3.0f : 4.0f)))
+                                   : (cachedSlots>=32
+                                       ? (i==0 ? 0.75f : (i==1 ? 2.5f : 3.5f))
+                                       : (i ? 3.f : 1.f))));
+                    const float strongGap=inRam
+                        ? (i==0 ? 1.5f : (i==1 ? 2.5f : 3.5f))
+                        : (cachedSlots>=48
+                            ? (i==0 ? 2.5f : (i==1 ? 3.5f : 4.5f))
+                            : (cachedSlots>=32 ? (i==0 ? 3.5f : 4.5f) : 5.f));
                     int proposal=-1;
                     if(!i && pendingMtpCount && pendingMtpCount+1<=MaxBatch){
                         // Fuse deferred MTP KV catch-up with the next proposal in one pass.

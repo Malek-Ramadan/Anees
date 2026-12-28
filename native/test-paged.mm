@@ -5,7 +5,7 @@ using namespace q4;
 namespace {
 using C=ExpertCache;
 constexpr unsigned guard=64, slots=64, ranks=9;
-static_assert(slots==C::uniqueMax && HotBudget::full==16 && C::baseBanks==5 && C::banks==10 && C::maxHot==80 && MaxBatch==8);
+static_assert(slots==C::uniqueMax && HotBudget::full==16 && C::baseBanks==5 && C::banks==10 && C::maxHot==128 && MaxBatch==8);
 
 // A different payload for each matrix and block, with positive finite FP16
 // scales. All remaining bits are legal IQ3 codebook indices/signs or Q8 bytes.
@@ -106,12 +106,12 @@ void test(Device &gpu){
             out.check(pagedOut,batch,"down"+suffix);
         }
     }
-    // Verify 10-bank masked _v2 kernels with split hit+shared and miss passes across extended slots (0..79).
-    auto extPage=gpu.alloc(80*fmt.perExpert/4);
+    // Verify 10-bank masked _v2 kernels with split hit+shared and miss passes across extended slots (0..127).
+    auto extPage=gpu.alloc(C::maxHot*fmt.perExpert/4);
     for(unsigned p=0;p<3;++p){
         auto src=p==0?gates:p==1?ups:downs;
         size_t stride=p==2?fmt.downBytes:fmt.gateBytes;
-        for(unsigned j=0;j<80;++j)
+        for(unsigned j=0;j<C::maxHot;++j)
             memcpy(extPage.data<unsigned char>()+j*fmt.perExpert+p*fmt.gateBytes,
                    src.data<unsigned char>()+(j%64)*stride,stride);
     }
@@ -121,7 +121,7 @@ void test(Device &gpu){
     for(unsigned batch:{1u,3u,8u}) @autoreleasepool {
         uint64_t hitBits=0,missBits=0;
         for(unsigned t=0;t<batch;++t){
-            unsigned slotsRow[8]={0, 64+0, 64+15, 64+16, 64+31, 64+47, 64+63, 64+79};
+            unsigned slotsRow[8]={0, 64+0, 64+15, 64+16, 64+32, 64+48, 64+64, 64+127};
             for(unsigned j=0;j<8;++j){
                 unsigned slot=slotsRow[(j+t)%8];
                 pagedIDs.data<unsigned>()[t*8+j]=slot;

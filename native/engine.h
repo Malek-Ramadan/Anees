@@ -102,10 +102,15 @@ struct Engine {
                 hotBudget.slots=std::min(active->cache->quota,HotBudget::full);
                 if(hotBudget.adaptive){
                     auto &c=*active->cache;
+                    const unsigned maxDraft=c.quant==Quant::Q4 ? 64u : 128u;
+                    if(active->proposer && c.quota>=16) active->proposer->resize(gpu,maxDraft);
                     const size_t fixed=boundBytes()-c.retainedBytes();
-                    const unsigned expanded=hotBudget.chooseMetal(true,std::max(end,allocated),fixed,c.slotBytes,c.quota,0);
+                    const unsigned expanded=hotBudget.chooseMetal(true,std::max(end,allocated),fixed,c.slotBytes,c.quota,0,c.unallocatedExtendedBytes());
                     if(expanded!=c.quota) c.resize(gpu,expanded);
-                    if(active->proposer) active->proposer->resize(gpu,c.quota>=16?64:c.quota>=8?32:0);
+                    if(active->proposer){
+                        const unsigned wantDraft=c.quota>=32?maxDraft:c.quota>=16?64:c.quota>=8?32:0;
+                        if(wantDraft!=active->proposer->capacity) active->proposer->resize(gpu,wantDraft);
+                    }
                 }
             }else{
                 checkPreload(config,withDraft);
@@ -131,7 +136,11 @@ struct Engine {
     void rest(bool retain=false,bool keepStreamed=false){
         adaptiveCache=false;
         if(!retain || (config.streamed() && !keepStreamed)) active.reset();
-        if(keepStreamed && retain) return;
+        if(keepStreamed && retain) {
+            if(active && active->cache) active->cache->parkVolatile();
+            if(active && active->proposer) active->proposer->parkVolatile();
+            return;
+        }
         if(parked) return;
         // Every command has finished. Permit the kernel to reclaim these
         // buffers at any time, even if this chat sits open in the background.
@@ -140,7 +149,7 @@ struct Engine {
     }
     void trim(unsigned end){
         auto &cache=active->cache;
-        const size_t ownVol=(cache?cache->volatileBytes():0)+(active->proposer?active->proposer->bytes():0);
+        const size_t ownVol=(cache?cache->volatileBytes():0)+(active->proposer?active->proposer->volatileBytes():0);
         unsigned quota=hotBudget.update(false,std::max(end,allocated),ownVol);
         if(!cache){
             if(hotBudget.level!=1 || hotBudget.headroom<512*HotBudget::MiB)
@@ -157,14 +166,15 @@ struct Engine {
         const unsigned purges=cache->recentPurges;
         cache->recentPurges=0;
         const unsigned desired=hotBudget.adaptive
-            ? hotBudget.chooseMetal(false,std::max(end,allocated),fixed+growth,cache->slotBytes,cache->quota,purges)
+            ? hotBudget.chooseMetal(false,std::max(end,allocated),fixed+growth,cache->slotBytes,cache->quota,purges,cache->unallocatedExtendedBytes())
             : quota;
         if(desired!=cache->quota){
             cache->resize(gpu,desired);
             hotBudget.slots=std::min(cache->quota,HotBudget::full);
         }
         if(active->proposer){
-            const unsigned wantDraft=cache->quota>=16?64:cache->quota>=8?32:0;
+            const unsigned maxDraft=cache->quant==Quant::Q4 ? 64u : 128u;
+            const unsigned wantDraft=cache->quota>=32?maxDraft:cache->quota>=16?64:cache->quota>=8?32:0;
             if(wantDraft!=active->proposer->capacity) active->proposer->resize(gpu,wantDraft);
         }
         if(adaptiveCache && cache->quota<=HotBudget::full){
@@ -399,24 +409,26 @@ struct Engine {
                         gpu.runPipe(gpu.fast.moe_shared_gate_up[n-1],64,128,{mix,w.ffnGateSh,w.ffnUpSh,mid},{},1,1,false);
                         mask.z=0;
                     }
-                    gpu.runPipeMasked(gatePipe,64,128,{mix,experts,Buffer{cache.gates},
-                                Buffer{cache.ups},w.ffnGateSh,w.ffnUpSh,mid,
-                                cache.retained(layer,0),cache.retained(layer,1),cache.retained(layer,2),
-                                cache.retained(layer,3),cache.retained(layer,4),cache.retained(layer,5),
-                                cache.retained(layer,6),cache.retained(layer,7),cache.retained(layer,8),
-                                cache.retained(layer,9)},mask,splitShared?8u:9u,n);
+                    if(mask.x || mask.y || mask.z)
+                        gpu.runPipeMasked(gatePipe,64,128,{mix,experts,Buffer{cache.gates},
+                                    Buffer{cache.ups},w.ffnGateSh,w.ffnUpSh,mid,
+                                    cache.retained(layer,0),cache.retained(layer,1),cache.retained(layer,2),
+                                    cache.retained(layer,3),cache.retained(layer,4),cache.retained(layer,5),
+                                    cache.retained(layer,6),cache.retained(layer,7),cache.retained(layer,8),
+                                    cache.retained(layer,9)},mask,splitShared?8u:9u,n);
                 },
                 [&](Quad mask){
                     if(splitShared && mask.z){
                         gpu.runPipe(gpu.fast.moe_shared_down[n-1],64,256,{mid,w.ffnDownSh,proj},{},1,1,false);
                         mask.z=0;
                     }
-                    gpu.runPipeMasked(downPipe,64,256,{mid,experts,Buffer{cache.downs},
-                                w.ffnDownSh,proj,
-                                cache.retained(layer,0),cache.retained(layer,1),cache.retained(layer,2),
-                                cache.retained(layer,3),cache.retained(layer,4),cache.retained(layer,5),
-                                cache.retained(layer,6),cache.retained(layer,7),cache.retained(layer,8),
-                                cache.retained(layer,9)},mask,splitShared?8u:9u,n);
+                    if(mask.x || mask.y || mask.z)
+                        gpu.runPipeMasked(downPipe,64,256,{mid,experts,Buffer{cache.downs},
+                                    w.ffnDownSh,proj,
+                                    cache.retained(layer,0),cache.retained(layer,1),cache.retained(layer,2),
+                                    cache.retained(layer,3),cache.retained(layer,4),cache.retained(layer,5),
+                                    cache.retained(layer,6),cache.retained(layer,7),cache.retained(layer,8),
+                                    cache.retained(layer,9)},mask,splitShared?8u:9u,n);
                 });
         }
         gpu.runPipe(gpu.fast.moe_sum,128,4,{proj,coeff,y},{},n);
@@ -497,12 +509,13 @@ struct Engine {
     }
 
     // High-throughput layer-by-layer prefill for prompt chunks up to PrefillMax
-    // tokens. Processes Attention/GDN in 8-token tiles with zero GDN replay,
-    // groups all N tokens by routed expert so each expert is read at most once
-    // per layer (from RAM or coalesced double-buffered SSD reads), and batches
-    // Layer 40 MTP KV catch-up into a single command buffer.
+    // tokens. Processes Attention/GDN in SGEMM dense tiles (64 tokens for N>=32)
+    // with 8-token recurrent/QSA sub-tiles and zero GDN replay, groups all N
+    // tokens by routed expert into multi-token SGEMM spans so each expert is
+    // read at most once per layer, and batches Layer 40 MTP KV catch-up.
     // Returns false if cancelled; caller rolls back state on cancel or error.
-    static constexpr unsigned PrefillMax=512;
+    static constexpr unsigned PrefillMax=2048;
+    static constexpr unsigned PrefillTile=64;
     bool prefill(const vector<int> &tokens,unsigned pos,unsigned N,Output outputs,
                  float *lastHidden=nullptr,
                  const std::function<bool()> &cancelled={},
@@ -543,14 +556,48 @@ struct Engine {
             id<MTLBuffer> midBuf=gpu.allocTemp(size_t(N)*9*512*4);
             id<MTLBuffer> projBuf=gpu.allocTemp(size_t(N)*9*2048*4);
             const size_t groupBytes=size_t(N)*8*sizeof(MoEGroupItem);
-            id<MTLBuffer> gBuf0=gpu.allocTemp(groupBytes);
-            id<MTLBuffer> gBuf1=gpu.allocTemp(groupBytes);
-            id<MTLBuffer> hitGBuf=gpu.allocTemp(groupBytes);
+            const size_t spanBytes=size_t(N)*8*sizeof(MoEGroupSpan);
+            const size_t pairBytes=size_t(N)*8*sizeof(MoETokenSlot);
+            id<MTLBuffer> gBuf0=gpu.allocTemp(groupBytes), gBuf1=gpu.allocTemp(groupBytes), hitGBuf=gpu.allocTemp(groupBytes);
+            id<MTLBuffer> spBuf0=gpu.allocTemp(spanBytes), spBuf1=gpu.allocTemp(spanBytes), hitSpBuf=gpu.allocTemp(spanBytes);
+            id<MTLBuffer> prBuf0=gpu.allocTemp(pairBytes), prBuf1=gpu.allocTemp(pairBytes), hitPrBuf=gpu.allocTemp(pairBytes);
+
+            const bool useTileSgemm=(N>=32 && gpu.fast.q8_sgemm && gpu.fast.bf_sgemm && gpu.fast.moe_router_sgemm);
+            const unsigned tileN=useTileSgemm ? std::min(PrefillTile,N) : 0u;
+            id<MTLBuffer> txBuf=nil, tloBuf=nil, tlowBuf=nil, tgateBuf=nil, tmixBuf=nil,
+                          tzBuf=nil, tbaBuf=nil, tattnBuf=nil, tkBuf=nil, tvBuf=nil, tyBuf=nil, trouterBuf=nil, tgdnBuf=nil;
+            if(useTileSgemm){
+                txBuf=gpu.allocTemp(size_t(tileN)*8192*4);
+                tloBuf=gpu.allocTemp(size_t(tileN)*260*4);
+                tlowBuf=gpu.allocTemp(size_t(tileN)*256*4);
+                tgateBuf=gpu.allocTemp(size_t(tileN)*8192*4);
+                tmixBuf=gpu.allocTemp(size_t(tileN)*2048*4);
+                tzBuf=gpu.allocTemp(size_t(tileN)*12288*4);
+                tbaBuf=gpu.allocTemp(size_t(tileN)*64*4);
+                tattnBuf=gpu.allocTemp(size_t(tileN)*4096*4);
+                tkBuf=gpu.allocTemp(size_t(tileN)*512*4);
+                tvBuf=gpu.allocTemp(size_t(tileN)*512*4);
+                tyBuf=gpu.allocTemp(size_t(tileN)*2048*4);
+                trouterBuf=gpu.allocTemp(size_t(tileN)*257*4);
+                tgdnBuf=gpu.allocTemp(size_t(tileN)*8256*4);
+            }
+            Buffer tX{txBuf}, tLo{tloBuf}, tLow{tlowBuf}, tGate{tgateBuf}, tMix{tmixBuf},
+                   tZ{tzBuf}, tBa{tbaBuf}, tAttn{tattnBuf}, tK{tkBuf}, tV{tvBuf}, tY{tyBuf}, tRouter{trouterBuf}, tGdn{tgdnBuf};
+
+            auto hcTile=[&](const Weights::HCWeights &hw,Buffer res,unsigned tn,Buffer loDst,Buffer mixDst){
+                gpu.runPipe(gpu.fast.group_norm,128,tn,{res,hw.norm,tX});
+                gpu.gemm(hw.down,tX,loDst,tn);
+                gpu.runPipe(gpu.fast.hc_low,256,tn,{loDst,tLow},{hw.down.rows,0});
+                gpu.gemm(hw.up,tLow,tGate,tn);
+                gpu.runPipe(gpu.fast.hc_mix,128,16*tn,{tX,tGate,mixDst});
+            };
 
             Buffer hiddenAll{hiddenBuf}, inputAll{inputBuf}, mixAll{mixBuf}, loAll{loBuf},
                    yAll{yBuf}, expertsAll{expBuf}, coeffAll{coeffBuf}, midAll{midBuf}, projAll{projBuf};
             Buffer groupBuf[2]={Buffer{gBuf0},Buffer{gBuf1}};
-            Buffer hitGroupBuf{hitGBuf};
+            Buffer spanBuf[2]={Buffer{spBuf0},Buffer{spBuf1}};
+            Buffer pairBuf[2]={Buffer{prBuf0},Buffer{prBuf1}};
+            Buffer hitGroupBuf{hitGBuf}, hitSpanBuf{hitSpBuf}, hitPairBuf{hitPrBuf};
 
             auto &model=active->model;
             embed(tokens.data()+pos,pos,N,hiddenAll);
@@ -588,66 +635,183 @@ struct Engine {
                             guard.pleGroup=nil;
                         }
                     }
-                    for(unsigned t=0;t<N;t+=MaxBatch){
-                        unsigned tn=std::min(MaxBatch,N-t);
-                        engram(tn,pos+t,inputAll.add(size_t(t)*2048*4),hiddenAll.add(size_t(t)*8192*4));
+                    if(useTileSgemm){
+                        auto &w1=model.lw[1];
+                        for(unsigned t=0;t<N;t+=tileN){
+                            const unsigned tn=std::min(tileN,N-t);
+                            Buffer inSlice=inputAll.add(size_t(t)*2048*4);
+                            Buffer hidSlice=hiddenAll.add(size_t(t)*8192*4);
+                            // Reuse tX (tileN*8192) as pleKey, tY (tileN*2048) as pleVal, tGate (tileN*8192) as pleGated.
+                            gpu.gemm(w1.pleKey,inSlice,tX,tn);
+                            gpu.gemm(w1.pleValue,inSlice,tY,tn);
+                            for(unsigned s=0;s<tn;s+=MaxBatch){
+                                unsigned sn=std::min(MaxBatch,tn-s);
+                                gpu.runPipe(gpu.fast.ple_gate,128,sn,
+                                    {hidSlice.add(size_t(s)*8192*4),tX.add(size_t(s)*8192*4),tY.add(size_t(s)*2048*4),
+                                     w1.pleNormQuery,w1.pleNormKey,w1.pleNormConv,tGate.add(size_t(s)*8192*4),pleHist},
+                                    {pos+t+s,sn});
+                                gpu.runPipe(gpu.fast.ple_conv,128,64*sn,
+                                    {hidSlice.add(size_t(s)*8192*4),tGate.add(size_t(s)*8192*4),pleHist,w1.pleConv1d},
+                                    {pos+t+s,sn});
+                            }
+                        }
+                    } else {
+                        for(unsigned t=0;t<N;t+=MaxBatch){
+                            unsigned tn=std::min(MaxBatch,N-t);
+                            engram(tn,pos+t,inputAll.add(size_t(t)*2048*4),hiddenAll.add(size_t(t)*8192*4));
+                        }
                     }
                 }
                 auto &w=model.lw[layer];
                 Cache &c=cache[layer];
-                for(unsigned t=0;t<N;t+=MaxBatch){
-                    const unsigned tn=std::min(MaxBatch,N-t);
-                    const unsigned tpos=pos+t;
-                    const Pair meta={tpos,tn};
-                    Buffer resTile=hiddenAll.add(size_t(t)*8192*4);
-                    hc(w.hcAttn,resTile,tn);
-                    if(layer%4!=3){
-                        gpu.mv(w.attnQkvGate,mix,z,tn);
-                        gpu.mv(w.ssmBetaAlpha,mix,ba,tn);
-                        gpu.runPipe(gpu.fast.gdn_prep,32,64*tn,{z,ba,w.ssmConv1d,w.ssmA,
-                                    w.ssmDtBias,c.conv,c.gdn[bank]},meta);
-                        gpu.runPipe(gpu.fast.gdn_step_prefill,128,1024,
-                                    {c.gdn[bank],c.state,attention,c.gdn[1-bank]},
-                                    {t==0?firstReplay:2u,tn},1,1,true,3);
-                        gpu.runPipe(gpu.fast.gdn_gate,32,32*tn,{attention,z,w.ssmNorm},meta);
-                        gpu.mv(w.ssmOut,attention,y,tn);
-                    } else {
-                        if(ctx>2051){
-                            gpu.mv(w.idxKProj,mix,c.raw.add((tpos%rawRows)*128*4),tn);
-                            bool sparse=(tpos+tn>2051);
-                            if(sparse) gpu.mv(w.idxQProj,mix,iq,tn);
-                            if(!visuals.empty())
-                                gpu.runPipe(gpu.fast.qsa_prepare_ring_vision,160,tn,
-                                            {c.raw,iq,w.idxKNorm,w.idxQNorm,c.pool,coordinates},meta,1,1,true,5);
-                            else gpu.runPipe(gpu.fast.qsa_prepare_ring,160,tn,
-                                             {c.raw,iq,w.idxKNorm,w.idxQNorm,c.pool},meta);
-                            if(sparse){
-                                gpu.runPipe(gpu.fast.qsa_score,256,(tpos+tn+31)/32,{c.pool,iq,scores},meta,tn);
-                                gpu.runPipe(gpu.fast.qsa_select,256,tn,{scores,selected},meta);
+                if(useTileSgemm){
+                    for(unsigned t=0;t<N;t+=tileN){
+                        const unsigned tn=std::min(tileN,N-t);
+                        Buffer resTile=hiddenAll.add(size_t(t)*8192*4);
+                        hcTile(w.hcAttn,resTile,tn,tLo,tMix);
+                        if(layer%4!=3){
+                            gpu.gemm(w.attnQkvGate,tMix,tZ,tn);
+                            gpu.gemm(w.ssmBetaAlpha,tMix,tBa,tn);
+                            // Prepare GDN conv inputs in 8-token sub-tiles (safe for the 16-row conv ring),
+                            // then advance GDN state across all tn tokens in a single register-resident pass.
+                            for(unsigned s=0;s<tn;s+=MaxBatch){
+                                const unsigned sn=std::min(MaxBatch,tn-s);
+                                gpu.runPipe(gpu.fast.gdn_prep,32,64*sn,
+                                    {tZ.add(size_t(s)*12288*4),tBa.add(size_t(s)*64*4),w.ssmConv1d,w.ssmA,
+                                     w.ssmDtBias,c.conv,tGdn.add(size_t(s)*8256*4)},{pos+t+s,sn});
                             }
+                            gpu.runPipe(gpu.fast.gdn_step_prefill,128,1024,
+                                {tGdn,c.state,tAttn,c.gdn[1-bank]},
+                                {t==0?firstReplay:2u,tn},1,1,true,3);
+                            gpu.runPipe(gpu.fast.gdn_gate,32,32*tn,{tAttn,tZ,w.ssmNorm},{pos+t,tn});
+                            gpu.gemm(w.ssmOut,tAttn,tY,tn);
+                        } else {
+                            gpu.gemm(w.attnK,tMix,tK,tn);
+                            gpu.gemm(w.attnV,tMix,tV,tn);
+                            gpu.gemm(w.attnQ,tMix,tZ,tn);
+                            if(pos+t+tn<=2051){
+                                // Dense attention: populate QSA ring in 8-token sub-tiles if ctx>2051,
+                                // and run attn_prep + attn_step over the whole tile in one dispatch.
+                                if(ctx>2051){
+                                    for(unsigned s=0;s<tn;s+=MaxBatch){
+                                        const unsigned sn=std::min(MaxBatch,tn-s);
+                                        const unsigned spos=pos+t+s;
+                                        gpu.mv(w.idxKProj,tMix.add(size_t(s)*2048*4),c.raw.add((spos%rawRows)*128*4),sn);
+                                        if(!visuals.empty())
+                                            gpu.runPipe(gpu.fast.qsa_prepare_ring_vision,160,sn,
+                                                        {c.raw,iq,w.idxKNorm,w.idxQNorm,c.pool,coordinates},{spos,sn},1,1,true,5);
+                                        else gpu.runPipe(gpu.fast.qsa_prepare_ring,160,sn,
+                                                         {c.raw,iq,w.idxKNorm,w.idxQNorm,c.pool},{spos,sn});
+                                    }
+                                }
+                                const Pair tmeta={pos+t,tn};
+                                if(!visuals.empty())
+                                    gpu.runPipe(gpu.fast.attn_prep_vision,32,18*tn,
+                                                {tZ,tK,tV,w.attnQNorm,w.attnKNorm,c.k,c.v,coordinates},tmeta,1,1,true,7);
+                                else gpu.runPipe(gpu.fast.attn_prep,32,18*tn,
+                                                 {tZ,tK,tV,w.attnQNorm,w.attnKNorm,c.k,c.v},tmeta);
+                                gpu.runPipe(gpu.fast.attn_step,256,16*tn,{tZ,c.k,c.v,tAttn,selected},tmeta);
+                            } else {
+                                for(unsigned s=0;s<tn;s+=MaxBatch){
+                                    const unsigned sn=std::min(MaxBatch,tn-s);
+                                    const unsigned spos=pos+t+s;
+                                    const Pair smeta={spos,sn};
+                                    Buffer subMix=tMix.add(size_t(s)*2048*4);
+                                    if(ctx>2051){
+                                        gpu.mv(w.idxKProj,subMix,c.raw.add((spos%rawRows)*128*4),sn);
+                                        bool sparse=(spos+sn>2051);
+                                        if(sparse) gpu.mv(w.idxQProj,subMix,iq,sn);
+                                        if(!visuals.empty())
+                                            gpu.runPipe(gpu.fast.qsa_prepare_ring_vision,160,sn,
+                                                        {c.raw,iq,w.idxKNorm,w.idxQNorm,c.pool,coordinates},smeta,1,1,true,5);
+                                        else gpu.runPipe(gpu.fast.qsa_prepare_ring,160,sn,
+                                                         {c.raw,iq,w.idxKNorm,w.idxQNorm,c.pool},smeta);
+                                        if(sparse){
+                                            gpu.runPipe(gpu.fast.qsa_score,256,(spos+sn+31)/32,{c.pool,iq,scores},smeta,sn);
+                                            gpu.runPipe(gpu.fast.qsa_select,256,sn,{scores,selected},smeta);
+                                        }
+                                    }
+                                    Buffer subZ=tZ.add(size_t(s)*8192*4);
+                                    Buffer subK=tK.add(size_t(s)*512*4), subV=tV.add(size_t(s)*512*4);
+                                    Buffer subAttn=tAttn.add(size_t(s)*4096*4);
+                                    if(!visuals.empty())
+                                        gpu.runPipe(gpu.fast.attn_prep_vision,32,18*sn,
+                                                    {subZ,subK,subV,w.attnQNorm,w.attnKNorm,c.k,c.v,coordinates},smeta,1,1,true,7);
+                                    else gpu.runPipe(gpu.fast.attn_prep,32,18*sn,
+                                                     {subZ,subK,subV,w.attnQNorm,w.attnKNorm,c.k,c.v},smeta);
+                                    gpu.runPipe(gpu.fast.attn_step,256,16*sn,{subZ,c.k,c.v,subAttn,selected},smeta);
+                                }
+                            }
+                            gpu.gemm(w.attnOutput,tAttn,tY,tn);
                         }
-                        gpu.mv(w.attnK,mix,k,tn);
-                        gpu.mv(w.attnV,mix,v,tn);
-                        gpu.mv(w.attnQ,mix,z,tn);
-                        if(!visuals.empty())
-                            gpu.runPipe(gpu.fast.attn_prep_vision,32,18*tn,
-                                        {z,k,v,w.attnQNorm,w.attnKNorm,c.k,c.v,coordinates},meta,1,1,true,7);
-                        else gpu.runPipe(gpu.fast.attn_prep,32,18*tn,
-                                         {z,k,v,w.attnQNorm,w.attnKNorm,c.k,c.v},meta);
-                        gpu.runPipe(gpu.fast.attn_step,256,16*tn,{z,c.k,c.v,attention,selected},meta);
-                        gpu.mv(w.attnOutput,attention,y,tn);
+                        gpu.runPipe(gpu.fast.inject,128,64*tn,{resTile,tY,tLo});
+                        Buffer loTile=loAll.add(size_t(t)*260*4);
+                        Buffer mixTile=mixAll.add(size_t(t)*2048*4);
+                        hcTile(w.hcFfn,resTile,tn,loTile,mixTile);
+                        gpu.runPipe(gpu.fast.moe_router_sgemm,128,9,
+                                    {mixTile,w.ffnGateInp,w.ffnGateInpSh,tRouter},{tn,0},(tn+31)/32,1);
+                        Buffer expTile=expertsAll.add(size_t(t)*8*4);
+                        Buffer coeffTile=coeffAll.add(size_t(t)*9*4);
+                        if(active->cache)
+                            gpu.runPipe(gpu.fast.moe_top8,32,tn,{tRouter,expTile,coeffTile});
+                        else
+                            gpu.runPipe(gpu.fast.moe_top8_direct,32,tn,{tRouter,expTile,coeffTile,routeError});
                     }
-                    gpu.runPipe(gpu.fast.inject,128,64*tn,{resTile,y,lo});
-                    Buffer loTile=loAll.add(size_t(t)*260*4);
-                    Buffer mixTile=mixAll.add(size_t(t)*2048*4);
-                    hc(w.hcFfn,resTile,tn,loTile,mixTile);
-                    gpu.runPipe(gpu.fast.moe_router,128,65,{mixTile,w.ffnGateInp,w.ffnGateInpSh,router},{},tn);
-                    Buffer expTile=expertsAll.add(size_t(t)*8*4);
-                    Buffer coeffTile=coeffAll.add(size_t(t)*9*4);
-                    if(active->cache)
-                        gpu.runPipe(gpu.fast.moe_top8,32,tn,{router,expTile,coeffTile});
-                    else
-                        gpu.runPipe(gpu.fast.moe_top8_direct,32,tn,{router,expTile,coeffTile,routeError});
+                } else {
+                    for(unsigned t=0;t<N;t+=MaxBatch){
+                        const unsigned tn=std::min(MaxBatch,N-t);
+                        const unsigned tpos=pos+t;
+                        const Pair meta={tpos,tn};
+                        Buffer resTile=hiddenAll.add(size_t(t)*8192*4);
+                        hc(w.hcAttn,resTile,tn);
+                        if(layer%4!=3){
+                            gpu.mv(w.attnQkvGate,mix,z,tn);
+                            gpu.mv(w.ssmBetaAlpha,mix,ba,tn);
+                            gpu.runPipe(gpu.fast.gdn_prep,32,64*tn,{z,ba,w.ssmConv1d,w.ssmA,
+                                        w.ssmDtBias,c.conv,c.gdn[bank]},meta);
+                            gpu.runPipe(gpu.fast.gdn_step_prefill,128,1024,
+                                        {c.gdn[bank],c.state,attention,c.gdn[1-bank]},
+                                        {t==0?firstReplay:2u,tn},1,1,true,3);
+                            gpu.runPipe(gpu.fast.gdn_gate,32,32*tn,{attention,z,w.ssmNorm},meta);
+                            gpu.mv(w.ssmOut,attention,y,tn);
+                        } else {
+                            if(ctx>2051){
+                                gpu.mv(w.idxKProj,mix,c.raw.add((tpos%rawRows)*128*4),tn);
+                                bool sparse=(tpos+tn>2051);
+                                if(sparse) gpu.mv(w.idxQProj,mix,iq,tn);
+                                if(!visuals.empty())
+                                    gpu.runPipe(gpu.fast.qsa_prepare_ring_vision,160,tn,
+                                                {c.raw,iq,w.idxKNorm,w.idxQNorm,c.pool,coordinates},meta,1,1,true,5);
+                                else gpu.runPipe(gpu.fast.qsa_prepare_ring,160,tn,
+                                                 {c.raw,iq,w.idxKNorm,w.idxQNorm,c.pool},meta);
+                                if(sparse){
+                                    gpu.runPipe(gpu.fast.qsa_score,256,(tpos+tn+31)/32,{c.pool,iq,scores},meta,tn);
+                                    gpu.runPipe(gpu.fast.qsa_select,256,tn,{scores,selected},meta);
+                                }
+                            }
+                            gpu.mv(w.attnK,mix,k,tn);
+                            gpu.mv(w.attnV,mix,v,tn);
+                            gpu.mv(w.attnQ,mix,z,tn);
+                            if(!visuals.empty())
+                                gpu.runPipe(gpu.fast.attn_prep_vision,32,18*tn,
+                                            {z,k,v,w.attnQNorm,w.attnKNorm,c.k,c.v,coordinates},meta,1,1,true,7);
+                            else gpu.runPipe(gpu.fast.attn_prep,32,18*tn,
+                                             {z,k,v,w.attnQNorm,w.attnKNorm,c.k,c.v},meta);
+                            gpu.runPipe(gpu.fast.attn_step,256,16*tn,{z,c.k,c.v,attention,selected},meta);
+                            gpu.mv(w.attnOutput,attention,y,tn);
+                        }
+                        gpu.runPipe(gpu.fast.inject,128,64*tn,{resTile,y,lo});
+                        Buffer loTile=loAll.add(size_t(t)*260*4);
+                        Buffer mixTile=mixAll.add(size_t(t)*2048*4);
+                        hc(w.hcFfn,resTile,tn,loTile,mixTile);
+                        gpu.runPipe(gpu.fast.moe_router,128,65,{mixTile,w.ffnGateInp,w.ffnGateInpSh,router},{},tn);
+                        Buffer expTile=expertsAll.add(size_t(t)*8*4);
+                        Buffer coeffTile=coeffAll.add(size_t(t)*9*4);
+                        if(active->cache)
+                            gpu.runPipe(gpu.fast.moe_top8,32,tn,{router,expTile,coeffTile});
+                        else
+                            gpu.runPipe(gpu.fast.moe_top8_direct,32,tn,{router,expTile,coeffTile,routeError});
+                    }
                 }
                 gpu.finish();
                 if(layer==1){ inputBuf=nil; inputAll={}; }
@@ -655,7 +819,7 @@ struct Engine {
                     active->cache->releaseVolatileLayer();
                     if(cancelled && cancelled()) return false;
                     if(!active->cache->prefillLayer(gpu,layer,expertsAll.data<unsigned>(),N,
-                            mixAll,midAll,projAll,groupBuf,hitGroupBuf,w,cancelled))
+                            mixAll,midAll,projAll,groupBuf,hitGroupBuf,spanBuf,pairBuf,hitSpanBuf,hitPairBuf,w,cancelled))
                         return false;
                 } else {
                     if(routeError.buf && *routeError.data<unsigned>())
@@ -679,21 +843,53 @@ struct Engine {
                             pairToken[kk]=t;
                             pairSlot[kk]=t*9+r;
                         }
+                    const bool useMoESgemm=(N>=32 && gpu.fast.moe_span_gate_up[qi] && gpu.fast.moe_span_down[qi]);
+                    auto *spans=spanBuf[0].data<MoEGroupSpan>();
+                    auto *pairs=pairBuf[0].data<MoETokenSlot>();
                     auto *items=groupBuf[0].data<MoEGroupItem>();
-                    unsigned itemCount=0;
+                    unsigned spanCount=0, pairOff=0, itemCount=0;
                     for(unsigned e=0;e<256;++e){
-                        for(unsigned p=offsets[e];p<offsets[e+1];++p)
-                            items[itemCount++]={e,pairToken[p],pairSlot[p]};
+                        if(!counts[e]) continue;
+                        if(useMoESgemm && counts[e]>=4){
+                            for(unsigned p=offsets[e];p<offsets[e+1];p+=32){
+                                unsigned sc=std::min(32u,offsets[e+1]-p);
+                                if(sc>=4){
+                                    spans[spanCount++]={e,pairOff,sc,0};
+                                    for(unsigned q=0;q<sc;++q)
+                                        pairs[pairOff++]={pairToken[p+q],pairSlot[p+q]};
+                                } else {
+                                    for(unsigned q=0;q<sc;++q)
+                                        items[itemCount++]={e,pairToken[p+q],pairSlot[p+q]};
+                                }
+                            }
+                        } else {
+                            for(unsigned p=offsets[e];p<offsets[e+1];++p)
+                                items[itemCount++]={e,pairToken[p],pairSlot[p]};
+                        }
                     }
                     gpu.start();
-                    for(unsigned t=0;t<N;t+=MaxBatch){
-                        unsigned b=std::min(MaxBatch,N-t);
-                        gpu.runPipe(gpu.fast.moe_shared_gate_up[b-1],64,128,
-                                {mixAll.add(size_t(t)*2048*4),w.ffnGateSh,w.ffnUpSh,midAll.add(size_t(t)*9*512*4)},
-                                {},1,1,false);
-                        gpu.runPipe(gpu.fast.moe_shared_down[b-1],64,256,
-                                {midAll.add(size_t(t)*9*512*4),w.ffnDownSh,projAll.add(size_t(t)*9*2048*4)},
-                                {},1,1,false);
+                    if(N>=32 && gpu.fast.moe_shared_gate_up_sgemm && gpu.fast.moe_shared_down_sgemm){
+                        const unsigned nTiles=(N+31)/32;
+                        gpu.runPipe(gpu.fast.moe_shared_gate_up_sgemm,128,16,
+                                {mixAll,w.ffnGateSh,w.ffnUpSh,midAll},{N,0},nTiles,1);
+                        gpu.runPipe(gpu.fast.moe_shared_down_sgemm,128,32,
+                                {midAll,w.ffnDownSh,projAll},{N,0},nTiles,1);
+                    } else {
+                        for(unsigned t=0;t<N;t+=MaxBatch){
+                            unsigned b=std::min(MaxBatch,N-t);
+                            gpu.runPipe(gpu.fast.moe_shared_gate_up[b-1],64,128,
+                                    {mixAll.add(size_t(t)*2048*4),w.ffnGateSh,w.ffnUpSh,midAll.add(size_t(t)*9*512*4)},
+                                    {},1,1,false);
+                            gpu.runPipe(gpu.fast.moe_shared_down[b-1],64,256,
+                                    {midAll.add(size_t(t)*9*512*4),w.ffnDownSh,projAll.add(size_t(t)*9*2048*4)},
+                                    {},1,1,false);
+                        }
+                    }
+                    if(spanCount){
+                        gpu.runPipe(gpu.fast.moe_span_gate_up[qi],128,16,
+                                {mixAll,spanBuf[0],pairBuf[0],w.ffnGateExps,w.ffnUpExps,midAll},{},spanCount,1,false);
+                        gpu.runPipe(gpu.fast.moe_span_down[qi],128,32,
+                                {midAll,spanBuf[0],pairBuf[0],w.ffnDownExps,projAll},{},spanCount,1,false);
                     }
                     if(itemCount){
                         gpu.runPipe(gpu.fast.moe_group_gate_up[qi],64,128,
@@ -728,16 +924,61 @@ struct Engine {
                 memcpy(shifted.data(),lastHidden,8192*4);
                 if(firstTile>1) memcpy(shifted.data()+8192,hiddenAll.data(),size_t(firstTile-1)*8192*4);
                 startBatch();
-                for(unsigned t=0;t<N;t+=MaxBatch){
-                    const unsigned tn=std::min(MaxBatch,N-t);
-                    Buffer fromBuf=(t==0) ? shifted : hiddenAll.add(size_t(t-1)*8192*4);
-                    Buffer embBuf=projAll.add(size_t(t)*8192*4);
-                    gpu.runPipe(gpu.fast.join_mtp,128,tn,{fromBuf,embBuf,w40.nextnHNorm,w40.nextnENorm,paired});
-                    for(unsigned kk=0;kk<tn;kk+=2){
-                        gpu.mv(w40.nextnEHProj,paired.add(kk*16384*4),
-                               draftHidden.add(kk*8192*4),4*std::min(2u,tn-kk));
+                if(useTileSgemm){
+                    // Use tZ (tileN*12288 >= tileN/2*16384 -> tile of up to 32 tokens) for MTP KV catch-up.
+                    const unsigned mtpTile=std::min(32u,tileN);
+                    Cache &c40=cache[40];
+                    for(unsigned t=0;t<N;t+=mtpTile){
+                        const unsigned tn=std::min(mtpTile,N-t);
+                        Buffer embBuf=projAll.add(size_t(t)*8192*4);
+                        if(t==0){
+                            // Position 0 needs lastHidden; run first token or copy into tX.
+                            gpu.runPipe(gpu.fast.join_mtp,128,1,{shifted,embBuf,w40.nextnHNorm,w40.nextnENorm,tZ});
+                            if(tn>1)
+                                gpu.runPipe(gpu.fast.join_mtp,128,tn-1,
+                                    {hiddenAll,embBuf.add(8192*4),w40.nextnHNorm,w40.nextnENorm,tZ.add(16384*4)});
+                        } else {
+                            gpu.runPipe(gpu.fast.join_mtp,128,tn,
+                                {hiddenAll.add(size_t(t-1)*8192*4),embBuf,w40.nextnHNorm,w40.nextnENorm,tZ});
+                        }
+                        // Reuse tGate (tileN*8192) as draftHidden for tn tokens (4*tn rows of width 4096).
+                        gpu.gemm(w40.nextnEHProj,tZ,tGate,4*tn);
+                        hcTile(w40.hcAttn,tGate,tn,tLo,tMix);
+                        gpu.gemm(w40.attnK,tMix,tK,tn);
+                        gpu.gemm(w40.attnV,tMix,tV,tn);
+                        for(unsigned s=0;s<tn;s+=MaxBatch){
+                            const unsigned sn=std::min(MaxBatch,tn-s);
+                            const unsigned spos=pos+t+s;
+                            const Pair smeta={spos,sn};
+                            if(ctx>2051){
+                                gpu.mv(w40.idxKProj,tMix.add(size_t(s)*2048*4),c40.raw.add((spos%rawRows)*128*4),sn);
+                                if(!visuals.empty())
+                                    gpu.runPipe(gpu.fast.qsa_prepare_ring_vision,160,sn,
+                                                {c40.raw,iq,w40.idxKNorm,w40.idxQNorm,c40.pool,coordinates},smeta,1,1,true,5);
+                                else gpu.runPipe(gpu.fast.qsa_prepare_ring,160,sn,
+                                                 {c40.raw,iq,w40.idxKNorm,w40.idxQNorm,c40.pool},smeta);
+                            }
+                            if(!visuals.empty())
+                                gpu.runPipe(gpu.fast.attn_prep_vision,32,2*sn,
+                                            {z,tK.add(size_t(s)*512*4),tV.add(size_t(s)*512*4),
+                                             w40.attnQNorm,w40.attnKNorm,c40.k,c40.v,coordinates},smeta,1,1,true,7);
+                            else gpu.runPipe(gpu.fast.attn_prep,32,2*sn,
+                                             {z,tK.add(size_t(s)*512*4),tV.add(size_t(s)*512*4),
+                                              w40.attnQNorm,w40.attnKNorm,c40.k,c40.v},smeta);
+                        }
                     }
-                    block(40,draftHidden,pos+t,tn,true);
+                } else {
+                    for(unsigned t=0;t<N;t+=MaxBatch){
+                        const unsigned tn=std::min(MaxBatch,N-t);
+                        Buffer fromBuf=(t==0) ? shifted : hiddenAll.add(size_t(t-1)*8192*4);
+                        Buffer embBuf=projAll.add(size_t(t)*8192*4);
+                        gpu.runPipe(gpu.fast.join_mtp,128,tn,{fromBuf,embBuf,w40.nextnHNorm,w40.nextnENorm,paired});
+                        for(unsigned kk=0;kk<tn;kk+=2){
+                            gpu.mv(w40.nextnEHProj,paired.add(kk*16384*4),
+                                   draftHidden.add(kk*8192*4),4*std::min(2u,tn-kk));
+                        }
+                        block(40,draftHidden,pos+t,tn,true);
+                    }
                 }
                 finishBatch();
                 memcpy(lastHidden,hiddenAll.data()+size_t(N-1)*8192,8192*4);

@@ -233,6 +233,8 @@ struct Buffer {
 struct Pair { uint32_t x,y; };
 struct Quad { uint32_t x,y,z,w; };
 struct MoEGroupItem { uint32_t expert, token, slot; };
+struct MoEGroupSpan { uint32_t expert, offset, count, pad; };
+struct MoETokenSlot { uint32_t token, slot; };
 // Check at batch boundaries so a local run yields under memory pressure.
 inline void checkPressure() {
     using namespace std::chrono;
@@ -259,13 +261,16 @@ struct Device {
     struct FastPipes {
         id<MTLComputePipelineState> group_norm, hc_low, hc_mix, inject,
             ple_gate, ple_conv, join_mtp,
+            q8_sgemm, bf_sgemm,
             gdn_prep, gdn_step_single, gdn_step_prefill, gdn_gate,
             qsa_prepare_ring, qsa_prepare_ring_vision, qsa_score, qsa_select,
             attn_prep, attn_prep_vision, attn_step,
-            moe_router, moe_top8, moe_top8_direct, moe_sum,
+            moe_router, moe_router_sgemm, moe_top8, moe_top8_direct, moe_sum,
             mtp_gate_up_cached, mtp_down_cached, mtp_gate_up_masked, mtp_down_masked,
             moe_gate_up[3], moe_down[3], moe_gate_up_v2[3], moe_down_v2[3],
             moe_group_gate_up[3], moe_group_down[3], moe_group_gate_up_v2[3], moe_group_down_v2[3],
+            moe_span_gate_up[3], moe_span_down[3], moe_span_gate_up_v2[3], moe_span_down_v2[3],
+            moe_shared_gate_up_sgemm, moe_shared_down_sgemm,
             moe_shared_gate_up[MaxBatch], moe_shared_down[MaxBatch];
     } fast{};
     id<MTLCommandBuffer> cmd, lastSubmitted;
@@ -297,10 +302,11 @@ struct Device {
         fast={
             get("group_norm"), get("hc_low"), get("hc_mix"), get("inject"),
             get("ple_gate"), get("ple_conv"), get("join_mtp"),
+            get("q8_sgemm"), get("bf_sgemm"),
             get("gdn_prep"), get("gdn_step_single"), get("gdn_step_prefill"), get("gdn_gate"),
             get("qsa_prepare_ring"), get("qsa_prepare_ring_vision"), get("qsa_score"), get("qsa_select"),
             get("attn_prep"), get("attn_prep_vision"), get("attn_step"),
-            get("moe_router"), get("moe_top8"), get("moe_top8_direct"), get("moe_sum"),
+            get("moe_router"), get("moe_router_sgemm"), get("moe_top8"), get("moe_top8_direct"), get("moe_sum"),
             get("mtp_gate_up_cached"), get("mtp_down_cached"), get("mtp_gate_up_masked"), get("mtp_down_masked"),
             {get("moe_gate_up"), get("moe_gate_up_q4"), get("moe_gate_up_iq2")},
             {get("moe_down"), get("moe_down_q4"), get("moe_down_iq2")},
@@ -310,6 +316,11 @@ struct Device {
             {get("moe_group_down"), get("moe_group_down_q4"), get("moe_group_down_iq2")},
             {get("moe_group_gate_up_v2"), get("moe_group_gate_up_q4_v2"), get("moe_group_gate_up_iq2_v2")},
             {get("moe_group_down_v2"), get("moe_group_down_q4_v2"), get("moe_group_down_iq2_v2")},
+            {get("moe_span_gate_up"), get("moe_span_gate_up_q4"), get("moe_span_gate_up_iq2")},
+            {get("moe_span_down"), get("moe_span_down_q4"), get("moe_span_down_iq2")},
+            {get("moe_span_gate_up_v2"), get("moe_span_gate_up_q4_v2"), get("moe_span_gate_up_iq2_v2")},
+            {get("moe_span_down_v2"), get("moe_span_down_q4_v2"), get("moe_span_down_iq2_v2")},
+            get("moe_shared_gate_up_sgemm"), get("moe_shared_down_sgemm"),
             {}, {}
         };
         for(unsigned b=1;b<=MaxBatch;++b){
@@ -404,6 +415,22 @@ struct Device {
             return;
         }
         run((w.type==8?"q8_":"bf_")+std::to_string(batch),128,n/4,{w,x,y},{w.width,n});
+    }
+    // Batched dense projection for prefill tiles (batch >= 16 uses 64x32 simdgroup_float8x8 SGEMM).
+    void gemm(Buffer w, Buffer x, Buffer y, unsigned batch, unsigned rows=0){
+        unsigned n=rows?rows:w.rows;
+        if(!batch || n%4 || w.width%256 || n>w.rows || (w.type!=8 && w.type!=30))
+            throw runtime_error("Invalid projection shape");
+        auto pipe=w.type==8?fast.q8_sgemm:fast.bf_sgemm;
+        if(batch>=16 && pipe){
+            Quad shape={w.width,n,batch,0};
+            runPipeMasked(pipe,128,(n+63)/64,{w,x,y},shape,(batch+31)/32,1);
+            return;
+        }
+        for(unsigned t=0;t<batch;t+=MaxBatch){
+            unsigned b=std::min(MaxBatch,batch-t);
+            mv(w,x.add(size_t(t)*w.width*4),y.add(size_t(t)*n*4),b,n);
+        }
     }
 };
 
@@ -517,6 +544,7 @@ struct Weights {
                 current=[gpu.dev newBufferWithBytesNoCopy:(char*)file.base+begin length:end-begin
                                               options:MTLResourceStorageModeShared deallocator:nil];
                 if(!current) throw ResourcePause("Metal could not load the mapped weights. Try this message again later.");
+                if(!progress) madvise((char*)file.base+begin,end-begin,MADV_WILLNEED);
                 [views addObject:current];
                 boundBytes+=end-begin;
             }

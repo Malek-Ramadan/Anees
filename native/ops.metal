@@ -171,6 +171,127 @@ inline void product_v2(device const uchar *raw, device const float4 *x, device f
 #define TWO_V2(n) PROJ_V2(q8v2_##n,n,false) PROJ_V2(bfv2_##n,n,true)
 TWO_V2(1) TWO_V2(2) TWO_V2(3) TWO_V2(4) TWO_V2(5) TWO_V2(6) TWO_V2(7) TWO_V2(8)
 
+// 2D-tiled simdgroup_float8x8 GEMM for prompt prefill (64 rows x 32 tokens, BK=32).
+// Reads each dense weight block once per 32 tokens and runs on Apple GPU matrix units.
+template<bool BF>
+inline void sgemm_64x32_impl(
+        device const uchar *raw, device const float *x, device float *out,
+        uint4 shape, uint2 tgid, uint tid, ushort sg,
+        threadgroup float *shW, threadgroup float *shX) {
+    const uint width = shape.x, rows = shape.y, n = shape.z;
+    const uint kSteps = width >> 5;
+    const uint row0 = tgid.x * 64;
+    const uint tok0 = tgid.y * 32;
+    if (row0 >= rows || tok0 >= n) return;
+
+    const uint sg_r = (sg >> 1) * 32;
+    const uint sg_c = (sg & 1) * 16;
+    simdgroup_float8x8 acc[4][2];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
+
+    const uint wr = tid >> 2;
+    const uint wk = (tid & 3) * 8;
+    const uint xt = tid >> 2;
+    const uint xk = (tid & 3) * 8;
+    const uint gTok = tok0 + xt;
+
+    for (uint kb = 0; kb < kSteps; ++kb) {
+        #pragma unroll
+        for (uint halfR = 0; halfR < 2; ++halfR) {
+            const uint lr = wr + halfR * 32;
+            const uint gr = row0 + lr;
+            if (gr < rows) {
+                float4 a, b;
+                if (BF) {
+                    device const bfloat4 *v = (device const bfloat4 *)raw + (gr * width + kb * 32 + wk) / 4;
+                    a = float4(v[0]); b = float4(v[1]);
+                } else {
+                    device const block_q8_0 &blk = ((device const block_q8_0 *)raw)[gr * kSteps + kb];
+                    const float d = float(blk.d);
+                    device const packed_char4 *q = (device const packed_char4 *)(blk.qs + wk);
+                    a = float4(char4(q[0])) * d; b = float4(char4(q[1])) * d;
+                }
+                shW[lr * 36 + wk + 0] = a.x; shW[lr * 36 + wk + 1] = a.y;
+                shW[lr * 36 + wk + 2] = a.z; shW[lr * 36 + wk + 3] = a.w;
+                shW[lr * 36 + wk + 4] = b.x; shW[lr * 36 + wk + 5] = b.y;
+                shW[lr * 36 + wk + 6] = b.z; shW[lr * 36 + wk + 7] = b.w;
+            } else {
+                #pragma unroll
+                for (uint u = 0; u < 8; ++u) shW[lr * 36 + wk + u] = 0.f;
+            }
+        }
+        if (gTok < n) {
+            device const float4 *xp = (device const float4 *)(x + gTok * width + kb * 32 + xk);
+            const float4 a = xp[0], b = xp[1];
+            shX[(xk + 0) * 36 + xt] = a.x; shX[(xk + 1) * 36 + xt] = a.y;
+            shX[(xk + 2) * 36 + xt] = a.z; shX[(xk + 3) * 36 + xt] = a.w;
+            shX[(xk + 4) * 36 + xt] = b.x; shX[(xk + 5) * 36 + xt] = b.y;
+            shX[(xk + 6) * 36 + xt] = b.z; shX[(xk + 7) * 36 + xt] = b.w;
+        } else {
+            #pragma unroll
+            for (uint u = 0; u < 8; ++u) shX[(xk + u) * 36 + xt] = 0.f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint k = 0; k < 32; k += 8) {
+            simdgroup_float8x8 b0, b1;
+            simdgroup_load(b0, shX + k * 36 + (sg_c + 0), 36);
+            simdgroup_load(b1, shX + k * 36 + (sg_c + 8), 36);
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i) {
+                simdgroup_float8x8 a;
+                simdgroup_load(a, shW + (sg_r + i * 8) * 36 + k, 36);
+                simdgroup_multiply_accumulate(acc[i][0], a, b0, acc[i][0]);
+                simdgroup_multiply_accumulate(acc[i][1], a, b1, acc[i][1]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        simdgroup_store(acc[i][0], shW + (sg_r + i * 8) * 36 + (sg_c + 0), 36);
+        simdgroup_store(acc[i][1], shW + (sg_r + i * 8) * 36 + (sg_c + 8), 36);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gTok < n) {
+        #pragma unroll
+        for (uint halfR = 0; halfR < 2; ++halfR) {
+            const uint rBase = halfR * 32 + wk;
+            #pragma unroll
+            for (uint u = 0; u < 8; ++u) {
+                const uint r = rBase + u;
+                if (row0 + r < rows) out[gTok * rows + (row0 + r)] = shW[r * 36 + xt];
+            }
+        }
+    }
+}
+
+kernel void q8_sgemm(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
+                     device float *dst [[buffer(2)]], constant uint4 &shape [[buffer(3)]],
+                     uint2 tgid [[threadgroup_position_in_grid]],
+                     uint tid [[thread_index_in_threadgroup]],
+                     ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float shW[64 * 36];
+    threadgroup float shX[32 * 36];
+    sgemm_64x32_impl<false>(w, x, dst, shape, tgid, tid, sg, shW, shX);
+}
+
+kernel void bf_sgemm(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
+                     device float *dst [[buffer(2)]], constant uint4 &shape [[buffer(3)]],
+                     uint2 tgid [[threadgroup_position_in_grid]],
+                     uint tid [[thread_index_in_threadgroup]],
+                     ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float shW[64 * 36];
+    threadgroup float shX[32 * 36];
+    sgemm_64x32_impl<true>(w, x, dst, shape, tgid, tid, sg, shW, shX);
+}
+
 // One simdgroup owns a complete residual stream. 32 lanes x 16 float4 = 2048.
 inline float rms2048(device const float4 *x, uint lane) {
     float sum=0;

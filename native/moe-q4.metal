@@ -65,11 +65,11 @@ inline device const block_q4k *q4_retained_ext(uint j,
         device const block_q4k *p8, device const block_q4k *p9) {
     constexpr uint stride = 3 * 4096;
     if (j < 16) return q4_retained(j, p0, p1, p2, p3, p4);
-    if (j < 24) return p5 + (j - 16) * stride;
-    if (j < 32) return p6 + (j - 24) * stride;
-    if (j < 48) return p7 + (j - 32) * stride;
-    if (j < 64) return p8 + (j - 48) * stride;
-    return p9 + (j - 64) * stride;
+    if (j < 32) return p5 + (j - 16) * stride;
+    if (j < 48) return p6 + (j - 32) * stride;
+    if (j < 64) return p7 + (j - 48) * stride;
+    if (j < 96) return p8 + (j - 64) * stride;
+    return p9 + (j - 96) * stride;
 }
 
 // Only the paged kernels remap routed IDs into scratch and retained banks.
@@ -403,4 +403,287 @@ kernel void moe_group_down_q4_v2(
     down = expert >= 64 ? q4_retained_ext(expert - 64, p0,p1,p2,p3,p4,p5,p6,p7,p8,p9) + 8192
                         : down + expert * 4096;
     moe_group_down_q4_core(mid, item, down, projected, 2 * gid.x + sg, lane);
+}
+
+inline void q4_dequant8(device const block_q4k &b, uint g, uint off8, thread float *dst) {
+    const uint pair = g >> 1;
+    const uint hi = g & 1;
+    const uint j = pair & 1;
+    ushort s = b.scales[j], m = b.scales[j + 2];
+    if (pair >= 2) {
+        const ushort packed = b.scales[j + 4];
+        s = (packed & 0x0f0fu) | ((s >> 2) & 0x3030u);
+        m = ((packed >> 4) & 0x0f0fu) | ((m >> 2) & 0x3030u);
+    } else {
+        s &= 0x3f3fu;
+        m &= 0x3f3fu;
+    }
+    const uchar2 sc2 = as_type<uchar2>(s);
+    const uchar2 mn2 = as_type<uchar2>(m);
+    const float sc = float(b.d) * float(hi ? sc2.y : sc2.x);
+    const float mn = float(b.dmin) * float(hi ? mn2.y : mn2.x);
+    const uint qidx = pair * 8 + (off8 >> 2);
+    const uchar4 q0 = b.qs[qidx], q1 = b.qs[qidx + 1];
+    const float4 v0 = float4(hi ? (q0 >> 4) : (q0 & 15)) * sc - mn;
+    const float4 v1 = float4(hi ? (q1 >> 4) : (q1 & 15)) * sc - mn;
+    dst[0] = v0.x; dst[1] = v0.y; dst[2] = v0.z; dst[3] = v0.w;
+    dst[4] = v1.x; dst[5] = v1.y; dst[6] = v1.z; dst[7] = v1.w;
+}
+
+inline void moe_span_gate_up_q4_core(
+        device const float *x, device const MoEGroupSpan &sp, device const MoETokenSlot *pairs,
+        device const block_q4k *gate, device const block_q4k *up, device float *mid,
+        uint2 tgid, uint tid, ushort sg,
+        threadgroup float *shW, threadgroup float *shX,
+        threadgroup uint *shTok, threadgroup uint *shSlot) {
+    const uint row0 = tgid.x * 32;
+    if (tid < 32) {
+        if (tid < sp.count) { shTok[tid] = pairs[sp.offset + tid].token; shSlot[tid] = pairs[sp.offset + tid].slot; }
+        else { shTok[tid] = 0; shSlot[tid] = 0; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint sg_r = (sg >> 1) * 16;
+    const uint sg_c = (sg & 1) * 16;
+    simdgroup_float8x8 accG[2][2], accU[2][2];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            accG[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
+            accU[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
+        }
+
+    const uint wr = tid >> 2, wk = (tid & 3) * 8;
+    const uint xt = tid >> 2, xk = (tid & 3) * 8;
+    const bool validTok = xt < sp.count;
+    const uint tokIdx = shTok[xt];
+
+    for (uint ks = 0; ks < 64; ++ks) {
+        const uint qb = ks >> 3, g = ks & 7;
+        if (validTok) {
+            device const float4 *xp = (device const float4 *)(x + tokIdx * 2048 + ks * 32 + xk);
+            const float4 a = xp[0], b = xp[1];
+            shX[(xk + 0) * 36 + xt] = a.x; shX[(xk + 1) * 36 + xt] = a.y;
+            shX[(xk + 2) * 36 + xt] = a.z; shX[(xk + 3) * 36 + xt] = a.w;
+            shX[(xk + 4) * 36 + xt] = b.x; shX[(xk + 5) * 36 + xt] = b.y;
+            shX[(xk + 6) * 36 + xt] = b.z; shX[(xk + 7) * 36 + xt] = b.w;
+        } else {
+            #pragma unroll
+            for (uint u = 0; u < 8; ++u) shX[(xk + u) * 36 + xt] = 0.f;
+        }
+        float tmp[8];
+        q4_dequant8(gate[(row0 + wr) * 8 + qb], g, wk, tmp);
+        #pragma unroll
+        for (uint u = 0; u < 8; ++u) shW[wr * 36 + wk + u] = tmp[u];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint k = 0; k < 32; k += 8) {
+            simdgroup_float8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, shW + (sg_r + 0) * 36 + k, 36);
+            simdgroup_load(a1, shW + (sg_r + 8) * 36 + k, 36);
+            simdgroup_load(b0, shX + k * 36 + (sg_c + 0), 36);
+            simdgroup_load(b1, shX + k * 36 + (sg_c + 8), 36);
+            simdgroup_multiply_accumulate(accG[0][0], a0, b0, accG[0][0]);
+            simdgroup_multiply_accumulate(accG[0][1], a0, b1, accG[0][1]);
+            simdgroup_multiply_accumulate(accG[1][0], a1, b0, accG[1][0]);
+            simdgroup_multiply_accumulate(accG[1][1], a1, b1, accG[1][1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        q4_dequant8(up[(row0 + wr) * 8 + qb], g, wk, tmp);
+        #pragma unroll
+        for (uint u = 0; u < 8; ++u) shW[wr * 36 + wk + u] = tmp[u];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint k = 0; k < 32; k += 8) {
+            simdgroup_float8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, shW + (sg_r + 0) * 36 + k, 36);
+            simdgroup_load(a1, shW + (sg_r + 8) * 36 + k, 36);
+            simdgroup_load(b0, shX + k * 36 + (sg_c + 0), 36);
+            simdgroup_load(b1, shX + k * 36 + (sg_c + 8), 36);
+            simdgroup_multiply_accumulate(accU[0][0], a0, b0, accU[0][0]);
+            simdgroup_multiply_accumulate(accU[0][1], a0, b1, accU[0][1]);
+            simdgroup_multiply_accumulate(accU[1][0], a1, b0, accU[1][0]);
+            simdgroup_multiply_accumulate(accU[1][1], a1, b1, accU[1][1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(accG[0][0], shW + (sg_r + 0) * 36 + (sg_c + 0), 36);
+    simdgroup_store(accG[0][1], shW + (sg_r + 0) * 36 + (sg_c + 8), 36);
+    simdgroup_store(accG[1][0], shW + (sg_r + 8) * 36 + (sg_c + 0), 36);
+    simdgroup_store(accG[1][1], shW + (sg_r + 8) * 36 + (sg_c + 8), 36);
+    simdgroup_store(accU[0][0], shX + (sg_r + 0) * 36 + (sg_c + 0), 36);
+    simdgroup_store(accU[0][1], shX + (sg_r + 0) * 36 + (sg_c + 8), 36);
+    simdgroup_store(accU[1][0], shX + (sg_r + 8) * 36 + (sg_c + 0), 36);
+    simdgroup_store(accU[1][1], shX + (sg_r + 8) * 36 + (sg_c + 8), 36);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (validTok) {
+        const uint dstBase = shSlot[xt] * 512 + row0 + xk;
+        #pragma unroll
+        for (uint u = 0; u < 8; ++u)
+            mid[dstBase + u] = silu(shW[(xk + u) * 36 + xt]) * shX[(xk + u) * 36 + xt];
+    }
+}
+
+kernel void moe_span_gate_up_q4(
+        device const float *x                [[buffer(0)]],
+        device const MoEGroupSpan *spans     [[buffer(1)]],
+        device const MoETokenSlot *pairs     [[buffer(2)]],
+        device const block_q4k *gate         [[buffer(3)]],
+        device const block_q4k *up           [[buffer(4)]],
+        device float *mid                    [[buffer(5)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float shW[32 * 36], shX[32 * 36];
+    threadgroup uint shTok[32], shSlot[32];
+    device const MoEGroupSpan &sp = spans[tgid.y];
+    const uint expert = sp.expert;
+    moe_span_gate_up_q4_core(x, sp, pairs, gate + expert * 4096, up + expert * 4096, mid, tgid, tid, sg, shW, shX, shTok, shSlot);
+}
+
+kernel void moe_span_gate_up_q4_v2(
+        device const float *x                [[buffer(0)]],
+        device const MoEGroupSpan *spans     [[buffer(1)]],
+        device const MoETokenSlot *pairs     [[buffer(2)]],
+        device const block_q4k *gate         [[buffer(3)]],
+        device const block_q4k *up           [[buffer(4)]],
+        device float *mid                    [[buffer(5)]],
+        device const block_q4k *p0 [[buffer(6)]],  device const block_q4k *p1 [[buffer(7)]],
+        device const block_q4k *p2 [[buffer(8)]],  device const block_q4k *p3 [[buffer(9)]],
+        device const block_q4k *p4 [[buffer(10)]], device const block_q4k *p5 [[buffer(11)]],
+        device const block_q4k *p6 [[buffer(12)]], device const block_q4k *p7 [[buffer(13)]],
+        device const block_q4k *p8 [[buffer(14)]], device const block_q4k *p9 [[buffer(15)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float shW[32 * 36], shX[32 * 36];
+    threadgroup uint shTok[32], shSlot[32];
+    device const MoEGroupSpan &sp = spans[tgid.y];
+    const uint expert = sp.expert;
+    if (expert >= 64) {
+        gate = q4_retained_ext(expert - 64, p0,p1,p2,p3,p4,p5,p6,p7,p8,p9);
+        up = gate + 4096;
+    } else {
+        gate += expert * 4096;
+        up += expert * 4096;
+    }
+    moe_span_gate_up_q4_core(x, sp, pairs, gate, up, mid, tgid, tid, sg, shW, shX, shTok, shSlot);
+}
+
+inline void moe_span_down_q4_core(
+        device const float *mid, device const MoEGroupSpan &sp, device const MoETokenSlot *pairs,
+        device const block_q4k *down, device float *projected,
+        uint2 tgid, uint tid, ushort sg,
+        threadgroup float *shW, threadgroup float *shX, threadgroup uint *shSlot) {
+    const uint row0 = tgid.x * 64;
+    if (tid < 32) shSlot[tid] = tid < sp.count ? pairs[sp.offset + tid].slot : 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint sg_r = (sg >> 1) * 32;
+    const uint sg_c = (sg & 1) * 16;
+    simdgroup_float8x8 acc[4][2];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
+
+    const uint wr = tid >> 2, wk = (tid & 3) * 8;
+    const uint xt = tid >> 2, xk = (tid & 3) * 8;
+    const bool validTok = xt < sp.count;
+    const uint slotIdx = shSlot[xt];
+
+    for (uint ks = 0; ks < 16; ++ks) {
+        const uint qb = ks >> 3, g = ks & 7;
+        #pragma unroll
+        for (uint halfR = 0; halfR < 2; ++halfR) {
+            const uint lr = wr + halfR * 32;
+            float tmp[8];
+            q4_dequant8(down[(row0 + lr) * 2 + qb], g, wk, tmp);
+            #pragma unroll
+            for (uint u = 0; u < 8; ++u) shW[lr * 36 + wk + u] = tmp[u];
+        }
+        if (validTok) {
+            device const float4 *xp = (device const float4 *)(mid + slotIdx * 512 + ks * 32 + xk);
+            const float4 a = xp[0], b = xp[1];
+            shX[(xk + 0) * 36 + xt] = a.x; shX[(xk + 1) * 36 + xt] = a.y;
+            shX[(xk + 2) * 36 + xt] = a.z; shX[(xk + 3) * 36 + xt] = a.w;
+            shX[(xk + 4) * 36 + xt] = b.x; shX[(xk + 5) * 36 + xt] = b.y;
+            shX[(xk + 6) * 36 + xt] = b.z; shX[(xk + 7) * 36 + xt] = b.w;
+        } else {
+            #pragma unroll
+            for (uint u = 0; u < 8; ++u) shX[(xk + u) * 36 + xt] = 0.f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint k = 0; k < 32; k += 8) {
+            simdgroup_float8x8 b0, b1;
+            simdgroup_load(b0, shX + k * 36 + (sg_c + 0), 36);
+            simdgroup_load(b1, shX + k * 36 + (sg_c + 8), 36);
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i) {
+                simdgroup_float8x8 a;
+                simdgroup_load(a, shW + (sg_r + i * 8) * 36 + k, 36);
+                simdgroup_multiply_accumulate(acc[i][0], a, b0, acc[i][0]);
+                simdgroup_multiply_accumulate(acc[i][1], a, b1, acc[i][1]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        simdgroup_store(acc[i][0], shW + (sg_r + i * 8) * 36 + (sg_c + 0), 36);
+        simdgroup_store(acc[i][1], shW + (sg_r + i * 8) * 36 + (sg_c + 8), 36);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (validTok) {
+        const uint dstBase = slotIdx * 2048 + row0;
+        #pragma unroll
+        for (uint halfR = 0; halfR < 2; ++halfR) {
+            const uint rBase = halfR * 32 + wk;
+            #pragma unroll
+            for (uint u = 0; u < 8; ++u) projected[dstBase + rBase + u] = shW[(rBase + u) * 36 + xt];
+        }
+    }
+}
+
+kernel void moe_span_down_q4(
+        device const float *mid              [[buffer(0)]],
+        device const MoEGroupSpan *spans     [[buffer(1)]],
+        device const MoETokenSlot *pairs     [[buffer(2)]],
+        device const block_q4k *down         [[buffer(3)]],
+        device float *projected              [[buffer(4)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float shW[64 * 36], shX[32 * 36];
+    threadgroup uint shSlot[32];
+    device const MoEGroupSpan &sp = spans[tgid.y];
+    moe_span_down_q4_core(mid, sp, pairs, down + sp.expert * 4096, projected, tgid, tid, sg, shW, shX, shSlot);
+}
+
+kernel void moe_span_down_q4_v2(
+        device const float *mid              [[buffer(0)]],
+        device const MoEGroupSpan *spans     [[buffer(1)]],
+        device const MoETokenSlot *pairs     [[buffer(2)]],
+        device const block_q4k *down         [[buffer(3)]],
+        device float *projected              [[buffer(4)]],
+        device const block_q4k *p0 [[buffer(5)]],  device const block_q4k *p1 [[buffer(6)]],
+        device const block_q4k *p2 [[buffer(7)]],  device const block_q4k *p3 [[buffer(8)]],
+        device const block_q4k *p4 [[buffer(9)]],  device const block_q4k *p5 [[buffer(10)]],
+        device const block_q4k *p6 [[buffer(11)]], device const block_q4k *p7 [[buffer(12)]],
+        device const block_q4k *p8 [[buffer(13)]], device const block_q4k *p9 [[buffer(14)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float shW[64 * 36], shX[32 * 36];
+    threadgroup uint shSlot[32];
+    device const MoEGroupSpan &sp = spans[tgid.y];
+    const uint expert = sp.expert;
+    down = expert >= 64 ? q4_retained_ext(expert - 64, p0,p1,p2,p3,p4,p5,p6,p7,p8,p9) + 8192
+                        : down + expert * 4096;
+    moe_span_down_q4_core(mid, sp, pairs, down, projected, tgid, tid, sg, shW, shX, shSlot);
 }

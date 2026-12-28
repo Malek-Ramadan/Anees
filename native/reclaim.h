@@ -11,7 +11,7 @@ namespace q4 {
 // Swap-outs are machine-wide and may arrive in several small notifications.
 // Track their volume across batches and recover only after sustained headroom.
 struct HotBudget {
-    static constexpr unsigned full=16, maxAdaptive=80;
+    static constexpr unsigned full=16, maxAdaptive=128;
     static constexpr uint64_t MiB=1ULL<<20;
     static constexpr uint64_t maxDebt=256*MiB;
     unsigned slots=0,quiet=0;
@@ -60,37 +60,60 @@ struct HotBudget {
         lastSwapouts=swapouts;
         return slots=std::min(slots,allowed);
     }
-    // Choose a GPU-resident bank size up to 80 slots when adaptive caching is
-    // enabled. Banks above 16 are per-layer volatile MTLBuffers (pinned one
-    // layer at a time) so macOS can reclaim them without swapping. Always leave
-    // at least 2.5 GiB of non-purgeable free+file-backed headroom for macOS.
+    // Choose a GPU-resident bank size up to 128 slots when adaptive caching is
+    // enabled. Banks above 16 stay non-volatile during active turns so macOS
+    // does not purge hot experts mid-reply while ample RAM is available, and
+    // step down smoothly under memory pressure without oscillating.
     unsigned purgeCap=maxAdaptive,purgeCooldown=0;
     unsigned chooseMetal(bool first,unsigned end,uint64_t fixedBytes,uint64_t slotBytes,
-                         unsigned currentSlots,unsigned recentPurges=0) {
+                         unsigned currentSlots,unsigned recentPurges=0,uint64_t unallocatedBytes=0) {
         if(first){purgeCap=maxAdaptive; purgeCooldown=0;}
-        if(!adaptive || level<=0 || level>=4 || end>8192 || debt>=8*MiB)
+        if(!adaptive || level<=0 || level>=4 || end>8192 || debt>=192*MiB)
             return slots;
-        if(level==2 && (swapped || headroom<4096*MiB)) return slots;
-        static constexpr unsigned tiers[]={0,4,8,11,12,16,24,32,48,64,80};
-        // Step down one bank tier when macOS purges volatile banks instead of
-        // collapsing all the way back to 16 slots.
+        static constexpr unsigned tiers[]={0,4,8,11,12,16,32,48,64,96,128};
+        auto stepDown=[&](unsigned cur){
+            unsigned lower=slots;
+            for(unsigned tier:tiers) if(tier<cur && tier>=lower) lower=tier;
+            return lower;
+        };
+        // Step down one tier and hold steady on purges, swap bursts, or tight
+        // warning headroom so the cache never oscillates across resizes.
         if(recentPurges>=8 && currentSlots>full){
-            unsigned lower=full;
-            for(unsigned tier:tiers) if(tier<currentSlots) lower=tier;
-            purgeCap=std::min(purgeCap,lower);
-            purgeCooldown=16;
+            purgeCap=std::min(purgeCap,stepDown(currentSlots));
+            purgeCooldown=24;
+        } else if(!first && currentSlots>full && (swapped || debt>=16*MiB || (level==2 && headroom<2560*MiB))){
+            purgeCap=std::min(purgeCap,stepDown(currentSlots));
+            purgeCooldown=24;
         } else if(purgeCooldown) {
             --purgeCooldown;
         }
-        constexpr uint64_t target=5000000000ULL, ceiling=8000000000ULL;
-        constexpr uint64_t osReserve=2560*MiB;
-        if(headroom<=osReserve) return slots;
-        const uint64_t limit=(!first && level==1 && !swapped && headroom>=4096*MiB && !purgeCooldown) ? ceiling : target;
+        constexpr uint64_t target=5000000000ULL, ceiling=7600000000ULL;
+        constexpr uint64_t osReserve=3072*MiB;
+        const uint64_t effHeadroom=headroom>unallocatedBytes ? headroom-unallocatedBytes : 0;
+        if(effHeadroom<=osReserve){
+            if(currentSlots<=slots) return slots;
+            const uint64_t deficit=osReserve-effHeadroom;
+            const uint64_t drop=(deficit+slotBytes-1)/slotBytes;
+            const uint64_t keep=currentSlots>drop?currentSlots-drop:0;
+            unsigned picked=slots;
+            for(unsigned tier:tiers) if(tier<=keep && tier>=picked) picked=tier;
+            if(!first && picked<currentSlots){
+                purgeCap=std::min(purgeCap,picked);
+                purgeCooldown=24;
+            }
+            return picked;
+        }
+        const bool highCeiling=(level==1 || (level==2 && !first && effHeadroom>=3584*MiB)) &&
+            !swapped && debt<16*MiB && effHeadroom>=3584*MiB;
+        const uint64_t limit=highCeiling ? ceiling : target;
         if(fixedBytes>=limit) return slots;
         const uint64_t byBudget=(limit-fixedBytes)/slotBytes;
-        const uint64_t byHeadroom=uint64_t(slots)+(headroom-osReserve)/slotBytes;
-        const uint64_t cap=std::min<uint64_t>(purgeCap, first ? 32u : (level==2 ? 32u : maxAdaptive));
-        const uint64_t desired=std::min<uint64_t>({cap,byBudget,byHeadroom});
+        const uint64_t baseSlots=std::max(slots,currentSlots);
+        const uint64_t byHeadroom=baseSlots+(effHeadroom-osReserve)/slotBytes;
+        const uint64_t cap=std::min<uint64_t>(purgeCap, (level==2 && first) ? 48u : maxAdaptive);
+        // Never regrow during cooldown after stepping down.
+        const uint64_t maxAllowed=purgeCooldown ? std::min<uint64_t>(cap,currentSlots) : cap;
+        const uint64_t desired=std::min<uint64_t>({maxAllowed,byBudget,byHeadroom});
         unsigned picked=slots;
         for(unsigned tier:tiers) if(tier<=desired && tier>=picked) picked=tier;
         return picked;
