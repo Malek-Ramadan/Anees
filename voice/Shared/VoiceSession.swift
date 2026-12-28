@@ -1622,6 +1622,10 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                                          meta: ["labels": "\(evidence?.labels.count ?? 0)", "post_scroll": "true"])
                             step = resolved
                         } else {
+                            let systemSnap: String? = (AgentPromptBuilder.isSystemControlGoal(effectiveGoal)
+                                || AgentPromptBuilder.isWindowTilingGoal(effectiveGoal))
+                                ? MacSystemController.captureSnapshot(display: desk.newest?.display ?? CGMainDisplayID()).promptLine()
+                                : nil
                             let prompt = AgentPromptBuilder.prompt(goal: effectiveGoal, frontApp: frontApp,
                                                                    visibleApp: visibleApp, openApps: openApps,
                                                                    recentContext: self.recentAgentContext,
@@ -1630,7 +1634,8 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                                                    history: history,
                                                                    preferOfflineDrawIO: preferOfflineDrawIO,
                                                                    folderContext: folderOrganizeContext,
-                                                                   canvasSummary: inPaintAppStep ? self.paintCanvasState.promptLine() : nil)
+                                                                   canvasSummary: inPaintAppStep ? self.paintCanvasState.promptLine() : nil,
+                                                                   systemSnapshot: systemSnap)
                             self.agentProgress = fastOrganizeStep
                                 ? "Step \(stepNum) · Organizing \(folderOrganizeContext?.name ?? "folder")…"
                                 : (fastSpreadsheetStep
@@ -3129,6 +3134,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
         actionTask = nil
         windowPicker?.cancel()
         windowPicker = nil
+        MacSystemController.stopKeepAwake()
         #endif
         silence()
         clearScreen()

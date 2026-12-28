@@ -525,9 +525,30 @@ enum SafetyInterceptor {
         switch step.action {
         case .move, .wait, .annotate, .drawCircle, .drawBox, .drawArrow, .drawSpotlight,
              .showText, .clearOverlay, .setOverlayStyle, .askUser, .done, .scroll, .openFolder, .organizeFolder,
-             .drawCanvasShapes, .selectTool:
+             .drawCanvasShapes, .selectTool, .systemQuery, .tileWindows:
             return .allow
         case .windowAction(let op, _) where op != "close_window":
+            return .allow
+        case .systemControl(let category, let operation, let target, let value):
+            switch MacSystemController.safetyClassification(category: category, operation: operation, target: target, value: value) {
+            case .allow:
+                return .allow
+            case .requireConfirmation(let reason):
+                return .requireConfirmation(category: .systemModification, reason: reason)
+            case .blocked(let reason):
+                return .requireConfirmation(category: .systemModification, reason: reason)
+            }
+        case .openSystemSetting(let pane, _, let query, let desiredState, _):
+            let qLower = (query ?? "").lowercased()
+            if qLower.contains("erase") || qLower.contains("reset") || qLower.contains("firewall") || qLower.contains("filevault") {
+                return .requireConfirmation(category: .systemModification,
+                                            reason: "Sensitive System Settings change (\(pane): \(query ?? "")).")
+            }
+            if MacSystemSettingsCatalog.isSecuritySensitivePane(pane),
+               let st = desiredState?.lowercased(), !st.isEmpty, st != "open" {
+                return .requireConfirmation(category: .systemModification,
+                                            reason: "Modifying security or privacy pane “\(pane)” requires explicit confirmation.")
+            }
             return .allow
         default:
             break

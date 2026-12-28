@@ -3701,6 +3701,216 @@ extension VoiceSessionTests {
         session.end()
     }
 
+    // MARK: - Full macOS System Control, N-Pane Tiling & System Settings Tests
+
+    func testTileRectCalculatorAllCountsAndCoordinateConversion() {
+        let landscape = CGRect(x: 0, y: 60, width: 1728, height: 1020) // Dock 60px bottom, Menu Bar 37px top on 1117px screen
+        let primaryHeight: CGFloat = 1117
+
+        for n in 1...12 {
+            let frames = TileRectCalculator.computeFrames(count: n, visibleFrame: landscape, layout: .auto, gap: 0)
+            XCTAssertEqual(frames.count, n, "Expected \(n) frames")
+            var totalArea: CGFloat = 0
+            for i in 0..<frames.count {
+                let f = frames[i]
+                XCTAssertGreaterThan(f.width, 0)
+                XCTAssertGreaterThan(f.height, 0)
+                XCTAssertGreaterThanOrEqual(f.minX, landscape.minX - 1)
+                XCTAssertLessThanOrEqual(f.maxX, landscape.maxX + 1)
+                XCTAssertGreaterThanOrEqual(f.minY, landscape.minY - 1)
+                XCTAssertLessThanOrEqual(f.maxY, landscape.maxY + 1)
+                totalArea += f.width * f.height
+                // Zero pairwise overlaps
+                for j in (i + 1)..<frames.count {
+                    let inter = f.intersection(frames[j])
+                    XCTAssertTrue(inter.isNull || inter.width <= 0.5 || inter.height <= 0.5,
+                                  "Unexpected overlap for N=\(n) panes \(i) and \(j): \(inter)")
+                }
+            }
+            let expectedArea = landscape.width * landscape.height
+            XCTAssertEqual(totalArea, expectedArea, accuracy: expectedArea * 0.01, "Full coverage for N=\(n)")
+        }
+
+        // Verify exact landscape row distributions for 2..8
+        XCTAssertEqual(TileRectCalculator.rowCounts(for: 2, aspectRatio: 1.6), [2])
+        XCTAssertEqual(TileRectCalculator.rowCounts(for: 3, aspectRatio: 1.6), [3])
+        XCTAssertEqual(TileRectCalculator.rowCounts(for: 4, aspectRatio: 1.6), [2, 2])
+        XCTAssertEqual(TileRectCalculator.rowCounts(for: 5, aspectRatio: 1.6), [2, 3])
+        XCTAssertEqual(TileRectCalculator.rowCounts(for: 6, aspectRatio: 1.6), [3, 3])
+        XCTAssertEqual(TileRectCalculator.rowCounts(for: 7, aspectRatio: 1.6), [3, 4])
+        XCTAssertEqual(TileRectCalculator.rowCounts(for: 8, aspectRatio: 1.6), [4, 4])
+
+        // Verify portrait stacking for N=2 and main_left for N=4
+        XCTAssertEqual(TileRectCalculator.rowCounts(for: 2, aspectRatio: 0.6), [1, 1])
+        let mainLeft = TileRectCalculator.computeFrames(count: 4, visibleFrame: landscape, layout: .mainLeft, gap: 0, ratio: 0.6)
+        XCTAssertEqual(mainLeft.count, 4)
+        XCTAssertEqual(mainLeft[0].width, (landscape.width * 0.6).rounded(), accuracy: 2)
+        XCTAssertEqual(mainLeft[0].height, landscape.height, accuracy: 2)
+
+        // Verify AppKit bottom-left -> AX top-left conversion (primary & secondary displays)
+        let topLeftAppKit = CGRect(x: 0, y: 570, width: 864, height: 510)
+        let topLeftAX = TileRectCalculator.appKitToAX(topLeftAppKit, primaryScreenHeight: primaryHeight)
+        XCTAssertEqual(topLeftAX.origin.x, 0)
+        XCTAssertEqual(topLeftAX.origin.y, 37) // 1117 - (570 + 510) = 37 (menu bar height)
+        XCTAssertEqual(topLeftAX.size.width, 864)
+        XCTAssertEqual(topLeftAX.size.height, 510)
+    }
+
+    func testTileWindowsIntentAndJSONParsing() throws {
+        // Arbitrary counts (2..8)
+        let s4 = try XCTUnwrap(AgentFastPath.parse("Split the screen into 4 sections"))
+        XCTAssertEqual(s4.action, .tileWindows(targets: [], count: 4, layout: .auto, displayIndex: nil, swapIndices: nil, restore: false))
+
+        let s7 = try XCTUnwrap(AgentFastPath.parse("Divide screen into 7 panes"))
+        XCTAssertEqual(s7.action, .tileWindows(targets: [], count: 7, layout: .auto, displayIndex: nil, swapIndices: nil, restore: false))
+
+        let s8 = try XCTUnwrap(AgentFastPath.parse("Tile the top 8 windows on display 2"))
+        XCTAssertEqual(s8.action, .tileWindows(targets: [], count: 8, layout: .auto, displayIndex: 2, swapIndices: nil, restore: false))
+
+        // Named folders & apps
+        let folders = try XCTUnwrap(AgentFastPath.parse("Split Downloads, Desktop, and Documents into 3"))
+        XCTAssertEqual(folders.action, .tileWindows(
+            targets: [.folder("downloads"), .folder("desktop"), .folder("documents")],
+            count: 3, layout: .auto, displayIndex: nil, swapIndices: nil, restore: false
+        ))
+
+        let leftRight = try XCTUnwrap(AgentFastPath.parse("Put Safari on the left and Notes on the right"))
+        XCTAssertEqual(leftRight.action, .tileWindows(
+            targets: [.app("Safari"), .app("Notes")],
+            count: 2, layout: .leftRight, displayIndex: nil, swapIndices: nil, restore: false
+        ))
+
+        // Swap & undo
+        let swap = try XCTUnwrap(AgentFastPath.parse("Swap window 1 and 2"))
+        XCTAssertEqual(swap.action, .tileWindows(targets: [], count: nil, layout: .auto, displayIndex: nil, swapIndices: TileSwapPair(first: 1, second: 2), restore: false))
+
+        let undo = try XCTUnwrap(AgentFastPath.parse("Undo screen split"))
+        XCTAssertEqual(undo.action, .tileWindows(targets: [], count: nil, layout: .auto, displayIndex: nil, swapIndices: nil, restore: true))
+
+        // Arabic split & restore
+        let arSplit = try XCTUnwrap(AgentFastPath.parse("قسم الشاشة 6 أجزاء"))
+        XCTAssertEqual(arSplit.action, .tileWindows(targets: [], count: 6, layout: .auto, displayIndex: nil, swapIndices: nil, restore: false))
+
+        let arRestore = try XCTUnwrap(AgentFastPath.parse("رجع النوافذ"))
+        XCTAssertEqual(arRestore.action, .tileWindows(targets: [], count: nil, layout: .auto, displayIndex: nil, swapIndices: nil, restore: true))
+
+        // Model JSON decoding
+        let jsonStep = try XCTUnwrap(AgentStep.parse(#"{"action":"tile_windows","targets":["Safari","folder:Downloads","Notes"],"count":3,"layout":"columns"}"#))
+        XCTAssertEqual(jsonStep.action, .tileWindows(
+            targets: [.app("Safari"), .folder("Downloads"), .app("Notes")],
+            count: 3, layout: .columns, displayIndex: nil, swapIndices: nil, restore: false
+        ))
+    }
+
+    func testSystemControlIntentAndJSONParsing() throws {
+        let bUp = try XCTUnwrap(AgentFastPath.parse("Increase screen brightness"))
+        XCTAssertEqual(bUp.action, .systemControl(category: "brightness", operation: "increase", target: nil, value: nil))
+
+        let bSet = try XCTUnwrap(AgentFastPath.parse("Set brightness to 70%"))
+        XCTAssertEqual(bSet.action, .systemControl(category: "brightness", operation: "set", target: nil, value: "70%"))
+
+        let arBright = try XCTUnwrap(AgentFastPath.parse("ارفع السطوع"))
+        XCTAssertEqual(arBright.action, .systemControl(category: "brightness", operation: "increase", target: nil, value: nil))
+
+        let mute = try XCTUnwrap(AgentFastPath.parse("Mute volume"))
+        XCTAssertEqual(mute.action, .systemControl(category: "volume", operation: "mute", target: nil, value: nil))
+
+        let dark = try XCTUnwrap(AgentFastPath.parse("Turn on Dark Mode"))
+        XCTAssertEqual(dark.action, .systemControl(category: "appearance", operation: "dark_mode", target: nil, value: "dark"))
+
+        let bat = try XCTUnwrap(AgentFastPath.parse("What's my battery percentage?"))
+        XCTAssertEqual(bat.action, .systemQuery(topic: "battery"))
+
+        let kb = try XCTUnwrap(AgentFastPath.parse("Switch keyboard language to Arabic"))
+        XCTAssertEqual(kb.action, .systemControl(category: "keyboard", operation: "input_source", target: "arabic", value: nil))
+
+        let dock = try XCTUnwrap(AgentFastPath.parse("Auto hide the Dock"))
+        XCTAssertEqual(dock.action, .systemControl(category: "dock", operation: "autohide", target: nil, value: "on"))
+
+        // Model JSON parsing
+        let parsedCtrl = try XCTUnwrap(AgentStep.parse(#"{"action":"system_control","category":"brightness","operation":"set","value":65}"#))
+        XCTAssertEqual(parsedCtrl.action, .systemControl(category: "brightness", operation: "set", target: nil, value: "65%"))
+
+        let parsedQuery = try XCTUnwrap(AgentStep.parse(#"{"action":"system_query","topic":"wifi"}"#))
+        XCTAssertEqual(parsedQuery.action, .systemQuery(topic: "wifi"))
+    }
+
+    func testSystemSettingsCatalogAndNotificationsIntent() throws {
+        // Every catalog pane must produce a valid x-apple.systempreferences: URL
+        XCTAssertGreaterThanOrEqual(MacSystemSettingsCatalog.allPanes.count, 35)
+        for pane in MacSystemSettingsCatalog.allPanes {
+            let url = try XCTUnwrap(pane.url, "Invalid URL for \(pane.id)")
+            XCTAssertEqual(url.scheme, "x-apple.systempreferences", pane.id)
+        }
+        XCTAssertEqual(MacSystemSettingsCatalog.resolve("notifications")?.id, "notifications")
+        XCTAssertEqual(MacSystemSettingsCatalog.resolve("bluetooth")?.id, "bluetooth")
+        XCTAssertEqual(MacSystemSettingsCatalog.resolve("privacy accessibility")?.id, "privacy_accessibility")
+        XCTAssertEqual(MacSystemSettingsCatalog.resolve("الإشعارات")?.id, "notifications")
+
+        // Per-app notification voice intents (English & Arabic)
+        let slackOff = try XCTUnwrap(AgentFastPath.parse("Turn off notifications for Slack"))
+        XCTAssertEqual(slackOff.action, .openSystemSetting(
+            pane: "notifications", targetApp: "Slack", settingQuery: "Allow notifications", desiredState: "off", autoClose: false
+        ))
+
+        let outlookOn = try XCTUnwrap(AgentFastPath.parse("Enable notifications for Outlook"))
+        XCTAssertEqual(outlookOn.action, .openSystemSetting(
+            pane: "notifications", targetApp: "Outlook", settingQuery: "Allow notifications", desiredState: "on", autoClose: false
+        ))
+
+        let arNotif = try XCTUnwrap(AgentFastPath.parse("أوقف إشعارات واتساب"))
+        XCTAssertEqual(arNotif.action, .openSystemSetting(
+            pane: "notifications", targetApp: "WhatsApp", settingQuery: "Allow notifications", desiredState: "off", autoClose: false
+        ))
+
+        let openBT = try XCTUnwrap(AgentFastPath.parse("Open Bluetooth settings"))
+        XCTAssertEqual(openBT.action, .openSystemSetting(
+            pane: "bluetooth", targetApp: nil, settingQuery: nil, desiredState: "open", autoClose: false
+        ))
+
+        // Model JSON parsing
+        let parsedSetting = try XCTUnwrap(AgentStep.parse(#"{"action":"open_system_setting","pane":"notifications","target_app":"Mail","query":"Allow notifications","state":false,"auto_close":true}"#))
+        XCTAssertEqual(parsedSetting.action, .openSystemSetting(
+            pane: "notifications", targetApp: "Mail", settingQuery: "Allow notifications", desiredState: "off", autoClose: true
+        ))
+    }
+
+    func testSystemControlSafetyInterceptorGuards() {
+        // Benign reversible controls & tiling pass automatically
+        let bright = AgentStep(thought: "Increase brightness", action: .systemControl(category: "brightness", operation: "increase", target: nil, value: nil))
+        XCTAssertEqual(SafetyInterceptor.evaluate(step: bright, frontApp: "Safari", nearbyLabels: []), .allow)
+
+        let query = AgentStep(thought: "Check battery", action: .systemQuery(topic: "battery"))
+        XCTAssertEqual(SafetyInterceptor.evaluate(step: query, frontApp: "Safari", nearbyLabels: []), .allow)
+
+        let tile = AgentStep(thought: "Split 4", action: .tileWindows(targets: [], count: 4, layout: .auto, displayIndex: nil, swapIndices: nil, restore: false))
+        XCTAssertEqual(SafetyInterceptor.evaluate(step: tile, frontApp: "Finder", nearbyLabels: []), .allow)
+
+        let notif = AgentStep(thought: "Toggle Slack notifications", action: .openSystemSetting(pane: "notifications", targetApp: "Slack", settingQuery: "Allow notifications", desiredState: "off", autoClose: false))
+        XCTAssertEqual(SafetyInterceptor.evaluate(step: notif, frontApp: "System Settings", nearbyLabels: []), .allow)
+
+        // Disruptive / security-sensitive controls ALWAYS require confirmation
+        let restart = AgentStep(thought: "Restart Mac", action: .systemControl(category: "power", operation: "restart", target: nil, value: nil))
+        XCTAssertTrue(SafetyInterceptor.evaluate(step: restart, frontApp: "Finder", nearbyLabels: []).requiresConfirmation)
+
+        let trash = AgentStep(thought: "Empty Trash", action: .systemControl(category: "finder", operation: "empty_trash", target: nil, value: nil))
+        XCTAssertTrue(SafetyInterceptor.evaluate(step: trash, frontApp: "Finder", nearbyLabels: []).requiresConfirmation)
+
+        let privacyEdit = AgentStep(thought: "Disable FileVault", action: .openSystemSetting(pane: "filevault", targetApp: nil, settingQuery: "FileVault", desiredState: "off", autoClose: false))
+        XCTAssertTrue(SafetyInterceptor.evaluate(step: privacyEdit, frontApp: "System Settings", nearbyLabels: []).requiresConfirmation)
+
+        // Hard-blocked destructive OS actions
+        if case .blocked = MacSystemController.safetyClassification(category: "general", operation: "erase_all_content") {
+            // Expected
+        } else {
+            XCTFail("Expected erase_all_content to be hard-blocked")
+        }
+
+        // Security-critical bundles remain strictly blocked
+        XCTAssertTrue(AgentStep.blockedBundleIDs.contains("com.apple.Terminal"))
+        XCTAssertTrue(AgentStep.blockedBundleIDs.contains("com.apple.Passwords"))
+        XCTAssertTrue(AgentStep.blockedBundleIDs.contains("com.apple.keychainaccess"))
+        XCTAssertTrue(AgentStep.blockedBundleIDs.contains("com.apple.SecurityAgent"))
     }
 }
 #endif

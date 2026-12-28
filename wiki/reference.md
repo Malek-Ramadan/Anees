@@ -6,7 +6,7 @@ The default model in both apps is Qwen4-35B-A3B. Anees.app 2.9 defaults to `Q4_K
 
 - The native session defaults to 32,768 tokens. Think defaults to 2,048 reasoning tokens.
 - Qwen4 has 40 layers, 8 routed experts per token per layer, 248,320 vocabulary entries and a maximum batch of 8 tokens.
-- Qwen4’s 4-bit Hybrid adaptive buffer budget targets 5 GB and has a ceiling of 8 GB. This only covers model buffers.
+- Qwen4’s 4-bit Hybrid adaptive buffer budget targets 5 GB and has a ceiling of 7.6 GB. This only covers model buffers.
 - Muse Glimmer runs its dense network in llama.cpp without an expert cache.
 - A message accepts up to 4 files.
 
@@ -141,6 +141,9 @@ Review `wiki/voice.md` when these files change.
 - `voice/Shared/DesktopReview.swift`
 - `voice/Shared/DesktopStream.swift`
 - `voice/Shared/LiveDesktop.swift`
+- `voice/Shared/MacSystemControl.swift`
+- `voice/Shared/MacSystemSettingsNavigator.swift`
+- `voice/Shared/MacWindowTiler.swift`
 - `voice/Shared/MacWorkflow.swift`
 - `voice/Shared/SpokenCommand.swift`
 - `voice/Shared/VoiceAction.swift`
