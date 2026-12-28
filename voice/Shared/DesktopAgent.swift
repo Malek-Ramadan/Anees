@@ -2415,6 +2415,13 @@ struct AgentClickIntent: Equatable {
             if entry.isOpenVerb && genericOpenTargets.contains(targetLower) {
                 return nil
             }
+            // Reject ordinal targets (e.g. "first video in short", "second search result") and
+            // visual/descriptive relative clauses (e.g. "which have a red scarf", "with a blue shirt")
+            // so they don't trigger wasted literal AX/OCR lookups or false single-click matches.
+            let ordinalOrVisualPat = #"(?i)^(?:(?:first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th|top|next|last|previous)\s+(?:video|short|shorts|link|result|search\s+result|item|post|article|one)\b|(?:which|that|who)\s+(?:has|have|had|is|are|shows?|wears?|wearing|holding|contains?)\b|(?:with|wearing|showing|featuring)\s+(?:a|an|the)?\s*(?:red|blue|green|yellow|black|white|orange|purple|pink|brown|gray|grey|gold|silver|dark|light|bright|big|small|scarf|shirt|hat|jacket|glasses|dress|coat|logo|icon|thumbnail|background)\b)"#
+            if targetLower.range(of: ordinalOrVisualPat, options: .regularExpression) != nil {
+                return nil
+            }
             // Reject compound multi-step clauses (e.g. "click Search and type hello", "open X then scroll"),
             // while allowing ordinary titles that contain the word "and" (e.g. "Mac and iPad").
             let multiStepPat = #"(?i)\b(?:then|and\s+(?:then|type|write|click|double|right|press|paste|copy|scroll|search|draw|create|make|build|open|close|send|filter|delete|remove|play|watch|run|find|go|navigate|select|choose|download|fill|highlight|circle))\b|[\p{Cc}\p{Cf};]"#
@@ -2547,6 +2554,15 @@ struct OrdinalClickIntent: Equatable {
     let noun: String // "search result", "result", "link", "video", "article", "post", "item"
     let button: AgentMouseButton
     let clicks: Int
+    let scope: String? // e.g. "shorts" when user asks for "first video in shorts"
+
+    init(ordinal: Int, noun: String, button: AgentMouseButton, clicks: Int, scope: String? = nil) {
+        self.ordinal = ordinal
+        self.noun = noun
+        self.button = button
+        self.clicks = clicks
+        self.scope = scope
+    }
 
     private static let ignoredChromeTexts: Set<String> = [
         "skip to main content", "accessibility help", "accessibility feedback", "sign in",
@@ -2571,17 +2587,25 @@ struct OrdinalClickIntent: Equatable {
         let multiStep = #"\b(?:and|then|after|before)\b"#
         if lower.range(of: multiStep, options: .regularExpression) != nil { return nil }
 
-        let pattern = #"^(double[- ]?click(?:\s+on)?|right[- ]?click(?:\s+on)?|click(?:\s+on)?|tap(?:\s+on)?|open|play|watch|select|choose)\s+(?:the\s+)?(first|1st|top|second|2nd|third|3rd|fourth|4th|fifth|5th)\s+(search\s+result|result|link|video|article|post|item)$"#
+        let pattern = #"^(double[- ]?click(?:\s+on)?|right[- ]?click(?:\s+on)?|click(?:\s+on)?|tap(?:\s+on)?|open|play|watch|select|choose)\s+(?:the\s+)?(first|1st|top|second|2nd|third|3rd|fourth|4th|fifth|5th)\s+(search\s+result|result|link|video|short|article|post|item)(?:\s+(?:in|on|from|under)\s+(?:the\s+)?(shorts?|youtube|feed|page|list|results?|screen|shelf))?$"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
               let match = regex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
-              match.numberOfRanges == 4,
+              match.numberOfRanges >= 4,
               let verbRange = Range(match.range(at: 1), in: lower),
               let ordRange = Range(match.range(at: 2), in: lower),
               let nounRange = Range(match.range(at: 3), in: lower) else { return nil }
 
         let verb = String(lower[verbRange])
         let ordWord = String(lower[ordRange])
-        let noun = String(lower[nounRange]).replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        let rawNoun = String(lower[nounRange]).replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        let noun = rawNoun == "short" ? "video" : rawNoun
+        var scope: String? = rawNoun == "short" ? "shorts" : nil
+        if match.numberOfRanges > 4, let scopeRange = Range(match.range(at: 4), in: lower) {
+            let rawScope = String(lower[scopeRange])
+            if rawScope == "short" || rawScope == "shorts" {
+                scope = "shorts"
+            }
+        }
         let ordinal: Int
         switch ordWord {
         case "first", "1st", "top": ordinal = 1
@@ -2593,16 +2617,26 @@ struct OrdinalClickIntent: Equatable {
         }
         let button: AgentMouseButton = verb.hasPrefix("right") ? .right : .left
         let clicks = verb.hasPrefix("double") ? 2 : 1
-        return OrdinalClickIntent(ordinal: ordinal, noun: noun, button: button, clicks: clicks)
+        return OrdinalClickIntent(ordinal: ordinal, noun: noun, button: button, clicks: clicks, scope: scope)
     }
 
     func resolve(in labels: [DesktopLabel]) -> AgentStep? {
         guard !labels.isEmpty else { return nil }
+        var minY = 175
+        if scope == "shorts" {
+            // Only resolve directly in Shorts when an in-page Shorts shelf heading is actually visible
+            // (ignoring the left-rail "Shorts" navigation button at x < 95).
+            guard let shortsHeading = labels.first(where: { lbl in
+                lbl.x >= 95 && lbl.y >= 130 &&
+                lbl.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "shorts"
+            }) else { return nil }
+            minY = max(175, shortsHeading.y - 10)
+        }
         let candidates = labels.filter { lbl in
             let role = lbl.role ?? ""
             guard role == "link" || role == "heading" else { return false }
             // Exclude top browser chrome, tabs, address bar, search bar, and narrow left nav rails.
-            guard lbl.y >= 175 && lbl.y <= 940 && lbl.x >= 95 && lbl.x <= 920 else { return false }
+            guard lbl.y >= minY && lbl.y <= 940 && lbl.x >= 95 && lbl.x <= 920 else { return false }
             let trimmed = lbl.text.trimmingCharacters(in: .whitespacesAndNewlines)
             let lower = trimmed.lowercased()
             guard trimmed.count >= 10 else { return false }

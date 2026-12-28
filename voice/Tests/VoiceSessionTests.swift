@@ -2357,6 +2357,28 @@ extension VoiceSessionTests {
             XCTFail("Expected YouTube search URL, got \(ytCompound.action)")
         }
 
+        // 5. Ordinal Shorts and visual-attribute requests never get misclassified as literal AX/OCR button names.
+        XCTAssertNil(AgentClickIntent.parse("Now open the first video in short."))
+        XCTAssertNil(AgentClickIntent.parse("Open the video which have a red scarf."))
+        XCTAssertTrue(AgentPromptBuilder.isVisualAttributeGoal("Open the video which have a red scarf."))
+        let shortsOrdinal = try XCTUnwrap(OrdinalClickIntent.parse("Now open the first video in short."))
+        XCTAssertEqual(shortsOrdinal.ordinal, 1)
+        XCTAssertEqual(shortsOrdinal.scope, "shorts")
+        // Left-rail "Shorts" at x=24 must NOT satisfy the Shorts shelf; in-page Shorts heading + card must resolve.
+        let railOnlyLabels = [
+            DesktopLabel(text: "Shorts", x: 24, y: 185, role: "link"),
+            DesktopLabel(text: "Regular long video title here", x: 380, y: 310, role: "link")
+        ]
+        XCTAssertNil(shortsOrdinal.resolve(in: railOnlyLabels))
+        let shelfLabels = [
+            DesktopLabel(text: "Shorts", x: 24, y: 185, role: "link"),
+            DesktopLabel(text: "Shorts", x: 200, y: 420, role: "heading"),
+            DesktopLabel(text: "First Short Video Clip Title", x: 240, y: 520, role: "link"),
+            DesktopLabel(text: "Second Short Video Clip Title", x: 460, y: 520, role: "link")
+        ]
+        let resolvedShort = try XCTUnwrap(shortsOrdinal.resolve(in: shelfLabels))
+        XCTAssertEqual(resolvedShort.action, .click(x: 240, y: 520, button: .left, clicks: 1))
+
 }
 #endif
 

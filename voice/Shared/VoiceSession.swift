@@ -1739,7 +1739,14 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                 self.pausedHistory = history
                             }
                         }
-                        if !clickHadNoVisibleChange && singleClickGoal && plannedQueue.isEmpty && !clickedEditable {
+                        // Do not auto-finish an "open/play video/result/link" goal if the click landed
+                        // in left-rail navigation or top browser chrome (e.g. clicking the Shorts nav icon).
+                        let wantsContentItem = effectiveGoal.lowercased().range(
+                            of: #"\b(?:video|short|shorts|result|article|post)\b"#,
+                            options: .regularExpression
+                        ) != nil
+                        let clickedChromeOrRail = wantsContentItem && (cx < 95 || cy < 140)
+                        if !clickHadNoVisibleChange && singleClickGoal && plannedQueue.isEmpty && !clickedEditable && !clickedChromeOrRail {
                             logStepSummary()
                             VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "ok",
                                                          turnId: metrics.turnId, step: stepNum,
