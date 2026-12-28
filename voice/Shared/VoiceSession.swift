@@ -581,6 +581,8 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
         pausedHistory.removeAll()
         recentAgentContext.removeAll()
         paintCanvasState = PaintCanvasState()
+        AgentExecutor.currentPaintActiveTool = nil
+        AgentExecutor.currentPaintToolStale = false
     }
 
     private func updateBar() {
@@ -1005,6 +1007,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 // clearing or drawing counted shapes on a paint canvas, composing a new email in Outlook/Mail,
                 // or organizing/moving Finder folder files locally.
                 var isPaintClearFastPlan = false
+                var paintClearPriorTool: String? = nil
                 var paintFastShapes: [CanvasShape]? = nil
                 var paintFastClearFirst = false
                 if instantPlan.isEmpty, initialHistory.isEmpty {
@@ -1022,9 +1025,14 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         let winBounds = AgentExecutor.frontPaintWindowBounds(display: displayID, appName: paintApp)
                         let bounds = DesktopChange.inferPaintCanvasBounds(labels: labels, windowBounds: winBounds)
                         self.paintCanvasState.bounds = bounds
+                        if let detectedTool = PaintToolResolver.selectedTool(in: labels, windowBounds: winBounds) {
+                            self.paintCanvasState.activeTool = detectedTool
+                        }
+                        paintClearPriorTool = self.paintCanvasState.activeTool
                         AgentExecutor.currentPaintWindowBounds = winBounds
                         AgentExecutor.currentPaintCanvasBounds = bounds
                         AgentExecutor.currentPaintActiveTool = self.paintCanvasState.activeTool
+                        AgentExecutor.currentPaintToolStale = false
                         AgentExecutor.currentDesktopLabels = labels
                         instantPlan = PaintCanvasPlan.clearCanvasSteps()
                         isPaintClearFastPlan = true
@@ -1037,12 +1045,16 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         let winBounds = AgentExecutor.frontPaintWindowBounds(display: displayID, appName: paintApp)
                         let bounds = DesktopChange.inferPaintCanvasBounds(labels: labels, windowBounds: winBounds)
                         self.paintCanvasState.bounds = bounds
+                        if let detectedTool = PaintToolResolver.selectedTool(in: labels, windowBounds: winBounds) {
+                            self.paintCanvasState.activeTool = detectedTool
+                        }
                         AgentExecutor.currentPaintWindowBounds = winBounds
                         AgentExecutor.currentPaintCanvasBounds = bounds
                         AgentExecutor.currentPaintActiveTool = self.paintCanvasState.activeTool
+                        AgentExecutor.currentPaintToolStale = false
                         AgentExecutor.currentDesktopLabels = labels
                         if case .drawCanvasShapes(let shapes, let clearFirst, let tool) = shapeStep.action {
-                            let resolvedTool: String? = tool ?? (self.paintCanvasState.activeTool == "eraser" ? "pencil" : nil)
+                            let resolvedTool: String? = tool ?? (!PaintToolResolver.isDrawingTool(self.paintCanvasState.activeTool) ? "pencil" : nil)
                             let adjusted = AgentStep(thought: shapeStep.thought,
                                                      action: .drawCanvasShapes(shapes: shapes, clearFirst: clearFirst, tool: resolvedTool))
                             instantPlan = [adjusted]
@@ -1245,6 +1257,25 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         }
                     }
                     if isPaintClearFastPlan {
+                        // Command+A + Backspace switches paint apps like ItsPaint to the Select tool
+                        // and can leave a selection marquee active. Invalidate tracked tool state and,
+                        // in auto-run mode, restore a drawing tool before checking blankness.
+                        self.paintCanvasState.recordClear(blank: true)
+                        AgentExecutor.currentPaintActiveTool = nil
+                        AgentExecutor.currentPaintToolStale = true
+                        let restoreDrawingTool: String? = desk.agentAutoRun
+                            ? PaintToolResolver.preferredDrawingTool(
+                                priorTool: paintClearPriorTool,
+                                in: instantLabels,
+                                windowBounds: AgentExecutor.currentPaintWindowBounds
+                            )
+                            : nil
+                        if let restoreTool = restoreDrawingTool {
+                            try await Task.sleep(for: .milliseconds(60))
+                            if (try? await executor(.selectTool(name: restoreTool), displayID, self.overlay)) != nil {
+                                self.paintCanvasState.activeTool = AgentExecutor.currentPaintActiveTool ?? restoreTool
+                            }
+                        }
                         if desk.liveFrameCount > 1 {
                             let stampAfterClear = desk.newest?.stamp
                             try await Task.sleep(for: .milliseconds(180))
@@ -1258,6 +1289,15 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                 _ = try await executor(.hotkey(modifiers: ["command"], key: "a"), displayID, self.overlay)
                                 try await Task.sleep(for: .milliseconds(60))
                                 _ = try await executor(.key(name: "backspace"), displayID, self.overlay)
+                                self.paintCanvasState.recordClear(blank: true)
+                                AgentExecutor.currentPaintActiveTool = nil
+                                AgentExecutor.currentPaintToolStale = true
+                                if let restoreTool = restoreDrawingTool {
+                                    try await Task.sleep(for: .milliseconds(60))
+                                    if (try? await executor(.selectTool(name: restoreTool), displayID, self.overlay)) != nil {
+                                        self.paintCanvasState.activeTool = AgentExecutor.currentPaintActiveTool ?? restoreTool
+                                    }
+                                }
                                 let stampRetry = desk.newest?.stamp
                                 try await Task.sleep(for: .milliseconds(200))
                                 _ = await desk.waitForFreshFrame(after: stampRetry, timeoutMs: 400)
@@ -1265,7 +1305,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                 hasInk = desk.newest.map { DesktopChange.canvasHasInk($0, bounds: self.paintCanvasState.bounds) } ?? false
                             }
                             let afterInkCount = desk.newest.flatMap { DesktopChange.canvasInkPixelCount($0, bounds: self.paintCanvasState.bounds) }
-                            self.paintCanvasState.recordClear(blank: !hasInk)
+                            self.paintCanvasState.isBlank = !hasInk
                             let visiblyCleared = !hasInk || (beforeClearInkCount != nil && afterInkCount != nil && afterInkCount! * 2 < beforeClearInkCount!)
                             let summary = visiblyCleared
                                 ? "Cleared the canvas."
@@ -1276,7 +1316,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             self.finishOutcome(visiblyCleared ? .verified(summary) : .sentUnverified(summary), turn: turn)
                             return
                         }
-                        self.paintCanvasState.recordClear(blank: true)
+                        self.paintCanvasState.isBlank = true
                         let summary = "Cleared the canvas."
                         self.recordAgentContext(goal: effectiveGoal, outcome: summary)
                         self.agentProgress = nil
@@ -1286,6 +1326,9 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     }
                     if let shapes = paintFastShapes {
                         if paintFastClearFirst { self.paintCanvasState.recordClear(blank: false) }
+                        if let active = AgentExecutor.currentPaintActiveTool, !active.isEmpty {
+                            self.paintCanvasState.activeTool = active
+                        }
                         self.paintCanvasState.recordShapes(shapes)
                         if desk.liveFrameCount > 1, let beforeFrame = beforeFastFrame {
                             let stampAfterDraw = desk.newest?.stamp
@@ -1374,9 +1417,14 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         let bounds = DesktopChange.inferPaintCanvasBounds(labels: preLabels, windowBounds: winBounds)
                         self.paintCanvasState.syncApp(paintApp)
                         self.paintCanvasState.bounds = bounds
+                        if let detectedTool = PaintToolResolver.selectedTool(in: preLabels, windowBounds: winBounds) {
+                            self.paintCanvasState.activeTool = detectedTool
+                        }
+                        let preClearTool = self.paintCanvasState.activeTool
                         AgentExecutor.currentPaintWindowBounds = winBounds
                         AgentExecutor.currentPaintCanvasBounds = bounds
                         AgentExecutor.currentPaintActiveTool = self.paintCanvasState.activeTool
+                        AgentExecutor.currentPaintToolStale = false
                         AgentExecutor.currentDesktopLabels = preLabels
                         self.phase = .executing
                         self.agentProgress = "Clearing canvas before drawing…"
@@ -1384,6 +1432,19 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         _ = try await executor(.hotkey(modifiers: ["command"], key: "a"), displayID, self.overlay)
                         try await Task.sleep(for: .milliseconds(80))
                         _ = try await executor(.key(name: "backspace"), displayID, self.overlay)
+                        self.paintCanvasState.recordClear(blank: true)
+                        AgentExecutor.currentPaintActiveTool = nil
+                        AgentExecutor.currentPaintToolStale = true
+                        if let restoreTool = PaintToolResolver.preferredDrawingTool(
+                            priorTool: preClearTool,
+                            in: preLabels,
+                            windowBounds: winBounds
+                        ) {
+                            try await Task.sleep(for: .milliseconds(60))
+                            if (try? await executor(.selectTool(name: restoreTool), displayID, self.overlay)) != nil {
+                                self.paintCanvasState.activeTool = AgentExecutor.currentPaintActiveTool ?? restoreTool
+                            }
+                        }
                         let clearStamp = desk.newest?.stamp
                         try await Task.sleep(for: .milliseconds(180))
                         _ = await desk.waitForFreshFrame(after: clearStamp, timeoutMs: 400)
@@ -1391,7 +1452,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         let hasInk = desk.liveFrameCount > 1
                             ? (desk.newest.map { DesktopChange.canvasHasInk($0, bounds: bounds) } ?? false)
                             : false
-                        self.paintCanvasState.recordClear(blank: !hasInk)
+                        self.paintCanvasState.isBlank = !hasInk
                         let clearNote = hasInk
                             ? "Pre-step: Sent Command+A and Backspace to clear the canvas."
                             : "Pre-step: Cleared the canvas (verified blank) — now draw the requested shapes directly using canvas_shapes."
@@ -1464,17 +1525,13 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                 if isBlankCanvas {
                                     self.paintCanvasState.bounds = bounds
                                     self.paintCanvasState.isBlank = true
-                                    if self.paintCanvasState.activeTool == nil {
-                                        for lbl in quickLabels where PaintToolResolver.isLabelSelected(lbl) {
-                                            if let inferred = PaintToolResolver.inferToolName(from: lbl.text) {
-                                                self.paintCanvasState.activeTool = inferred
-                                                break
-                                            }
-                                        }
+                                    if let detectedTool = PaintToolResolver.selectedTool(in: quickLabels, windowBounds: winBounds) {
+                                        self.paintCanvasState.activeTool = detectedTool
                                     }
                                     AgentExecutor.currentPaintWindowBounds = winBounds
                                     AgentExecutor.currentPaintCanvasBounds = bounds
                                     AgentExecutor.currentPaintActiveTool = self.paintCanvasState.activeTool
+                                    AgentExecutor.currentPaintToolStale = false
                                     AgentExecutor.currentDesktopLabels = quickLabels
                                     evidence = DesktopEvidence(frame: currentFrame, labels: quickLabels, processed: .now, audio: "")
                                     lastEvidence = evidence
@@ -1547,17 +1604,13 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                 let bounds = DesktopChange.inferPaintCanvasBounds(labels: reservedEvidence.labels, windowBounds: winBounds)
                                 self.paintCanvasState.bounds = bounds
                                 self.paintCanvasState.isBlank = !DesktopChange.canvasHasInk(reservedEvidence.frame, bounds: bounds)
-                                if self.paintCanvasState.activeTool == nil {
-                                    for lbl in reservedEvidence.labels where PaintToolResolver.isLabelSelected(lbl) {
-                                        if let inferred = PaintToolResolver.inferToolName(from: lbl.text) {
-                                            self.paintCanvasState.activeTool = inferred
-                                            break
-                                        }
-                                    }
+                                if let detectedTool = PaintToolResolver.selectedTool(in: reservedEvidence.labels, windowBounds: winBounds) {
+                                    self.paintCanvasState.activeTool = detectedTool
                                 }
                                 AgentExecutor.currentPaintWindowBounds = winBounds
                                 AgentExecutor.currentPaintCanvasBounds = bounds
                                 AgentExecutor.currentPaintActiveTool = self.paintCanvasState.activeTool
+                                AgentExecutor.currentPaintToolStale = false
                                 AgentExecutor.currentDesktopLabels = reservedEvidence.labels
                             }
                         }
@@ -1702,12 +1755,12 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                     let converted = dShapes.map {
                                         CanvasShape(kind: $0.kind, x: $0.x, y: $0.y, width: $0.width, height: $0.height)
                                     }
-                                    let autoTool = self.paintCanvasState.activeTool == "eraser" ? "pencil" : nil
+                                    let autoTool = !PaintToolResolver.isDrawingTool(self.paintCanvasState.activeTool) ? "pencil" : nil
                                     return AgentStep(thought: firstStep.thought,
                                                      action: .drawCanvasShapes(shapes: converted, clearFirst: false, tool: autoTool))
                                 }
                                 if inPaintAppStep, case .drawCanvasShapes(let cShapes, let clearFirst, let tool) = firstStep.action,
-                                   tool == nil, self.paintCanvasState.activeTool == "eraser" {
+                                   tool == nil, !PaintToolResolver.isDrawingTool(self.paintCanvasState.activeTool) {
                                     return AgentStep(thought: firstStep.thought,
                                                      action: .drawCanvasShapes(shapes: cShapes, clearFirst: clearFirst, tool: "pencil"))
                                 }
@@ -2216,7 +2269,11 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         self.paintCanvasState.activeTool = PaintToolResolver.canonicalName(for: toolName)
                     case .drawCanvasShapes(let shapes, let clearFirst, let tool):
                         if clearFirst { self.paintCanvasState.recordClear(blank: false) }
-                        if let tool, !tool.isEmpty { self.paintCanvasState.activeTool = PaintToolResolver.canonicalName(for: tool) }
+                        if let active = AgentExecutor.currentPaintActiveTool, !active.isEmpty {
+                            self.paintCanvasState.activeTool = active
+                        } else if let tool, !tool.isEmpty {
+                            self.paintCanvasState.activeTool = PaintToolResolver.canonicalName(for: tool)
+                        }
                         self.paintCanvasState.recordShapes(shapes)
                         var shapesVisible = true
                         if desk.liveFrameCount > 1, let beforeFrame = beforeExecFrame {
@@ -2246,7 +2303,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                                          turnId: metrics.turnId, step: stepNum,
                                                          meta: ["reason": "canvas_shapes_no_screen_change",
                                                                 "shapes": "\(shapes.count)"])
-                            history.append("Step \(stepNum): \(step.action.title) produced no visible drawing on the canvas (a non-drawing tool like Eraser may be active). Use {\"action\":\"select_tool\",\"tool\":\"line\"} or {\"action\":\"select_tool\",\"tool\":\"pencil\"} and retry.")
+                            history.append("Step \(stepNum): \(step.action.title) produced no visible drawing on the canvas (a non-drawing tool like Select or Eraser may be active). Use {\"action\":\"select_tool\",\"tool\":\"pencil\"} or {\"action\":\"select_tool\",\"tool\":\"brush\"} and retry.")
                             self.pausedHistory = history
                         } else if plannedQueue.isEmpty {
                             logStepSummary(postFrameMs: alreadyWaitedPostFrameMs ?? 0)

@@ -3240,7 +3240,7 @@ extension VoiceSessionTests {
         clearSession.submitDesktopText("Clear the screen.")
         for _ in 0..<120 where clearSession.phase != .idle { try await Task.sleep(for: .milliseconds(25)) }
         XCTAssertEqual(clearProvider.calls, 0)
-        XCTAssertEqual(clearExecuted, [.hotkey(modifiers: ["command"], key: "a"), .key(name: "backspace")])
+        XCTAssertEqual(clearExecuted, [.hotkey(modifiers: ["command"], key: "a"), .key(name: "backspace"), .selectTool(name: "line")])
         XCTAssertEqual(clearSession.lastActionOutcome, .verified("Cleared the canvas."))
         clearSession.end()
 
@@ -3491,6 +3491,216 @@ extension VoiceSessionTests {
         XCTAssertEqual(flowerProvider.visionCalls, 0)
         XCTAssertEqual(flowerSession.lastActionOutcome, .verified("Drew 3 shapes (8 strokes)."))
         flowerSession.end()
+
+        // 6. DesktopStream ignores benign didChangeScreenParametersNotification events (e.g. Metal/ProMotion/Dock
+        // notifications when opening ItsPaint) when the shared main display ID and bounds are unchanged,
+        // while still stopping on genuine display switch, resolution change, disconnect, or sleep.
+        let mainID: CGDirectDisplayID = 1
+        let mainRect = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+        XCTAssertFalse(DesktopStream.shouldStopOnScreenParametersChange(
+            activeID: mainID, activeBounds: mainRect,
+            currentMainID: mainID, currentBounds: mainRect,
+            isActive: true, isAsleep: false
+        ))
+        XCTAssertTrue(DesktopStream.shouldStopOnScreenParametersChange(
+            activeID: mainID, activeBounds: mainRect,
+            currentMainID: 2, currentBounds: mainRect,
+            isActive: true, isAsleep: false
+        ))
+        XCTAssertTrue(DesktopStream.shouldStopOnScreenParametersChange(
+            activeID: mainID, activeBounds: mainRect,
+            currentMainID: mainID, currentBounds: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            isActive: true, isAsleep: false
+        ))
+        XCTAssertTrue(DesktopStream.shouldStopOnScreenParametersChange(
+            activeID: mainID, activeBounds: mainRect,
+            currentMainID: mainID, currentBounds: mainRect,
+            isActive: true, isAsleep: true
+        ))
+        XCTAssertTrue(DesktopStream.shouldStopOnScreenParametersChange(
+            activeID: mainID, activeBounds: mainRect,
+            currentMainID: mainID, currentBounds: mainRect,
+            isActive: false, isAsleep: false
+        ))
+    }
+
+    func testPaintToolRestorationAfterClearAndNonDrawingToolRecovery() async throws {
+        // 1. Word-boundary matching: "Open" must never match "pen"; property controls like "Brush Size"
+        // or "Select All" must be ignored; toolbar tabs/toggles and shortcut suffixes like "Pencil (P)" match.
+        let trickyLabels = [
+            DesktopLabel(text: "Open", x: 30, y: 24, role: "button"),
+            DesktopLabel(text: "Select All", x: 90, y: 24, role: "button"),
+            DesktopLabel(text: "Brush Size", x: 20, y: 260, role: "button"),
+            DesktopLabel(text: "Line Width", x: 20, y: 300, role: "button"),
+            DesktopLabel(text: "Select", x: 20, y: 60, role: "toggle", value: "selected"),
+            DesktopLabel(text: "Pencil (P)", x: 20, y: 120, role: "tab"),
+            DesktopLabel(text: "Brush", x: 20, y: 160, role: "button")
+        ]
+        XCTAssertEqual(PaintToolResolver.selectedTool(in: trickyLabels), "select")
+        let resolvedPencil = try XCTUnwrap(PaintToolResolver.resolve(tool: "pencil", in: trickyLabels))
+        XCTAssertEqual(resolvedPencil.label.text, "Pencil (P)")
+        XCTAssertFalse(resolvedPencil.alreadySelected)
+
+        // When only "Open" is present (no actual pencil/pen tool), resolving "pencil" must return nil.
+        XCTAssertNil(PaintToolResolver.resolve(tool: "pencil", in: [DesktopLabel(text: "Open", x: 30, y: 24, role: "button")]))
+
+        // 2. resolveDrawingTool never trusts stale memory and always switches off Select/non-drawing tools.
+        let selectActivePlan = try XCTUnwrap(PaintToolResolver.resolveDrawingTool(
+            requestedTool: "pencil", hasCurves: true, forceClick: false, in: trickyLabels
+        ))
+        XCTAssertEqual(selectActivePlan.canonical, "pencil")
+        XCTAssertTrue(selectActivePlan.needsClick)
+
+        // Even when requestedTool is nil or mistakenly "select", it clicks Pencil instead of dragging with Select.
+        let nilToolPlan = try XCTUnwrap(PaintToolResolver.resolveDrawingTool(
+            requestedTool: nil, hasCurves: false, forceClick: false, in: trickyLabels
+        ))
+        XCTAssertEqual(nilToolPlan.canonical, "pencil")
+        XCTAssertTrue(nilToolPlan.needsClick)
+        let selectRequestedPlan = try XCTUnwrap(PaintToolResolver.resolveDrawingTool(
+            requestedTool: "select", hasCurves: false, forceClick: false, in: trickyLabels
+        ))
+        XCTAssertEqual(selectRequestedPlan.canonical, "pencil")
+        XCTAssertTrue(selectRequestedPlan.needsClick)
+
+        // Apps that omit AX selected state (value: nil) still require clicking Pencil so stale memory never skips it.
+        let noStateLabels = [
+            DesktopLabel(text: "Select", x: 20, y: 60, role: "button"),
+            DesktopLabel(text: "Pencil", x: 20, y: 120, role: "button"),
+            DesktopLabel(text: "Brush", x: 20, y: 160, role: "button")
+        ]
+        let noStatePlan = try XCTUnwrap(PaintToolResolver.resolveDrawingTool(
+            requestedTool: "pencil", hasCurves: true, forceClick: false, in: noStateLabels
+        ))
+        XCTAssertEqual(noStatePlan.canonical, "pencil")
+        XCTAssertTrue(noStatePlan.needsClick)
+
+        // When live AX confirms Pencil is selected, needsClick is false UNLESS forceClick is true (post-clear).
+        let pencilSelectedLabels = [
+            DesktopLabel(text: "Select", x: 20, y: 60, role: "button"),
+            DesktopLabel(text: "Pencil", x: 20, y: 120, role: "button", value: "selected"),
+            DesktopLabel(text: "Line", x: 20, y: 200, role: "button")
+        ]
+        let alreadyActivePlan = try XCTUnwrap(PaintToolResolver.resolveDrawingTool(
+            requestedTool: "pencil", hasCurves: true, forceClick: false, in: pencilSelectedLabels
+        ))
+        XCTAssertEqual(alreadyActivePlan.canonical, "pencil")
+        XCTAssertFalse(alreadyActivePlan.needsClick)
+
+        let postClearPlan = try XCTUnwrap(PaintToolResolver.resolveDrawingTool(
+            requestedTool: "pencil", hasCurves: true, forceClick: true, in: pencilSelectedLabels
+        ))
+        XCTAssertEqual(postClearPlan.canonical, "pencil")
+        XCTAssertTrue(postClearPlan.needsClick)
+
+        // Curves require switching from Line to Pencil/Brush.
+        let lineSelectedLabels = [
+            DesktopLabel(text: "Line", x: 20, y: 80, role: "button", value: "selected"),
+            DesktopLabel(text: "Brush", x: 20, y: 160, role: "button")
+        ]
+        let curveFromLinePlan = try XCTUnwrap(PaintToolResolver.resolveDrawingTool(
+            requestedTool: nil, hasCurves: true, forceClick: false, in: lineSelectedLabels
+        ))
+        XCTAssertEqual(curveFromLinePlan.canonical, "brush")
+        XCTAssertTrue(curveFromLinePlan.needsClick)
+
+        // 3. PaintCanvasState.recordClear invalidates tracked activeTool.
+        var state = PaintCanvasState()
+        state.activeTool = "pencil"
+        state.recordClear(blank: true)
+        XCTAssertNil(state.activeTool)
+
+        // 4. End-to-end: "Clear the screen." then "Draw a flower." in ItsPaint restores Pencil after clearing
+        // and still enforces Pencil even if ItsPaint reports Select as active on the next turn.
+        final class FlowerAfterClearProvider: NSObject, AneesVoiceProvider {
+            var calls = 0
+            func unavailableReason(_ model: String, mode: String) -> String? { nil }
+            func generate(_ text: String, model: String, mode: String, prior: Data,
+                          update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                done(Data(), nil)
+            }
+            func generateAgentText(_ text: String, model: String, mode: String,
+                                   update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                calls += 1
+                // Omit explicit "tool" to verify VoiceSession + PaintToolResolver still force pencil when Select is active.
+                update(#"{"action":"canvas_shapes","shapes":[{"kind":"circle","cx":500,"cy":320,"r":48},{"kind":"petal","cx":500,"cy":320,"r":125,"count":6}]}"#)
+                done(Data(), nil)
+            }
+            func generateLiveAgent(_ text: String, model: String, mode: String, stamp: String, ocr: String,
+                                   update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                calls += 1
+                update(#"{"action":"canvas_shapes","shapes":[{"kind":"circle","cx":500,"cy":320,"r":48},{"kind":"petal","cx":500,"cy":320,"r":125,"count":6}]}"#)
+                done(Data(), nil)
+            }
+            func cancelGeneration() {}
+        }
+        let whiteImg: CGImage = try {
+            let img = NSImage(size: NSSize(width: 800, height: 500), flipped: true) { rect in
+                NSColor.white.setFill(); rect.fill(); return true
+            }
+            var r = NSRect(origin: .zero, size: img.size)
+            return try XCTUnwrap(img.cgImage(forProposedRect: &r, context: nil, hints: nil))
+        }()
+        let strokedImg: CGImage = try {
+            let img = NSImage(size: NSSize(width: 800, height: 500), flipped: true) { rect in
+                NSColor.white.setFill(); rect.fill()
+                NSColor.black.setStroke()
+                let p = NSBezierPath(ovalIn: NSRect(x: 340, y: 120, width: 120, height: 120))
+                p.lineWidth = 2; p.stroke()
+                return true
+            }
+            var r = NSRect(origin: .zero, size: img.size)
+            return try XCTUnwrap(img.cgImage(forProposedRect: &r, context: nil, hints: nil))
+        }()
+        let provider = FlowerAfterClearProvider()
+        let settings = CopilotSettings(defaults: UserDefaults(suiteName: "test-clear-then-flower-\(UUID().uuidString)")!)
+        settings.actionSpeed = .fast
+        let session = VoiceSession(provider: provider, model: "qwen.iq2", mode: "Hybrid", settings: settings, close: {})
+        session.muted = true
+        session.overrideFrontAppName = "ItsPaint"
+        var deskRef: LiveDesktop?
+        var actions: [AgentAction] = []
+        session.startLiveStream = { desk in
+            deskRef = desk
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: strokedImg), labels: pencilSelectedLabels)
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: strokedImg), labels: pencilSelectedLabels)
+        }
+        session.executeAgentAction = { action, _, _ in
+            actions.append(action)
+            switch action {
+            case .key(let k) where k == "backspace":
+                // Simulate ItsPaint switching to Select after Command+A + Backspace.
+                deskRef?.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: whiteImg), labels: trickyLabels)
+            case .drawCanvasShapes:
+                deskRef?.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: strokedImg), labels: pencilSelectedLabels)
+                return "Drew 2 shapes (7 strokes)."
+            default:
+                break
+            }
+            return action.title
+        }
+        session.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        for _ in 0..<25 where session.phase != .idle { try await Task.sleep(for: .milliseconds(20)) }
+
+        session.submitDesktopText("Clear the screen.")
+        for _ in 0..<120 where session.phase != .idle { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(session.lastActionOutcome, .verified("Cleared the canvas."))
+        XCTAssertEqual(actions, [.hotkey(modifiers: ["command"], key: "a"), .key(name: "backspace"), .selectTool(name: "pencil")])
+
+        // Even if Select is active again before the flower turn, drawCanvasShapes must request Pencil.
+        deskRef?.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: whiteImg), labels: trickyLabels)
+        actions.removeAll()
+        session.submitDesktopText("Draw a flower.")
+        for _ in 0..<150 where session.phase != .idle { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(session.lastActionOutcome, .verified("Drew 2 shapes (7 strokes)."))
+        let drawAction = actions.first { if case .drawCanvasShapes = $0 { return true }; return false }
+        guard case .drawCanvasShapes(_, _, let resolvedTool) = drawAction else {
+            return XCTFail("Expected drawCanvasShapes action")
+        }
+        XCTAssertEqual(resolvedTool, "pencil")
+        session.end()
+    }
+
     }
 }
 #endif

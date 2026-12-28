@@ -675,7 +675,16 @@ enum DesktopAccessibility {
         if let displayText {
             let cleaned = cleanText(displayText)
             if !cleaned.isEmpty {
-                let valForLabel: String? = (tag == "field" || tag == "search" || tag == "menu") ? rawValue : nil
+                let valForLabel: String?
+                if tag == "field" || tag == "search" || tag == "menu" {
+                    valForLabel = rawValue
+                } else if !isSecure && !isProtected && tag == "toggle" {
+                    valForLabel = isSelectedAttr(el) ? "on" : "off"
+                } else if !isSecure && !isProtected && (tag == "button" || tag == "tab") && isSelectedAttr(el) {
+                    valForLabel = "selected"
+                } else {
+                    valForLabel = nil
+                }
                 return DesktopLabel(text: String(cleaned.prefix(120)), x: norm.x, y: norm.y,
                                     rect: norm.rect, role: tag, value: valForLabel,
                                     isFocused: isFocused, isEditable: editable)
@@ -738,6 +747,22 @@ enum DesktopAccessibility {
         guard AXUIElementCopyAttributeValue(el, key as CFString, &ref) == .success,
               let b = ref as? Bool else { return nil }
         return b
+    }
+
+    /// Reads whether a button, radio/tab, or toggle control is currently selected/active
+    /// via `AXSelected` or a numeric/boolean/string `AXValue` (e.g. paint toolbar tools).
+    private static func isSelectedAttr(_ el: AXUIElement) -> Bool {
+        if boolAttr(el, kAXSelectedAttribute) == true { return true }
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &ref) == .success,
+              let value = ref else { return false }
+        if let b = value as? Bool { return b }
+        if let n = value as? NSNumber { return n.intValue == 1 }
+        if let s = value as? String {
+            let lower = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return lower == "1" || lower == "true" || lower == "selected" || lower == "on"
+        }
+        return false
     }
 
     private static func elementAttr(_ el: AXUIElement, _ key: String) -> AXUIElement? {
