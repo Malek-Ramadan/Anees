@@ -1987,6 +1987,41 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             return
                         }
                     }
+                    // Generalized multi-step cycle guard (A→B→A→B or A→B→C→A→B→C across any action kinds,
+                    // such as repeated Command+A → Backspace clear loops).
+                    if let cyclePeriod = AgentPlanGuard.repeatingCycleLength(history: recentActionKeys, next: actionKey) {
+                        plannedQueue.removeAll()
+                        if repeatedActionCycleNudges == 0 && stepNum < maxSteps {
+                            repeatedActionCycleNudges += 1
+                            lastStepWasLoopGuardBlock = true
+                            VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
+                                                         turnId: metrics.turnId, step: stepNum,
+                                                         meta: ["reason": "repeated_action_cycle_nudge",
+                                                                "period": "\(cyclePeriod)",
+                                                                "action": step.action.kindName])
+                            logBlockedStep(reason: "repeated_action_cycle_nudge")
+                            let extraHint = (inPaintAppStep && self.paintCanvasState.isBlank == true)
+                                ? " The canvas is ALREADY blank (blank=yes) — emit done or proceed to drawing."
+                                : " Check whether the goal is already complete (emit done) or try a different action."
+                            history.append("Step \(stepNum): stopped repeating a \(cyclePeriod)-step cycle at \(step.action.title) — that exact sequence already ran twice.\(extraHint)")
+                            self.pausedHistory = history
+                            continue
+                        }
+                        VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
+                                                     turnId: metrics.turnId, step: stepNum,
+                                                     meta: ["reason": "repeated_action_cycle",
+                                                            "period": "\(cyclePeriod)",
+                                                            "action": step.action.kindName])
+                        logBlockedStep(reason: "repeated_action_cycle")
+                        self.overlay.clearHighlight()
+                        self.overlay.clearLiveCursor()
+                        let summary = "Stopped repeating the same \(cyclePeriod)-step sequence to avoid a loop."
+                        self.recordAgentContext(goal: goal, outcome: summary)
+                        self.agentProgress = nil
+                        self.pausedGoal = nil
+                        self.finishOutcome(.sentUnverified(summary), turn: turn)
+                        return
+                    }
                     // Guard against excessive non-productive waits within a short window.
                     if case .wait = step.action, recentWaitSteps.filter({ stepNum - $0 <= 5 }).count >= 2 {
                         plannedQueue.removeAll()

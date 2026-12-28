@@ -3179,6 +3179,9 @@ extension VoiceSessionTests {
         XCTAssertNil(PaintCanvasPlan.parseCountedShapes("Draw a house with a sun.", frontApp: "ItsPaint"))
 
         // 5. Generalized A→B→A→B cycle detector & fast stroke trajectory & paint prompt canvas memory.
+        XCTAssertEqual(AgentPlanGuard.repeatingCycleLength(history: ["Press command+a", "Press backspace", "Press command+a"], next: "Press backspace"), 2)
+        XCTAssertNil(AgentPlanGuard.repeatingCycleLength(history: ["Press command+a", "Press backspace"], next: "Press command+a"))
+        XCTAssertEqual(AgentPlanGuard.repeatingCycleLength(history: ["A", "B", "C", "A", "B"], next: "C"), 3)
         let fastStroke = AgentExecutor.paintStrokeTrajectory(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 600, y: 500), speed: .balanced)
         let normalMove = AgentExecutor.mouseTrajectory(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 600, y: 500), speed: .balanced)
         XCTAssertLessThan(fastStroke.count, normalMove.count)
@@ -3299,6 +3302,43 @@ extension VoiceSessionTests {
         XCTAssertTrue(pyrActions.contains { if case .drawCanvasShapes(let s, _, _) = $0 { return s.count == 3 }; return false })
         pyrSession.end()
 
+        // 8. End-to-end: A→B→A→B hotkey/key loop stops cleanly via repeated_action_cycle instead of hitting 25 steps.
+        final class AlternatingLoopProvider: NSObject, AneesVoiceProvider {
+            var calls = 0
+            func unavailableReason(_ model: String, mode: String) -> String? { nil }
+            func generate(_ text: String, model: String, mode: String, prior: Data,
+                          update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                done(Data(), nil)
+            }
+            func projectLiveFrame(_ rgb: Data, width: Int, height: Int, stamp: String, done: @escaping (String?) -> Void) {
+                done(nil)
+            }
+            func generateLiveAgent(_ text: String, model: String, mode: String, stamp: String, ocr: String,
+                                   update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                calls += 1
+                update(#"{"steps":[{"action":"hotkey","keys":["command","a"]},{"action":"key","key":"backspace"}]}"#)
+                done(Data(), nil)
+            }
+            func cancelGeneration() {}
+        }
+        let loopProvider = AlternatingLoopProvider()
+        let loopSettings = CopilotSettings(defaults: UserDefaults(suiteName: "test-alt-loop-\(UUID().uuidString)")!)
+        loopSettings.actionSpeed = .fast
+        let loopSession = VoiceSession(provider: loopProvider, model: "qwen.q4", mode: "Hybrid", settings: loopSettings, close: {})
+        loopSession.muted = true
+        loopSession.overrideFrontAppName = "ItsPaint"
+        loopSession.startLiveStream = { desk in
+            desk.injectTestFrame(blankFrame, labels: toolbarLabels)
+        }
+        loopSession.executeAgentAction = { action, _, _ in action.title }
+        loopSession.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        for _ in 0..<25 where loopSession.phase != .idle { try await Task.sleep(for: .milliseconds(20)) }
+        loopSession.submitDesktopText("Remove the stray corner mark.")
+        for _ in 0..<150 where loopSession.phase != .idle { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertLessThanOrEqual(loopProvider.calls, 4)
+        XCTAssertEqual(loopSession.lastActionOutcome?.tag, "Sent (unverified)")
+        loopSession.end()
+    }
 
     func testUniversalPaintSVGPathsOrganicPrimitivesWindowBoundsAndBlankCanvasFastDraw() async throws {
         // 1. SVG path tessellator handles M/L/H/V/Q/C/A/Z and relative commands cleanly.

@@ -4017,6 +4017,27 @@ enum AgentPlanGuard {
         }
         return kept
     }
+
+    /// Detects repeating multi-step cycles (period 2 such as A→B→A→B or period 3 such as
+    /// A→B→C→A→B→C) across arbitrary action kinds (e.g. repeated Command+A → Backspace loops).
+    /// Returns the detected cycle period (2 or 3) when `history + [next]` completes at least
+    /// two consecutive identical cycles, or `nil` otherwise.
+    static func repeatingCycleLength(history: [String], next: String) -> Int? {
+        let seq = history + [next]
+        let n = seq.count
+        for period in 2...3 {
+            guard n >= period * 2 else { continue }
+            let recent = seq[(n - period)..<n]
+            let prior = seq[(n - 2 * period)..<(n - period)]
+            if Array(recent) == Array(prior) {
+                // Ensure the cycle has at least two distinct actions (period-1 repeats are handled separately).
+                if Set(recent).count >= 2 {
+                    return period
+                }
+            }
+        }
+        return nil
+    }
 }
 
 /// Parsed field-targeted typing intent (e.g. "Okay, now write on the subject, Hello World"
