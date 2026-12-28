@@ -731,8 +731,14 @@ struct AgentStep: Equatable {
             lower.contains("\"alt\"") || lower.contains("\"shift\"")) {
             return "a modifier alone is invalid; use {\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]} (or [\"command\",\"z\"]) or {\"action\":\"key\",\"key\":\"backspace\"} or batch via {\"steps\":[...]}."
         }
+        if lower.contains("\"draw_diagram\"") && (lower.contains("\"from_x\"") || lower.contains("\"to_x\"")) {
+            return "use {\"action\":\"drag\",\"from_x\":400,\"from_y\":300,\"to_x\":600,\"to_y\":500} to draw strokes on a canvas (draw_diagram is only for draw.io nodes/shapes)."
+        }
         if lower.contains("\"drag\"") {
             return "drag needs integer 0-1000 coordinates from_x, from_y, to_x, to_y (or use hotkey/key)."
+        }
+        if lower.contains("null") && (lower.contains("coordinates") || lower.contains("\"x\"")) {
+            return "click requires concrete integer 0-1000 coordinates x and y (never null), or use {\"action\":\"ask_user\",\"question\":\"...\"}."
         }
         return "return ONLY {\"action\":\"click\",\"x\":400,\"y\":350}, {\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]}, {\"steps\":[...,{\"action\":\"done\",\"summary\":\"...\"}]}, or {\"action\":\"done\",\"summary\":\"...\"}."
     }
@@ -785,7 +791,8 @@ struct AgentStep: Equatable {
             }
         }
 
-        // Unpack `coordinates` / `point` / `pos` / `coordinate` array `[x, y]` if present.
+        // Unpack `coordinates` / `point` / `pos` / `coordinate` array `[x, y]` if present,
+        // or handle malformed `"x": [82, 152], "y": [152]` slips from small quants.
         if object["x"] == nil || object["y"] == nil {
             let coordArray = (object["coordinates"] as? [Any])
                 ?? (object["coordinate"] as? [Any])
@@ -795,6 +802,10 @@ struct AgentStep: Equatable {
                 if object["x"] == nil { object["x"] = arr[0] }
                 if object["y"] == nil { object["y"] = arr[1] }
             }
+        }
+        if let xArr = object["x"] as? [Any], xArr.count == 2 {
+            object["x"] = xArr[0]
+            if object["y"] == nil { object["y"] = xArr[1] }
         }
 
         let rawKind: String
@@ -927,6 +938,12 @@ struct AgentStep: Equatable {
                 }
                 guard !nodes.isEmpty else { return nil }
                 action = .drawDiagram(title: String(title.prefix(80)), nodes: nodes, edges: edges, browser: parsedTarget.target)
+            } else if let fx = coord("from_x") ?? coord("start_x"),
+                      let fy = coord("from_y") ?? coord("start_y"),
+                      let tx = coord("to_x") ?? coord("end_x"),
+                      let ty = coord("to_y") ?? coord("end_y") {
+                // Model emitted canvas drag coordinates under action="draw_diagram" in a paint app.
+                action = .drag(fromX: fx, fromY: fy, toX: tx, toY: ty)
             } else {
                 return nil
             }
@@ -1159,11 +1176,19 @@ struct AgentStep: Equatable {
             guard bg != nil || fg != nil || accent != nil else { return nil }
             action = .setOverlayStyle(backgroundHex: bg, textHex: fg, accentHex: accent)
         case "ask_user":
-            guard let q = (object["question"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+            let rawQuestion = (object["question"] as? String)
+                ?? (object["text"] as? String)
+                ?? (object["message"] as? String)
+                ?? (object["prompt"] as? String)
+            guard let q = rawQuestion?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !q.isEmpty else { return nil }
             action = .askUser(question: String(q.prefix(400)))
         case "done":
-            let summary = ((object["summary"] as? String) ?? boundedThought).trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawSummary = (object["summary"] as? String)
+                ?? (object["text"] as? String)
+                ?? (object["message"] as? String)
+                ?? boundedThought
+            let summary = rawSummary.trimmingCharacters(in: .whitespacesAndNewlines)
             action = .done(summary: summary.isEmpty ? "Finished the task." : String(summary.prefix(600)))
         default:
             return nil
