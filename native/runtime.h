@@ -130,7 +130,13 @@ struct Engram {
         static constexpr unsigned vocab[16]={10000019,10000079,10000103,10000121,10000139,10000141,10000169,10000189,
             10000223,10000229,10000247,10000253,10000261,10000271,10000303,10000339};
         static constexpr int8_t lut[16]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
-        const unsigned char *src[16*MaxBatch];
+        const unsigned char *stackSrc[16*MaxBatch];
+        vector<const unsigned char *> heapSrc;
+        const unsigned char **src=stackSrc;
+        if(count>MaxBatch){
+            heapSrc.resize(16*size_t(count));
+            src=heapSrc.data();
+        }
         for(unsigned j=0;j<count;j++){
             const unsigned t=pos+j, eos=248044;
             uint64_t prev=t ? tokens[t-1] : eos;
@@ -146,13 +152,13 @@ struct Engram {
         // At most 16 small, unrelated table reads per token. Let page faults overlap.
         // Touch both endpoints of each 72-byte row so rows straddling a 16 KiB
         // page boundary fault both pages in parallel.
-        if(map.fd>=0) dispatch_apply_f(16*count,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),
-            &src,[](void *p,size_t i){
+        if(map.fd>=0) dispatch_apply_f(16*size_t(count),dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),
+            src,[](void *p,size_t i){
                 const auto *row=((const unsigned char **)p)[i];
                 (void)*(const volatile unsigned char *)row;
                 (void)*(const volatile unsigned char *)(row+71);
             });
-        for(unsigned i=0;i<16*count;i++){
+        for(size_t i=0;i<16*size_t(count);i++){
             const unsigned char *block=src[i];
             for(int b=0;b<4;b++,block+=18,dest+=32){
                 __fp16 scale;
@@ -226,6 +232,7 @@ struct Buffer {
 };
 struct Pair { uint32_t x,y; };
 struct Quad { uint32_t x,y,z,w; };
+struct MoEGroupItem { uint32_t expert, token, slot; };
 // Check at batch boundaries so a local run yields under memory pressure.
 inline void checkPressure() {
     using namespace std::chrono;
@@ -252,12 +259,13 @@ struct Device {
     struct FastPipes {
         id<MTLComputePipelineState> group_norm, hc_low, hc_mix, inject,
             ple_gate, ple_conv, join_mtp,
-            gdn_prep, gdn_step_single, gdn_gate,
+            gdn_prep, gdn_step_single, gdn_step_prefill, gdn_gate,
             qsa_prepare_ring, qsa_prepare_ring_vision, qsa_score, qsa_select,
             attn_prep, attn_prep_vision, attn_step,
             moe_router, moe_top8, moe_top8_direct, moe_sum,
             mtp_gate_up_cached, mtp_down_cached, mtp_gate_up_masked, mtp_down_masked,
             moe_gate_up[3], moe_down[3], moe_gate_up_v2[3], moe_down_v2[3],
+            moe_group_gate_up[3], moe_group_down[3], moe_group_gate_up_v2[3], moe_group_down_v2[3],
             moe_shared_gate_up[MaxBatch], moe_shared_down[MaxBatch];
     } fast{};
     id<MTLCommandBuffer> cmd, lastSubmitted;
@@ -289,7 +297,7 @@ struct Device {
         fast={
             get("group_norm"), get("hc_low"), get("hc_mix"), get("inject"),
             get("ple_gate"), get("ple_conv"), get("join_mtp"),
-            get("gdn_prep"), get("gdn_step_single"), get("gdn_gate"),
+            get("gdn_prep"), get("gdn_step_single"), get("gdn_step_prefill"), get("gdn_gate"),
             get("qsa_prepare_ring"), get("qsa_prepare_ring_vision"), get("qsa_score"), get("qsa_select"),
             get("attn_prep"), get("attn_prep_vision"), get("attn_step"),
             get("moe_router"), get("moe_top8"), get("moe_top8_direct"), get("moe_sum"),
@@ -298,9 +306,13 @@ struct Device {
             {get("moe_down"), get("moe_down_q4"), get("moe_down_iq2")},
             {get("moe_gate_up_v2"), get("moe_gate_up_q4_v2"), get("moe_gate_up_iq2_v2")},
             {get("moe_down_v2"), get("moe_down_q4_v2"), get("moe_down_iq2_v2")},
+            {get("moe_group_gate_up"), get("moe_group_gate_up_q4"), get("moe_group_gate_up_iq2")},
+            {get("moe_group_down"), get("moe_group_down_q4"), get("moe_group_down_iq2")},
+            {get("moe_group_gate_up_v2"), get("moe_group_gate_up_q4_v2"), get("moe_group_gate_up_iq2_v2")},
+            {get("moe_group_down_v2"), get("moe_group_down_q4_v2"), get("moe_group_down_iq2_v2")},
             {}, {}
         };
-        for(unsigned b=2;b<=MaxBatch;++b){
+        for(unsigned b=1;b<=MaxBatch;++b){
             auto s=std::to_string(b);
             fast.moe_shared_gate_up[b-1]=get(("moe_shared_gate_up_"+s).c_str());
             fast.moe_shared_down[b-1]=get(("moe_shared_down_"+s).c_str());
@@ -312,17 +324,27 @@ struct Device {
         [buffers addObject:buf];
         return {buf};
     }
+    id<MTLBuffer> allocTemp(size_t bytes){
+        auto buf=[dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if(!buf) throw ResourcePause("Metal needs more available memory. Try this message again later.");
+        return buf;
+    }
     void start(){
         cmd=[queue commandBufferWithUnretainedReferences];
         enc=[cmd computeCommandEncoder];
         if(!enc) throw runtime_error("Metal command encoder unavailable");
     }
-    void commit(){
-        if(!cmd) return;
+    id<MTLCommandBuffer> commitTracked(){
+        if(!cmd) return nil;
         [enc endEncoding]; enc=nil;
-        [cmd commit];
-        lastSubmitted=cmd;
+        id<MTLCommandBuffer> submitted=cmd;
+        [submitted commit];
+        lastSubmitted=submitted;
         cmd=nil;
+        return submitted;
+    }
+    void commit(){
+        (void)commitTracked();
     }
     void drain(){
         if(cmd) commit();

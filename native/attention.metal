@@ -59,7 +59,7 @@ kernel void gdn_prep(
 // 128 state coefficients. p.x is 0 to reset, or 1 + the accepted input
 // count to replay from the first checkpoint. The original two-checkpoint
 // kernel also accepts 1 to continue directly from the final checkpoint.
-template<bool single>
+template<int mode>
 inline void gdn_update(device const float *scratch, device float4 *state, device float *out,
                        uint2 p, device const float *prior, uint group, uint tid) {
     const uint lane = tid & 31;
@@ -68,7 +68,7 @@ inline void gdn_update(device const float *scratch, device float4 *state, device
     // Q/K heads repeat in two banks of 16. They are not interleaved pairs.
     const uint qcol = (head & 15) * 32 + lane;
     const uint cell = channel * 32 + lane;
-    float4 s = p.x == 0 ? float4(0.0f) : state[(!single && p.x > 1 ? 131072u : 0u) + cell];
+    float4 s = p.x == 0 ? float4(0.0f) : state[(mode == 0 && p.x > 1 ? 131072u : 0u) + cell];
     int first = min(0, 2 - int(p.x));
     for (int step = first; step < int(p.y); ++step) {
         device const float * row = step < 0 ? prior + (step-first+1)*8256 : scratch + step*8256;
@@ -80,8 +80,10 @@ inline void gdn_update(device const float *scratch, device float4 *state, device
         s += k * ((row[4096 + channel] - prediction) * row[8192 + head]);
         if (step < 0) continue;
         const uint t = uint(step);
-        if (single) {
+        if (mode == 1) {
             if (t == 0) state[cell] = s;
+        } else if (mode == 2) {
+            if (t + 1 == p.y) state[cell] = s;
         } else {
             if (t == 0 && p.y > 1) state[131072 + cell] = s;
             if (t+1 == p.y) state[cell] = s;
@@ -101,7 +103,7 @@ kernel void gdn_step(
         device const float * prior   [[buffer(4)]],
         uint group [[threadgroup_position_in_grid]],
         uint tid   [[thread_index_in_threadgroup]]) {
-    gdn_update<false>(scratch,state,out,p,prior,group,tid);
+    gdn_update<0>(scratch,state,out,p,prior,group,tid);
 }
 
 // One state per layer. Store the always-accepted first row. Before the
@@ -115,7 +117,20 @@ kernel void gdn_step_single(
         device const float * prior   [[buffer(4)]],
         uint group [[threadgroup_position_in_grid]],
         uint tid   [[thread_index_in_threadgroup]]) {
-    gdn_update<true>(scratch,state,out,p,prior,group,tid);
+    gdn_update<1>(scratch,state,out,p,prior,group,tid);
+}
+
+// Non-speculative prefill: store the final row's state so consecutive
+// prefill tiles continue directly with zero replay.
+kernel void gdn_step_prefill(
+        device const float  * scratch [[buffer(0)]],
+        device       float4 * state   [[buffer(1)]],
+        device       float  * out     [[buffer(2)]],
+        constant uint2 & p            [[buffer(3)]],
+        device const float * prior   [[buffer(4)]],
+        uint group [[threadgroup_position_in_grid]],
+        uint tid   [[thread_index_in_threadgroup]]) {
+    gdn_update<2>(scratch,state,out,p,prior,group,tid);
 }
 
 // 32 * B groups, 32 threads. The output gate uses sigmoid in Qwen4.

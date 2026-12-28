@@ -294,3 +294,113 @@ kernel void moe_down_q4_v2(
     const float4 value = simd_sum(acc);
     if (lane == 0) projected[slot * 512 + row4] = value;
 }
+
+inline void moe_group_gate_up_q4_core(
+        device const float4 *x,
+        device const MoEGroupItem &item,
+        device const block_q4k *gate,
+        device const block_q4k *up,
+        device float2 *mid,
+        uint pair, ushort lane) {
+    x += item.token * 512;
+    mid += item.slot * 256 + pair;
+    float4 acc = 0;
+    #pragma clang loop unroll(disable)
+    for (uint i = 0; i < 4; ++i) {
+        const uint ib = pair * 16 + i * 2 + (lane >> 4);
+        const Q4Inputs a = q4_inputs(x + i * 128, lane);
+        acc.x += q4_dot16(gate[ib], lane, a);
+        acc.y += q4_dot16(up[ib], lane, a);
+        acc.z += q4_dot16(gate[ib + 8], lane, a);
+        acc.w += q4_dot16(up[ib + 8], lane, a);
+    }
+    moe_store_gate(acc, mid, lane);
+}
+
+kernel void moe_group_gate_up_q4(
+        device const float4 *x             [[buffer(0)]],
+        device const MoEGroupItem *items   [[buffer(1)]],
+        device const block_q4k *gate       [[buffer(2)]],
+        device const block_q4k *up         [[buffer(3)]],
+        device float2 *mid                 [[buffer(4)]],
+        uint3 gid [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    device const MoEGroupItem &item = items[gid.y];
+    const uint expert = item.expert;
+    moe_group_gate_up_q4_core(x, item, gate + expert * 4096, up + expert * 4096, mid, gid.x * 2 + sg, lane);
+}
+
+kernel void moe_group_gate_up_q4_v2(
+        device const float4 *x             [[buffer(0)]],
+        device const MoEGroupItem *items   [[buffer(1)]],
+        device const block_q4k *gate       [[buffer(2)]],
+        device const block_q4k *up         [[buffer(3)]],
+        device float2 *mid                 [[buffer(4)]],
+        device const block_q4k *p0 [[buffer(5)]],  device const block_q4k *p1 [[buffer(6)]],
+        device const block_q4k *p2 [[buffer(7)]],  device const block_q4k *p3 [[buffer(8)]],
+        device const block_q4k *p4 [[buffer(9)]],  device const block_q4k *p5 [[buffer(10)]],
+        device const block_q4k *p6 [[buffer(11)]], device const block_q4k *p7 [[buffer(12)]],
+        device const block_q4k *p8 [[buffer(13)]], device const block_q4k *p9 [[buffer(14)]],
+        uint3 gid [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    device const MoEGroupItem &item = items[gid.y];
+    const uint expert = item.expert;
+    if (expert >= 64) {
+        gate = q4_retained_ext(expert - 64, p0,p1,p2,p3,p4,p5,p6,p7,p8,p9);
+        up = gate + 4096;
+    } else {
+        gate += expert * 4096;
+        up += expert * 4096;
+    }
+    moe_group_gate_up_q4_core(x, item, gate, up, mid, gid.x * 2 + sg, lane);
+}
+
+inline void moe_group_down_q4_core(
+        device const float4 *mid,
+        device const MoEGroupItem &item,
+        device const block_q4k *down,
+        device float4 *projected,
+        uint row4, ushort lane) {
+    mid += item.slot * 128;
+    const uint base = row4 * 8 + (lane >> 4);
+    const Q4Inputs a = q4_inputs(mid, lane);
+    float4 acc;
+    #pragma unroll
+    for (uint r = 0; r < 4; ++r) acc[r] = q4_dot16(down[base + 2 * r], lane, a);
+    const float4 value = simd_sum(acc);
+    if (lane == 0) projected[item.slot * 512 + row4] = value;
+}
+
+kernel void moe_group_down_q4(
+        device const float4 *mid           [[buffer(0)]],
+        device const MoEGroupItem *items   [[buffer(1)]],
+        device const block_q4k *down       [[buffer(2)]],
+        device float4 *projected           [[buffer(3)]],
+        uint3 gid [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    device const MoEGroupItem &item = items[gid.y];
+    moe_group_down_q4_core(mid, item, down + item.expert * 4096, projected, 2 * gid.x + sg, lane);
+}
+
+kernel void moe_group_down_q4_v2(
+        device const float4 *mid           [[buffer(0)]],
+        device const MoEGroupItem *items   [[buffer(1)]],
+        device const block_q4k *down       [[buffer(2)]],
+        device float4 *projected           [[buffer(3)]],
+        device const block_q4k *p0 [[buffer(4)]],  device const block_q4k *p1 [[buffer(5)]],
+        device const block_q4k *p2 [[buffer(6)]],  device const block_q4k *p3 [[buffer(7)]],
+        device const block_q4k *p4 [[buffer(8)]],  device const block_q4k *p5 [[buffer(9)]],
+        device const block_q4k *p6 [[buffer(10)]], device const block_q4k *p7 [[buffer(11)]],
+        device const block_q4k *p8 [[buffer(12)]], device const block_q4k *p9 [[buffer(13)]],
+        uint3 gid [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    device const MoEGroupItem &item = items[gid.y];
+    const uint expert = item.expert;
+    down = expert >= 64 ? q4_retained_ext(expert - 64, p0,p1,p2,p3,p4,p5,p6,p7,p8,p9) + 8192
+                        : down + expert * 4096;
+    moe_group_down_q4_core(mid, item, down, projected, 2 * gid.x + sg, lane);
+}

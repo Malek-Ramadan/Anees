@@ -656,6 +656,265 @@ struct ExpertCache : ExpertFormat {
         }
     }
 
+    // Stream each active expert of a layer at most once across an N-token
+    // prefill chunk, grouping tokens per expert and double-buffering coalesced
+    // sequential SSD reads across the two 32-slot halves of the scratch pool.
+    // Returns false if cancelled before completion. Leaves gpu.start() active
+    // on true so the caller can encode moe_sum and inject immediately.
+    struct ReadBatch {
+        vector<Read> reads;
+        std::atomic<unsigned> next{0};
+        std::atomic<int> error{0};
+        static void fetch(void *opaque,size_t){
+            auto &b=*static_cast<ReadBatch *>(opaque);
+            while(!b.error.load(std::memory_order_relaxed)){
+                unsigned i=b.next.fetch_add(1,std::memory_order_relaxed);
+                if(i>=b.reads.size()) return;
+                auto r=b.reads[i];
+                while(r.len){
+                    ssize_t n=pread(r.source,r.out,r.len,r.offset);
+                    if(n<0 && errno==EINTR) continue;
+                    if(n<=0){
+                        b.error.store(n<0?errno:EIO);
+                        return;
+                    }
+                    r.out+=n; r.offset+=n; r.len-=n;
+                }
+            }
+        }
+        void run(){
+            if(reads.empty()) return;
+            const size_t workers=std::min<size_t>(16,reads.size());
+            dispatch_apply_f(workers,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),this,fetch);
+            if(error) throw runtime_error(string("Expert read failed: ")+strerror(error));
+        }
+    };
+
+    bool prefillLayer(Device &gpu,unsigned layer,const unsigned *expertsAll,unsigned N,
+                      Buffer mixAll,Buffer midAll,Buffer projAll,
+                      Buffer groupBuf[2],Buffer hitGroupBuf,
+                      const Weights::LayerWeights &w,
+                      const std::function<bool()> &cancelled){
+        acquireVolatileLayer(gpu,layer);
+        ++step;
+        if(!layer) for(auto &r:hot) r[quota]=Slot{};
+        scratchUsed=uniqueMax;
+        unsigned activeQuota=std::min(quota,HotBudget::full);
+        for(unsigned eb=0;eb<extBanks;++eb){
+            const unsigned b=baseBanks+eb;
+            if(limits[b]>=quota || !vpage[layer][eb]) break;
+            activeQuota=limits[b+1];
+        }
+        Slot *row=hot[layer];
+        auto &score=recent[layer];
+        for(auto &v:score) v=(5*v)>>3;
+
+        unsigned counts[256]={};
+        uint32_t addedScore[256]={};
+        for(unsigned t=0;t<N;++t){
+            for(unsigned r=0;r<routes;++r){
+                unsigned id=expertsAll[t*routes+r];
+                if(id>=256) throw runtime_error("Invalid router result");
+                ++counts[id];
+                addedScore[id]+=16*(routes-r);
+            }
+        }
+        unsigned offsets[257]={};
+        for(unsigned e=0;e<256;++e){
+            offsets[e+1]=offsets[e]+counts[e];
+            if(counts[e]){
+                uint32_t s=uint32_t(score[e])+addedScore[e]+64u;
+                score[e]=uint16_t(std::min<uint32_t>(65535u,s));
+            }
+        }
+        vector<uint32_t> pairToken(size_t(N)*routes), pairSlot(size_t(N)*routes);
+        unsigned cursor[256];
+        std::copy_n(offsets,256,cursor);
+        for(unsigned t=0;t<N;++t){
+            for(unsigned r=0;r<routes;++r){
+                unsigned id=expertsAll[t*routes+r];
+                unsigned k=cursor[id]++;
+                pairToken[k]=t;
+                pairSlot[k]=t*9+r;
+            }
+        }
+
+        // Partition active experts into cache hits (already resident) and misses
+        // (kept in ascending expert ID order for sequential SSD reads).
+        int slotOf[256];
+        std::fill_n(slotOf,256,-1);
+        unsigned hitExperts[256], hitCount=0;
+        unsigned missExperts[256], missCount=0;
+        for(unsigned e=0;e<256;++e){
+            if(!counts[e]) continue;
+            int found=-1;
+            for(unsigned s=0;s<activeQuota;++s) if(row[s].id==int(e)){
+                row[s].last=step;
+                found=int(uniqueMax+s);
+                break;
+            }
+            if(found>=0){
+                slotOf[e]=found;
+                hitExperts[hitCount++]=e;
+            } else {
+                missExperts[missCount++]=e;
+            }
+        }
+
+        // Choose which high-value misses to promote directly into unpinned
+        // retained slots so decoding starts with a warm cache.
+        int promoSlot[256];
+        std::fill_n(promoSlot,256,-1);
+        if(missCount && activeQuota){
+            unsigned ranked[256];
+            std::copy_n(missExperts,missCount,ranked);
+            std::sort(ranked,ranked+missCount,[&](unsigned a,unsigned b){
+                return score[a]!=score[b]?score[a]>score[b]:a<b;
+            });
+            bool claimed[maxHot]={};
+            for(unsigned s=0;s<activeQuota;++s) if(row[s].last==step) claimed[s]=true;
+            for(unsigned m=0;m<missCount;++m){
+                unsigned id=ranked[m];
+                unsigned victim=activeQuota;
+                int lowest=score[id];
+                for(unsigned s=0;s<activeQuota;++s){
+                    if(claimed[s]) continue;
+                    if(row[s].id<0){victim=s;break;}
+                    int val=score[row[s].id];
+                    if(val<lowest || (val==lowest && (victim==activeQuota || row[s].last<row[victim].last))){
+                        victim=s;
+                        lowest=val;
+                    }
+                }
+                if(victim<activeQuota){
+                    claimed[victim]=true;
+                    promoSlot[id]=int(victim);
+                }
+            }
+        }
+
+        auto packItems=[&](const unsigned *list,unsigned count,const int *slots,MoEGroupItem *dst)->unsigned {
+            unsigned items=0;
+            for(unsigned i=0;i<count;++i){
+                unsigned e=list[i];
+                uint32_t mapped=uint32_t(slots[e]);
+                for(unsigned p=offsets[e];p<offsets[e+1];++p)
+                    dst[items++]={mapped,pairToken[p],pairSlot[p]};
+            }
+            return items;
+        };
+
+        const int qi=int(quant);
+        auto gPipe=gpu.fast.moe_group_gate_up_v2[qi];
+        auto dPipe=gpu.fast.moe_group_down_v2[qi];
+        auto dispatchGroup=[&](Buffer itemsBuf,unsigned itemCount){
+            if(!itemCount) return;
+            gpu.runPipe(gPipe,64,128,{mixAll,itemsBuf,Buffer{gates},Buffer{ups},midAll,
+                    retained(layer,0),retained(layer,1),retained(layer,2),retained(layer,3),retained(layer,4),
+                    retained(layer,5),retained(layer,6),retained(layer,7),retained(layer,8),retained(layer,9)},
+                    {},itemCount,1,false);
+            gpu.runPipe(dPipe,64,256,{midAll,itemsBuf,Buffer{downs},projAll,
+                    retained(layer,0),retained(layer,1),retained(layer,2),retained(layer,3),retained(layer,4),
+                    retained(layer,5),retained(layer,6),retained(layer,7),retained(layer,8),retained(layer,9)},
+                    {},itemCount,1,false);
+        };
+
+        // Wave 0 on GPU: shared expert for all N tokens + all cache-hit experts.
+        const unsigned hitItems=packItems(hitExperts,hitCount,slotOf,hitGroupBuf.data<MoEGroupItem>());
+        gpu.start();
+        for(unsigned t=0;t<N;t+=MaxBatch){
+            unsigned b=std::min(MaxBatch,N-t);
+            gpu.runPipe(gpu.fast.moe_shared_gate_up[b-1],64,128,
+                    {mixAll.add(size_t(t)*2048*4),w.ffnGateSh,w.ffnUpSh,midAll.add(size_t(t)*9*512*4)},
+                    {},1,1,false);
+            gpu.runPipe(gpu.fast.moe_shared_down[b-1],64,256,
+                    {midAll.add(size_t(t)*9*512*4),w.ffnDownSh,projAll.add(size_t(t)*9*2048*4)},
+                    {},1,1,false);
+        }
+        dispatchGroup(hitGroupBuf,hitItems);
+        gpu.commit();
+
+        // Stream missing experts in double-buffered 32-expert waves with coalesced sequential I/O.
+        misses+=missCount;
+        id<MTLCommandBuffer> bankCmd[2]={nil,nil};
+        constexpr unsigned waveWidth=uniqueMax/2;
+        for(unsigned wStart=0,wIdx=0;wStart<missCount;wStart+=waveWidth,++wIdx){
+            if(cancelled && cancelled()){
+                gpu.drain();
+                return false;
+            }
+            const unsigned b=wIdx&1;
+            if(bankCmd[b]){
+                [bankCmd[b] waitUntilCompleted];
+                auto st=bankCmd[b].status;
+                auto err=bankCmd[b].error;
+                bankCmd[b]=nil;
+                if(st!=MTLCommandBufferStatusCompleted)
+                    throw runtime_error(err?err.localizedDescription.UTF8String:"Metal wave failed");
+            }
+            const unsigned wCount=std::min(waveWidth,missCount-wStart);
+            const unsigned *wList=missExperts+wStart;
+            unsigned scratchNext=b*waveWidth;
+            for(unsigned i=0;i<wCount;++i){
+                unsigned id=wList[i];
+                if(promoSlot[id]>=0){
+                    // Invalidate before reading so an I/O failure never leaves a stale ID.
+                    row[promoSlot[id]]=Slot{};
+                    slotOf[id]=int(uniqueMax+unsigned(promoSlot[id]));
+                } else {
+                    slotOf[id]=int(scratchNext++);
+                }
+            }
+            if(packed.file>=0){
+                Packed::Batch batch;
+                batch.file=packed.file;
+                batch.count=wCount;
+                for(unsigned i=0;i<wCount;++i){
+                    unsigned id=wList[i], slot=unsigned(slotOf[id]);
+                    auto offset=Packed::header+(layer*256+id)*perExpert;
+                    batch.jobs[i]={off_t(offset),{{slice(layer,0,slot),gateBytes},
+                                                  {slice(layer,1,slot),gateBytes},
+                                                  {slice(layer,2,slot),downBytes}}};
+                }
+                batch.read();
+            } else {
+                ReadBatch io;
+                io.reads.reserve(3*wCount);
+                constexpr size_t maxCoalesce=4u<<20;
+                for(unsigned part=0;part<3;++part){
+                    const size_t stride=part==2?downBytes:gateBytes;
+                    const int srcFd=source[layer][part];
+                    const size_t baseOff=disk[layer][part];
+                    for(unsigned i=0;i<wCount;++i){
+                        unsigned id=wList[i], slot=unsigned(slotOf[id]);
+                        unsigned char *dst=slice(layer,part,slot);
+                        size_t off=baseOff+size_t(id)*stride;
+                        if(!io.reads.empty()){
+                            auto &prev=io.reads.back();
+                            if(prev.source==srcFd && prev.offset+prev.len==off &&
+                               prev.out+prev.len==dst && prev.len+stride<=maxCoalesce){
+                                prev.len+=stride;
+                                continue;
+                            }
+                        }
+                        io.reads.push_back({dst,stride,off,srcFd});
+                    }
+                }
+                io.run();
+            }
+            for(unsigned i=0;i<wCount;++i){
+                unsigned id=wList[i];
+                if(promoSlot[id]>=0) row[promoSlot[id]]={int(id),step};
+            }
+            const unsigned wItems=packItems(wList,wCount,slotOf,groupBuf[b].data<MoEGroupItem>());
+            gpu.start();
+            dispatchGroup(groupBuf[b],wItems);
+            bankCmd[b]=gpu.commitTracked();
+        }
+        gpu.start();
+        return true;
+    }
+
     template<class Func>
     void gather(Device &gpu,unsigned layer, Buffer ids, unsigned n,Func gate){
         auto *indices=ids.data<unsigned>();

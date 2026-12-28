@@ -141,17 +141,44 @@ struct Session : ChatSession {
         });
         e.reserve(P);
         tokens=prefixTokens;
-        // Run all tokens before the last in full batches, then finish with a single-token
-        // batch (prevN=1) so GDN state already holds the exact state after token P-1.
-        while(pos+1<P) {
+        // Prefill the static prefix in one layer-by-layer chunk when possible;
+        // prefill() leaves GDN state at prevN=1 after token P-1 automatically.
+        if(o.batch==MaxBatch && P>MaxBatch){
+            while(pos<P){
+                if(cancelled()) throw Cancelled();
+                unsigned chunkCap=e.hotBudget.level>=3?128u:Engine::PrefillMax;
+                unsigned n=std::min(chunkCap,P-pos);
+                if(n>MaxBatch){
+                    if(!e.prefill(tokens,pos,n,Engine::None,last.data(),cancelled))
+                        throw Cancelled();
+                    pos+=n;
+                } else {
+                    while(pos+1<P){
+                        if(cancelled()) throw Cancelled();
+                        unsigned b=std::min(o.batch,P-1-pos);
+                        e.forward(tokens,pos,b,Engine::None);
+                        commit(b,false);
+                    }
+                    if(pos<P){
+                        if(cancelled()) throw Cancelled();
+                        e.forward(tokens,P-1,1,Engine::None);
+                        commit(1,false);
+                    }
+                }
+            }
+        } else {
+            // Run all tokens before the last in full batches, then finish with a single-token
+            // batch (prevN=1) so GDN state already holds the exact state after token P-1.
+            while(pos+1<P) {
+                if(cancelled()) throw Cancelled();
+                unsigned n=std::min(o.batch,P-1-pos);
+                e.forward(tokens,pos,n,Engine::None);
+                commit(n,false);
+            }
             if(cancelled()) throw Cancelled();
-            unsigned n=std::min(o.batch,P-1-pos);
-            e.forward(tokens,pos,n,Engine::None);
-            commit(n,false);
+            e.forward(tokens,P-1,1,Engine::None);
+            commit(1,false);
         }
-        if(cancelled()) throw Cancelled();
-        e.forward(tokens,P-1,1,Engine::None);
-        commit(1,false);
         flushMtp();
         if(cancelled()) throw Cancelled();
 
@@ -441,13 +468,33 @@ struct Session : ChatSession {
         }
         tokens.insert(tokens.end(),t.begin(),t.end());
         const unsigned newPrompt=prompt-pos;
+        const unsigned prefillStart=pos;
         double start=now();
         while(pos<prompt) {
             if(cancelled()) throw Cancelled();
-            unsigned n=std::min(o.batch,prompt-pos);
-            e.forward(tokens,pos,n,pos+n==prompt?Engine::Last:Engine::None);
-            commit(n,false);
-            if(onPrefill && newPrompt>64 && pos<prompt) onPrefill(pos-(prompt-newPrompt),newPrompt);
+            const unsigned remaining=prompt-pos;
+            if(o.batch==MaxBatch && remaining>MaxBatch){
+                if(pendingMtpCount) flushMtp();
+                const unsigned chunkCap=e.hotBudget.level>=3?128u:Engine::PrefillMax;
+                const unsigned n=std::min(chunkCap,remaining);
+                const unsigned baseDone=pos-prefillStart;
+                auto layerProgress=[&](unsigned layerDone,unsigned layerTotal){
+                    if(onPrefill && newPrompt>64){
+                        unsigned approx=baseDone+unsigned((uint64_t(n)*layerDone)/layerTotal);
+                        if(approx<newPrompt) onPrefill(approx,newPrompt);
+                    }
+                };
+                if(!e.prefill(tokens,pos,n,pos+n==prompt?Engine::Last:Engine::None,
+                              e.withDraft?last.data():nullptr,cancelled,layerProgress))
+                    throw Cancelled();
+                pos+=n;
+                if(onPrefill && newPrompt>64 && pos<prompt) onPrefill(pos-prefillStart,newPrompt);
+            } else {
+                unsigned n=std::min(o.batch,remaining);
+                e.forward(tokens,pos,n,pos+n==prompt?Engine::Last:Engine::None);
+                commit(n,false);
+                if(onPrefill && newPrompt>64 && pos<prompt) onPrefill(pos-prefillStart,newPrompt);
+            }
         }
         if(cancelled()) throw Cancelled();
         auto choose=[&](float *v,unsigned end){

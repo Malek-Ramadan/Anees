@@ -259,21 +259,27 @@ struct Engine {
         }
         allocated=size;
     }
-    void hc(const Weights::HCWeights &w,Buffer res,unsigned n){
+    void hc(const Weights::HCWeights &w,Buffer res,unsigned n,Buffer loDst,Buffer mixDst){
         gpu.runPipe(gpu.fast.group_norm,128,n,{res,w.norm,x});
-        gpu.mv(w.down,x,lo,n);
-        gpu.runPipe(gpu.fast.hc_low,256,n,{lo,low},{w.down.rows,0});
+        gpu.mv(w.down,x,loDst,n);
+        gpu.runPipe(gpu.fast.hc_low,256,n,{loDst,low},{w.down.rows,0});
         gpu.mv(w.up,low,gate,n);
-        gpu.runPipe(gpu.fast.hc_mix,128,16*n,{x,gate,mix});
+        gpu.runPipe(gpu.fast.hc_mix,128,16*n,{x,gate,mixDst});
+    }
+    void hc(const Weights::HCWeights &w,Buffer res,unsigned n){
+        hc(w,res,n,lo,mix);
     }
 
-    void engram(unsigned n, unsigned pos){
+    void engram(unsigned n, unsigned pos, Buffer inBuf, Buffer hidBuf){
         auto &w=active->model.lw[1];
-        gpu.mv(w.pleKey,input,pleKey,n);
-        gpu.mv(w.pleValue,input,pleVal,n);
-        gpu.runPipe(gpu.fast.ple_gate,128,n,{hidden,pleKey,pleVal,w.pleNormQuery,w.pleNormKey,
+        gpu.mv(w.pleKey,inBuf,pleKey,n);
+        gpu.mv(w.pleValue,inBuf,pleVal,n);
+        gpu.runPipe(gpu.fast.ple_gate,128,n,{hidBuf,pleKey,pleVal,w.pleNormQuery,w.pleNormKey,
                 w.pleNormConv,pleGated,pleHist},{pos,n});
-        gpu.runPipe(gpu.fast.ple_conv,128,64*n,{hidden,pleGated,pleHist,w.pleConv1d},{pos,n});
+        gpu.runPipe(gpu.fast.ple_conv,128,64*n,{hidBuf,pleGated,pleHist,w.pleConv1d},{pos,n});
+    }
+    void engram(unsigned n, unsigned pos){
+        engram(n,pos,input,hidden);
     }
 
     void block(unsigned layer,Buffer res,unsigned pos,unsigned n,bool kvOnly=false) {
@@ -367,7 +373,7 @@ struct Engine {
             }
         } else if(!active->cache){
             const int qi=int(config.quant);
-            if(n>1 && n<=4){
+            if(n>1 && n<=MaxBatch && gpu.fast.moe_shared_gate_up[n-1]){
                 // Read shared expert Q8_0 weights once across all n tokens.
                 gpu.runPipe(gpu.fast.moe_shared_gate_up[n-1],64,128,{mix,w.ffnGateSh,w.ffnUpSh,mid},{},1,1,false);
                 gpu.runPipe(gpu.fast.moe_shared_down[n-1],64,256,{mid,w.ffnDownSh,proj},{},1,1,false);
@@ -386,7 +392,7 @@ struct Engine {
             const int qi=int(config.quant);
             auto gatePipe=gpu.fast.moe_gate_up_v2[qi];
             auto downPipe=gpu.fast.moe_down_v2[qi];
-            const bool splitShared=(n>1 && n<=4);
+            const bool splitShared=(n>1 && n<=MaxBatch && gpu.fast.moe_shared_gate_up[n-1]);
             cache.gatherOverlapped(gpu,layer,experts,n,
                 [&](Quad mask){
                     if(splitShared && mask.z){
@@ -487,6 +493,256 @@ struct Engine {
                 gpu.mv(model.outWeight,mix,logits,m);
             }
             finishBatch();
+        }
+    }
+
+    // High-throughput layer-by-layer prefill for prompt chunks up to PrefillMax
+    // tokens. Processes Attention/GDN in 8-token tiles with zero GDN replay,
+    // groups all N tokens by routed expert so each expert is read at most once
+    // per layer (from RAM or coalesced double-buffered SSD reads), and batches
+    // Layer 40 MTP KV catch-up into a single command buffer.
+    // Returns false if cancelled; caller rolls back state on cancel or error.
+    static constexpr unsigned PrefillMax=512;
+    bool prefill(const vector<int> &tokens,unsigned pos,unsigned N,Output outputs,
+                 float *lastHidden=nullptr,
+                 const std::function<bool()> &cancelled={},
+                 const std::function<void(unsigned,unsigned)> &onLayerProgress={}) {
+        if(N<1 || N>PrefillMax || pos+N>ctx || tokens.size()<pos+N)
+            throw runtime_error("Invalid prefill batch");
+        @autoreleasepool {
+            if((!active || parked) && resume(pos+N) && pos)
+                throw runtime_error("Conversation state must be replayed");
+            trim(pos+N);
+            checkPressure();
+            reserve(pos+N);
+            account();
+            if(pos && (pos<=prevPos || pos>prevPos+prevN))
+                throw runtime_error("Invalid rollback");
+            const unsigned firstReplay=pos==0 ? 0 : pos-prevPos+1;
+            bank=1-bank;
+
+            // Temporary buffers live only for this prefill chunk and are drained
+            // before release so idle and decode memory footprints stay unchanged.
+            struct Guard {
+                Engine &e;
+                dispatch_group_t pleGroup=nil;
+                ~Guard(){
+                    if(pleGroup) dispatch_group_wait(pleGroup,DISPATCH_TIME_FOREVER);
+                    e.gpu.drain();
+                    if(e.active && e.active->cache) e.active->cache->releaseVolatileLayer();
+                }
+            } guard{*this,nil};
+
+            id<MTLBuffer> hiddenBuf=gpu.allocTemp(size_t(N)*8192*4);
+            id<MTLBuffer> inputBuf=gpu.allocTemp(size_t(N)*2048*4);
+            id<MTLBuffer> mixBuf=gpu.allocTemp(size_t(N)*2048*4);
+            id<MTLBuffer> loBuf=gpu.allocTemp(size_t(N)*260*4);
+            id<MTLBuffer> yBuf=gpu.allocTemp(size_t(N)*2048*4);
+            id<MTLBuffer> expBuf=gpu.allocTemp(size_t(N)*8*4);
+            id<MTLBuffer> coeffBuf=gpu.allocTemp(size_t(N)*9*4);
+            id<MTLBuffer> midBuf=gpu.allocTemp(size_t(N)*9*512*4);
+            id<MTLBuffer> projBuf=gpu.allocTemp(size_t(N)*9*2048*4);
+            const size_t groupBytes=size_t(N)*8*sizeof(MoEGroupItem);
+            id<MTLBuffer> gBuf0=gpu.allocTemp(groupBytes);
+            id<MTLBuffer> gBuf1=gpu.allocTemp(groupBytes);
+            id<MTLBuffer> hitGBuf=gpu.allocTemp(groupBytes);
+
+            Buffer hiddenAll{hiddenBuf}, inputAll{inputBuf}, mixAll{mixBuf}, loAll{loBuf},
+                   yAll{yBuf}, expertsAll{expBuf}, coeffAll{coeffBuf}, midAll{midBuf}, projAll{projBuf};
+            Buffer groupBuf[2]={Buffer{gBuf0},Buffer{gBuf1}};
+            Buffer hitGroupBuf{hitGBuf};
+
+            auto &model=active->model;
+            embed(tokens.data()+pos,pos,N,hiddenAll);
+            if(active->ple.map.fd>=0){
+                guard.pleGroup=dispatch_group_create();
+                const auto *tokPtr=&tokens;
+                auto *plePtr=&active->ple;
+                float *dst=inputAll.data();
+                dispatch_group_async(guard.pleGroup,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+                    plePtr->rows(*tokPtr,pos,N,dst);
+                });
+            } else {
+                active->ple.rows(tokens,pos,N,inputAll.data());
+            }
+
+            const int qi=int(config.quant);
+            vector<uint32_t> pairToken, pairSlot;
+            if(!active->cache){
+                pairToken.resize(size_t(N)*8);
+                pairSlot.resize(size_t(N)*8);
+            }
+
+            startBatch();
+            for(unsigned layer=0;layer<40;++layer){
+                if(cancelled && cancelled()) return false;
+                if(layer==1){
+                    if(guard.pleGroup){
+                        if(!active->cache){
+                            gpu.commit();
+                            dispatch_group_wait(guard.pleGroup,DISPATCH_TIME_FOREVER);
+                            guard.pleGroup=nil;
+                            gpu.start();
+                        } else {
+                            dispatch_group_wait(guard.pleGroup,DISPATCH_TIME_FOREVER);
+                            guard.pleGroup=nil;
+                        }
+                    }
+                    for(unsigned t=0;t<N;t+=MaxBatch){
+                        unsigned tn=std::min(MaxBatch,N-t);
+                        engram(tn,pos+t,inputAll.add(size_t(t)*2048*4),hiddenAll.add(size_t(t)*8192*4));
+                    }
+                }
+                auto &w=model.lw[layer];
+                Cache &c=cache[layer];
+                for(unsigned t=0;t<N;t+=MaxBatch){
+                    const unsigned tn=std::min(MaxBatch,N-t);
+                    const unsigned tpos=pos+t;
+                    const Pair meta={tpos,tn};
+                    Buffer resTile=hiddenAll.add(size_t(t)*8192*4);
+                    hc(w.hcAttn,resTile,tn);
+                    if(layer%4!=3){
+                        gpu.mv(w.attnQkvGate,mix,z,tn);
+                        gpu.mv(w.ssmBetaAlpha,mix,ba,tn);
+                        gpu.runPipe(gpu.fast.gdn_prep,32,64*tn,{z,ba,w.ssmConv1d,w.ssmA,
+                                    w.ssmDtBias,c.conv,c.gdn[bank]},meta);
+                        gpu.runPipe(gpu.fast.gdn_step_prefill,128,1024,
+                                    {c.gdn[bank],c.state,attention,c.gdn[1-bank]},
+                                    {t==0?firstReplay:2u,tn},1,1,true,3);
+                        gpu.runPipe(gpu.fast.gdn_gate,32,32*tn,{attention,z,w.ssmNorm},meta);
+                        gpu.mv(w.ssmOut,attention,y,tn);
+                    } else {
+                        if(ctx>2051){
+                            gpu.mv(w.idxKProj,mix,c.raw.add((tpos%rawRows)*128*4),tn);
+                            bool sparse=(tpos+tn>2051);
+                            if(sparse) gpu.mv(w.idxQProj,mix,iq,tn);
+                            if(!visuals.empty())
+                                gpu.runPipe(gpu.fast.qsa_prepare_ring_vision,160,tn,
+                                            {c.raw,iq,w.idxKNorm,w.idxQNorm,c.pool,coordinates},meta,1,1,true,5);
+                            else gpu.runPipe(gpu.fast.qsa_prepare_ring,160,tn,
+                                             {c.raw,iq,w.idxKNorm,w.idxQNorm,c.pool},meta);
+                            if(sparse){
+                                gpu.runPipe(gpu.fast.qsa_score,256,(tpos+tn+31)/32,{c.pool,iq,scores},meta,tn);
+                                gpu.runPipe(gpu.fast.qsa_select,256,tn,{scores,selected},meta);
+                            }
+                        }
+                        gpu.mv(w.attnK,mix,k,tn);
+                        gpu.mv(w.attnV,mix,v,tn);
+                        gpu.mv(w.attnQ,mix,z,tn);
+                        if(!visuals.empty())
+                            gpu.runPipe(gpu.fast.attn_prep_vision,32,18*tn,
+                                        {z,k,v,w.attnQNorm,w.attnKNorm,c.k,c.v,coordinates},meta,1,1,true,7);
+                        else gpu.runPipe(gpu.fast.attn_prep,32,18*tn,
+                                         {z,k,v,w.attnQNorm,w.attnKNorm,c.k,c.v},meta);
+                        gpu.runPipe(gpu.fast.attn_step,256,16*tn,{z,c.k,c.v,attention,selected},meta);
+                        gpu.mv(w.attnOutput,attention,y,tn);
+                    }
+                    gpu.runPipe(gpu.fast.inject,128,64*tn,{resTile,y,lo});
+                    Buffer loTile=loAll.add(size_t(t)*260*4);
+                    Buffer mixTile=mixAll.add(size_t(t)*2048*4);
+                    hc(w.hcFfn,resTile,tn,loTile,mixTile);
+                    gpu.runPipe(gpu.fast.moe_router,128,65,{mixTile,w.ffnGateInp,w.ffnGateInpSh,router},{},tn);
+                    Buffer expTile=expertsAll.add(size_t(t)*8*4);
+                    Buffer coeffTile=coeffAll.add(size_t(t)*9*4);
+                    if(active->cache)
+                        gpu.runPipe(gpu.fast.moe_top8,32,tn,{router,expTile,coeffTile});
+                    else
+                        gpu.runPipe(gpu.fast.moe_top8_direct,32,tn,{router,expTile,coeffTile,routeError});
+                }
+                gpu.finish();
+                if(layer==1){ inputBuf=nil; inputAll={}; }
+                if(active->cache){
+                    active->cache->releaseVolatileLayer();
+                    if(cancelled && cancelled()) return false;
+                    if(!active->cache->prefillLayer(gpu,layer,expertsAll.data<unsigned>(),N,
+                            mixAll,midAll,projAll,groupBuf,hitGroupBuf,w,cancelled))
+                        return false;
+                } else {
+                    if(routeError.buf && *routeError.data<unsigned>())
+                        throw runtime_error("Invalid router result");
+                    const unsigned *ids=expertsAll.data<unsigned>();
+                    unsigned counts[256]={};
+                    for(unsigned t=0;t<N;++t)
+                        for(unsigned r=0;r<8;++r){
+                            unsigned id=ids[t*8+r];
+                            if(id>=256) throw runtime_error("Invalid router result");
+                            ++counts[id];
+                        }
+                    unsigned offsets[257]={};
+                    for(unsigned e=0;e<256;++e) offsets[e+1]=offsets[e]+counts[e];
+                    unsigned cursor[256];
+                    std::copy_n(offsets,256,cursor);
+                    for(unsigned t=0;t<N;++t)
+                        for(unsigned r=0;r<8;++r){
+                            unsigned id=ids[t*8+r];
+                            unsigned kk=cursor[id]++;
+                            pairToken[kk]=t;
+                            pairSlot[kk]=t*9+r;
+                        }
+                    auto *items=groupBuf[0].data<MoEGroupItem>();
+                    unsigned itemCount=0;
+                    for(unsigned e=0;e<256;++e){
+                        for(unsigned p=offsets[e];p<offsets[e+1];++p)
+                            items[itemCount++]={e,pairToken[p],pairSlot[p]};
+                    }
+                    gpu.start();
+                    for(unsigned t=0;t<N;t+=MaxBatch){
+                        unsigned b=std::min(MaxBatch,N-t);
+                        gpu.runPipe(gpu.fast.moe_shared_gate_up[b-1],64,128,
+                                {mixAll.add(size_t(t)*2048*4),w.ffnGateSh,w.ffnUpSh,midAll.add(size_t(t)*9*512*4)},
+                                {},1,1,false);
+                        gpu.runPipe(gpu.fast.moe_shared_down[b-1],64,256,
+                                {midAll.add(size_t(t)*9*512*4),w.ffnDownSh,projAll.add(size_t(t)*9*2048*4)},
+                                {},1,1,false);
+                    }
+                    if(itemCount){
+                        gpu.runPipe(gpu.fast.moe_group_gate_up[qi],64,128,
+                                {mixAll,groupBuf[0],w.ffnGateExps,w.ffnUpExps,midAll},{},itemCount,1,false);
+                        gpu.runPipe(gpu.fast.moe_group_down[qi],64,256,
+                                {midAll,groupBuf[0],w.ffnDownExps,projAll},{},itemCount,1,false);
+                    }
+                }
+                gpu.runPipe(gpu.fast.moe_sum,128,4,{projAll,coeffAll,yAll},{},N);
+                gpu.runPipe(gpu.fast.inject,128,64*N,{hiddenAll,yAll,loAll});
+                if(onLayerProgress && ((layer&3)==3 || layer==39)) onLayerProgress(layer+1,40);
+            }
+            if(outputs!=None){
+                if(outputs==Last){
+                    hc(model.outHc,hiddenAll.add(size_t(N-1)*8192*4),1);
+                    gpu.mv(model.outWeight,mix,logits,1);
+                } else {
+                    if(N>MaxBatch) throw runtime_error("All-logits output unsupported for large prefill");
+                    hc(model.outHc,hiddenAll,N);
+                    gpu.mv(model.outWeight,mix,logits,N);
+                }
+            }
+            finishBatch();
+            prevPos=pos+N-1;
+            prevN=1;
+            if(withDraft && lastHidden){
+                if(cancelled && cancelled()) return false;
+                auto &w40=model.lw[40];
+                // Reuse projAll (N * 18432 floats) as embedded token scratch (N * 8192 floats).
+                embed(tokens.data()+pos,pos,N,projAll);
+                const unsigned firstTile=std::min(MaxBatch,N);
+                memcpy(shifted.data(),lastHidden,8192*4);
+                if(firstTile>1) memcpy(shifted.data()+8192,hiddenAll.data(),size_t(firstTile-1)*8192*4);
+                startBatch();
+                for(unsigned t=0;t<N;t+=MaxBatch){
+                    const unsigned tn=std::min(MaxBatch,N-t);
+                    Buffer fromBuf=(t==0) ? shifted : hiddenAll.add(size_t(t-1)*8192*4);
+                    Buffer embBuf=projAll.add(size_t(t)*8192*4);
+                    gpu.runPipe(gpu.fast.join_mtp,128,tn,{fromBuf,embBuf,w40.nextnHNorm,w40.nextnENorm,paired});
+                    for(unsigned kk=0;kk<tn;kk+=2){
+                        gpu.mv(w40.nextnEHProj,paired.add(kk*16384*4),
+                               draftHidden.add(kk*8192*4),4*std::min(2u,tn-kk));
+                    }
+                    block(40,draftHidden,pos+t,tn,true);
+                }
+                finishBatch();
+                memcpy(lastHidden,hiddenAll.data()+size_t(N-1)*8192,8192*4);
+            }
+            return true;
         }
     }
 

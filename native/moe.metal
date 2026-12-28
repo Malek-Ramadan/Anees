@@ -660,8 +660,135 @@ kernel void moe_shared_down_##B(device const float4 *mid [[buffer(0)]], \
     ushort lane [[thread_index_in_simdgroup]]) { \
     moe_shared_down_impl<B>(mid, sdw, proj, gid, sg, lane); }
 
-SHARED_BATCH(2) SHARED_BATCH(3) SHARED_BATCH(4)
+SHARED_BATCH(1) SHARED_BATCH(2) SHARED_BATCH(3) SHARED_BATCH(4)
 SHARED_BATCH(5) SHARED_BATCH(6) SHARED_BATCH(7) SHARED_BATCH(8)
+
+// Expert-sorted prefill pair: all (token, rank) entries for the same expert
+// are contiguous in items[] so concurrent threadgroups share weights in L2
+// while keeping zero register spills and bit-identical arithmetic.
+struct MoEGroupItem {
+    uint expert;
+    uint token;
+    uint slot;
+};
+
+inline void moe_group_gate_up_iq3_core(
+        device const float4 * x,
+        device const MoEGroupItem & item,
+        device const block_iq3_xxs * gate,
+        device const block_iq3_xxs * up,
+        device float2 * mid,
+        uint pair, ushort lane) {
+    x += item.token * 512;
+    mid += item.slot * 256 + pair;
+    const uint base = pair * 16;
+    float4 acc = 0;
+    #pragma clang loop unroll(disable)
+    for (uint i = 0; i < 2; ++i) {
+        const uint ib = base + (lane >> 3) + i * 4;
+        float4 a[8];
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) a[j] = x[i * 256 + 8 * lane + j];
+        acc.x += moe_xxs_32(gate[ib],     lane & 7, a);
+        acc.y += moe_xxs_32(up[ib],       lane & 7, a);
+        acc.z += moe_xxs_32(gate[ib + 8], lane & 7, a);
+        acc.w += moe_xxs_32(up[ib + 8],   lane & 7, a);
+    }
+    moe_store_gate(acc * 0.5f, mid, lane);
+}
+
+kernel void moe_group_gate_up(
+        device const float4 * x               [[buffer(0)]],
+        device const MoEGroupItem * items     [[buffer(1)]],
+        device const block_iq3_xxs * gate     [[buffer(2)]],
+        device const block_iq3_xxs * up       [[buffer(3)]],
+        device float2 * mid                   [[buffer(4)]],
+        uint3 gid [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    device const MoEGroupItem & item = items[gid.y];
+    const uint expert = item.expert;
+    moe_group_gate_up_iq3_core(x, item, gate + expert * 4096, up + expert * 4096, mid, gid.x * 2 + sg, lane);
+}
+
+kernel void moe_group_gate_up_v2(
+        device const float4 * x               [[buffer(0)]],
+        device const MoEGroupItem * items     [[buffer(1)]],
+        device const block_iq3_xxs * gate     [[buffer(2)]],
+        device const block_iq3_xxs * up       [[buffer(3)]],
+        device float2 * mid                   [[buffer(4)]],
+        device const uchar *p0 [[buffer(5)]],  device const uchar *p1 [[buffer(6)]],
+        device const uchar *p2 [[buffer(7)]],  device const uchar *p3 [[buffer(8)]],
+        device const uchar *p4 [[buffer(9)]],  device const uchar *p5 [[buffer(10)]],
+        device const uchar *p6 [[buffer(11)]], device const uchar *p7 [[buffer(12)]],
+        device const uchar *p8 [[buffer(13)]], device const uchar *p9 [[buffer(14)]],
+        uint3 gid [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    device const MoEGroupItem & item = items[gid.y];
+    const uint expert = item.expert;
+    if (expert >= 64) {
+        gate = (device const block_iq3_xxs *)expert_weights_ext(expert - 64, p0,p1,p2,p3,p4,p5,p6,p7,p8,p9);
+        up = gate + 4096;
+    } else {
+        gate += expert * 4096;
+        up += expert * 4096;
+    }
+    moe_group_gate_up_iq3_core(x, item, gate, up, mid, gid.x * 2 + sg, lane);
+}
+
+inline void moe_group_down_iq3_core(
+        device const float4 * mid,
+        device const MoEGroupItem & item,
+        device const block_iq3_s * down,
+        device float4 * projected,
+        uint row4, ushort lane) {
+    mid += item.slot * 128;
+    const uint base = row4 * 8 + (lane >> 4);
+    float4 a[4], acc;
+    #pragma unroll
+    for (uint j = 0; j < 4; ++j) a[j] = mid[lane * 4 + j];
+    #pragma unroll
+    for (uint r = 0; r < 4; ++r) acc[r] = moe_iq3s_16(down[base + 2 * r], lane & 15, a);
+    const float4 value = simd_sum(acc);
+    if (lane == 0) projected[item.slot * 512 + row4] = value;
+}
+
+kernel void moe_group_down(
+        device const float4 * mid             [[buffer(0)]],
+        device const MoEGroupItem * items     [[buffer(1)]],
+        device const block_iq3_s * down       [[buffer(2)]],
+        device float4 * projected             [[buffer(3)]],
+        uint3 gid [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    device const MoEGroupItem & item = items[gid.y];
+    moe_group_down_iq3_core(mid, item, down + item.expert * 4096, projected, 2 * gid.x + sg, lane);
+}
+
+kernel void moe_group_down_v2(
+        device const float4 * mid             [[buffer(0)]],
+        device const MoEGroupItem * items     [[buffer(1)]],
+        device const block_iq3_s * down       [[buffer(2)]],
+        device float4 * projected             [[buffer(3)]],
+        device const uchar *p0 [[buffer(4)]],  device const uchar *p1 [[buffer(5)]],
+        device const uchar *p2 [[buffer(6)]],  device const uchar *p3 [[buffer(7)]],
+        device const uchar *p4 [[buffer(8)]],  device const uchar *p5 [[buffer(9)]],
+        device const uchar *p6 [[buffer(10)]], device const uchar *p7 [[buffer(11)]],
+        device const uchar *p8 [[buffer(12)]], device const uchar *p9 [[buffer(13)]],
+        uint3 gid [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    device const MoEGroupItem & item = items[gid.y];
+    const uint expert = item.expert;
+    if (expert >= 64) {
+        auto ptr = expert_weights_ext(expert - 64, p0,p1,p2,p3,p4,p5,p6,p7,p8,p9);
+        down = (device const block_iq3_s *)(ptr + 2 * 4096 * 98);
+    } else {
+        down += expert * 4096;
+    }
+    moe_group_down_iq3_core(mid, item, down, projected, 2 * gid.x + sg, lane);
+}
 
 // An older app window can create a new engine after an in-place update.
 // It still provides rank-ordered weights and no slot buffer. Keep its ABI.
