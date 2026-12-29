@@ -68,10 +68,78 @@ enum MacOfficeIntents {
         return nil
     }
 
+    private static let undoPattern = #"^(?:undo|revert|reverse|roll\s*back|take\s+back)(?:\s+(?:it|that|this|those|the|my|your|last|latest|previous|recent|all|of|everything|what\s+you\s+(?:just\s+)?did))*(?:\s+(?:change|changes|action|actions|edit|edits|step|steps|one|thing|things))?(?:\s+(?:you\s+(?:just\s+)?(?:did|made)|again|please|now|in\s+(?:excel|the\s+sheet|the\s+workbook)))*$"#
+    private static let arabicUndoPhrases = ["تراجع", "رجع اللي عملته", "رجع التغيير", "رجّع التغيير", "الغي اخر تعديل", "الغي آخر تعديل", "الغي التغيير", "ارجع خطوة", "ارجع خطوه"]
+
+    private static let redoPattern = #"^(?:redo|re-do|redo\s+(?:it|that|this|the\s+(?:last\s+)?(?:change|step|edit|undo))|undo\s+(?:the|that|your|my)\s+undo)(?:\s+(?:please|now|again|in\s+(?:excel|the\s+sheet|the\s+workbook)))*$"#
+    private static let arabicRedoPhrases = ["إعادة", "اعادة", "أعد التغيير", "اعد التغيير", "الغي التراجع", "ألغي التراجع"]
+
+    /// “Undo”, “Undo the changes”, “Revert what you just did”, “تراجع” while a spreadsheet is
+    /// active, and “Redo” / “إعادة”. Excel clicks its own Edit ▸ Undo/Redo, so the step comes
+    /// off the same Undo history the person uses with Command+Z, with or without Anees running.
+    static func parseUndo(_ raw: String, frontApp: String, visibleApp: String? = nil) -> AgentStep? {
+        guard let sheetApp = OfficeAppKind.detect(frontApp: frontApp, visibleApp: visibleApp), sheetApp.isSpreadsheet else { return nil }
+        let text = clean(raw)
+        guard !text.isEmpty, text.count <= 60 else { return nil }
+        let lower = text.lowercased()
+        if lower.range(of: redoPattern, options: .regularExpression) != nil || arabicRedoPhrases.contains(text) {
+            return AgentStep(
+                thought: "Redoing the last undone change in \(sheetApp.displayName)",
+                action: .officeAction(app: sheetApp.rawValue, op: "redo", target: nil, params: [:])
+            )
+        }
+        let isUndo = lower.range(of: undoPattern, options: .regularExpression) != nil ||
+            arabicUndoPhrases.contains { text.contains($0) }
+        guard isUndo else { return nil }
+        return AgentStep(
+            thought: "Undoing the last change in \(sheetApp.displayName)",
+            action: .officeAction(app: sheetApp.rawValue, op: "undo", target: nil, params: [:])
+        )
+    }
+
+    private static let chartKinds = ["column", "bar", "line", "pie", "area", "scatter", "doughnut"]
+
+    /// “Add a table with some random values and link it to a chart”, “Create a pie chart from the table”.
+    private static func parseTableOrChart(_ text: String, lower: String, sheetApp: OfficeAppKind) -> AgentStep? {
+        guard text.count <= 160,
+              lower.range(of: #"\b(?:delete|remove|clear|erase|wipe)\b"#, options: .regularExpression) == nil else { return nil }
+        let createsSomething = lower.range(of: #"^(?:add|create|insert|make|build|generate|put|draw|plot)\b"#, options: .regularExpression) != nil
+        guard createsSomething else { return nil }
+        // The table must be the thing being created (“Add a table …”), not a target being filled
+        // (“Add some random values to the table” is left to the agent).
+        let mentionsTable = lower.range(of: #"^(?:add|create|insert|make|build|generate)\s+(?:me\s+)?(?:a\s+|an\s+|one\s+|the\s+)?(?:new\s+)?(?:sample\s+|simple\s+|small\s+|random\s+)?table\b"#, options: .regularExpression) != nil
+        let mentionsChart = lower.range(of: #"\b(?:charts?|graphs?)\b"#, options: .regularExpression) != nil
+        let wantsSample = lower.range(of: #"\b(?:random|sample|dummy|test|fake|example)\s+(?:values?|data|numbers?|rows?|entries|figures)\b"#, options: .regularExpression) != nil
+        let chartKind = firstCaptures(#"\b(column|bar|line|pie|area|scatter|doughnut)\s+(?:charts?|graphs?)\b"#, in: lower)?.first
+            .flatMap { chartKinds.contains($0) ? $0 : nil }
+        let range = firstCaptures(#"\b([a-z]{1,3}[0-9]{1,6}:[a-z]{1,3}[0-9]{1,6})\b"#, in: lower)?.first?.uppercased()
+
+        if mentionsTable && wantsSample {
+            var params = ["sample": "true"]
+            if mentionsChart { params["chart"] = chartKind ?? "column" }
+            return AgentStep(
+                thought: mentionsChart ? "Creating a table with sample values and a linked chart" : "Creating a table with sample values",
+                action: .officeAction(app: sheetApp.rawValue, op: "create_table", target: range, params: params)
+            )
+        }
+        // A chart from existing data (“Add a column chart”, “Create a chart from the table”).
+        let chartOnly = lower.range(of: #"^(?:add|create|insert|make|draw|plot)\s+(?:a\s+|an\s+|the\s+|me\s+a\s+)?(?:new\s+)?(?:(?:column|bar|line|pie|area|scatter|doughnut)\s+)?(?:chart|graph)\b"#, options: .regularExpression) != nil
+        if chartOnly && !wantsSample {
+            return AgentStep(
+                thought: "Creating a \(chartKind ?? "column") chart in \(sheetApp.displayName)",
+                action: .officeAction(app: sheetApp.rawValue, op: "create_chart", target: range, params: ["type": chartKind ?? "column"])
+            )
+        }
+        return nil
+    }
+
     static func parse(_ raw: String,
                       frontApp: String,
                       visibleApp: String? = nil,
                       recentContext: [String] = []) -> AgentStep? {
+        if let undo = parseUndo(raw, frontApp: frontApp, visibleApp: visibleApp) {
+            return undo
+        }
         if let retry = parseRetryFollowUp(raw, frontApp: frontApp, visibleApp: visibleApp, recentContext: recentContext) {
             return retry
         }
@@ -86,6 +154,10 @@ enum MacOfficeIntents {
         let targetSheetApp: OfficeAppKind? = (activeOffice?.isSpreadsheet == true) ? activeOffice : (mentionsExcel ? .excel : nil)
 
         if let sheetApp = targetSheetApp {
+            if let tableOrChart = parseTableOrChart(text, lower: lower, sheetApp: sheetApp) {
+                return tableOrChart
+            }
+
             // Explicit range clear ("Delete the table starting from cell A1 until H10", "Clear A1:H10")
             if let caps = firstCaptures(#"^(?:remove|delete|clear|erase|wipe)\s+(?:(?:the\s+|this\s+)?(?:table|cells|range|data|content|contents)(?:\s+(?:exist|exists|existing))?(?:\s+(?:on|in|from)\s+(?:the\s+|this\s+|current\s+)?(?:workbook|sheet|screen|excel))?\s+)?(?:starting\s+)?(?:from\s+)?(?:cell\s+)?([a-z]{1,3}[0-9]{1,6})\s*(?:to|until|through|:|-)\s*(?:cell\s+)?([a-z]{1,3}[0-9]{1,6})$"#, in: lower),
                !caps[0].isEmpty, !caps[1].isEmpty {

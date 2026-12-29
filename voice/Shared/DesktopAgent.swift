@@ -1685,6 +1685,12 @@ struct AgentStep: Equatable {
     /// (`tool`/`name` + `arguments`, `coordinates:[x,y]`, `direction:"down"|"up"`,
     /// or `click(x,y)` strings) so valid model intents never waste retry turns.
     static func parse(_ raw: String) -> AgentStep? {
+        if let step = parseSingle(raw) { return step }
+        let repaired = repairMissingKeyQuotes(raw)
+        return repaired == raw ? nil : parseSingle(repaired)
+    }
+
+    private static func parseSingle(_ raw: String) -> AgentStep? {
         guard raw.utf8.count <= 16384, let extracted = extractJSONObject(raw) else { return nil }
         let cleaned = extracted.replacingOccurrences(of: #",\s*([}\]])"#, with: "$1", options: .regularExpression)
         guard let data = cleaned.data(using: .utf8),
@@ -1692,10 +1698,25 @@ struct AgentStep: Equatable {
         return parseObject(root)
     }
 
+    /// Restores the opening quote that low-bit models sometimes drop from object keys
+    /// (`{ action": "click", x": 217, "y": 54 }`). Used only after a normal parse fails,
+    /// so well-formed JSON is never rewritten.
+    static func repairMissingKeyQuotes(_ raw: String) -> String {
+        raw.replacingOccurrences(of: #"([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)"\s*:"#,
+                                 with: "$1\"$2\":", options: .regularExpression)
+    }
+
     /// Extract and validate either a single action object or a batched multi-step plan
     /// (`{"steps":[...]}` / `{"actions":[...]}` / `{"plan":[...]}` / top-level `[...]`),
     /// capped at 6 steps so predictable sequences execute in one model turn.
     static func parsePlan(_ raw: String) -> [AgentStep] {
+        let steps = parsePlanCore(raw)
+        guard steps.isEmpty else { return steps }
+        let repaired = repairMissingKeyQuotes(raw)
+        return repaired == raw ? [] : parsePlanCore(repaired)
+    }
+
+    private static func parsePlanCore(_ raw: String) -> [AgentStep] {
         guard raw.utf8.count <= 16384 else { return [] }
         if let extracted = extractJSONObject(raw) {
             let cleaned = extracted.replacingOccurrences(of: #",\s*([}\]])"#, with: "$1", options: .regularExpression)
@@ -2569,7 +2590,7 @@ struct AgentStep: Equatable {
                     }
                 }
             }
-            for flatKey in ["value", "formula", "text", "title", "body", "name", "format", "number_format", "by", "order", "find", "replace", "rows", "cols", "columns", "row", "column", "slide", "level", "type", "chart_type", "align", "bold", "italic", "underline", "color", "fill", "size", "font", "mode", "notes", "path"] where params[flatKey] == nil {
+            for flatKey in ["value", "formula", "text", "title", "body", "name", "format", "number_format", "by", "order", "find", "replace", "rows", "cols", "columns", "row", "column", "slide", "level", "type", "chart_type", "align", "bold", "italic", "underline", "color", "fill", "size", "font", "mode", "notes", "path", "headers", "values", "data", "sample", "random", "chart", "with_chart", "count", "table_name", "start", "match_case", "whole"] where params[flatKey] == nil {
                 if let v = object[flatKey] {
                     if let arr = v as? [Any],
                        let data = try? JSONSerialization.data(withJSONObject: arr),
@@ -4361,15 +4382,44 @@ enum AgentPlanGuard {
         !AgentPromptBuilder.isQuestionGoal(goal) && !isScrollOrWaitOnlyGoal(goal)
     }
 
+    /// True when an Office write would insert the whole spoken request verbatim (for example
+    /// writing “Okay now please.” into A1) although the request never asked to write anything.
+    static func isEchoedOfficeWrite(_ action: AgentAction, goal: String) -> Bool {
+        guard case .officeAction(_, let op, _, let params) = action,
+              ["set_cell", "insert_text", "append_paragraph", "set_title"].contains(op) else { return false }
+        func words(_ s: String) -> String {
+            s.lowercased()
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+        }
+        let value = words(params["value"] ?? params["text"] ?? params["title"] ?? "")
+        let request = words(goal)
+        guard !value.isEmpty, value == request else { return false }
+        let asksToWrite = request.range(of: #"\b(?:write|type|put|enter|set|fill|add|insert|say|title|label|name)\b"#,
+                                        options: .regularExpression) != nil ||
+            ["اكتب", "حط", "ضيف", "اضف", "أضف"].contains { goal.contains($0) }
+        return !asksToWrite
+    }
+
     /// Strips queued steps predicted after a screen-changing exploratory action (`.scroll` / `.wait`),
     /// drops a pre-bundled `.done` after `.drag` so canvas/GUI drag results are visually re-observed
     /// before claiming completion, and drops a premature queued `.done` if the plan contains only
-    /// exploratory actions for a goal that requires a substantive action.
+    /// exploratory actions for a goal that requires a substantive action. An Office write that
+    /// merely echoes the spoken request becomes a question instead.
     static func sanitizePlan(_ steps: [AgentStep], goal: String) -> [AgentStep] {
         guard !steps.isEmpty, !isScrollOrWaitOnlyGoal(goal) else { return steps }
         var kept: [AgentStep] = []
         var sawDrag = false
         for step in steps {
+            if isEchoedOfficeWrite(step.action, goal: goal) {
+                let spoken = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+                kept.append(AgentStep(
+                    thought: "Not writing the request itself into the document",
+                    action: .askUser(question: "Should I type “\(spoken)” into the document? Say “write” followed by the text to confirm, or tell me what you need.")
+                ))
+                return kept
+            }
             switch step.action {
             case .scroll, .wait:
                 kept.append(step)
@@ -5255,7 +5305,10 @@ enum AgentPromptBuilder {
             }
         } else if isEraseOrClear {
             let inExcel = [frontApp, visibleApp ?? ""].contains { $0.lowercased().contains("excel") }
-            if inExcel {
+            let isUndoGoal = goalLower.range(of: #"\b(?:undo|revert|roll\s*back)\b"#, options: .regularExpression) != nil || goal.contains("تراجع")
+            if inExcel && isUndoGoal {
+                lines.append("To undo the last Excel change, return {\"action\":\"office_action\",\"app\":\"excel\",\"op\":\"undo\"} (params.count for several steps; op redo reverses an undo). It clicks Excel's own Edit > Undo, so the history stays in Excel. Never use clear_all to undo.")
+            } else if inExcel {
                 lines.append("To remove a table or clear the active Excel sheet (contents, formatting, borders, merges, and tables), return {\"action\":\"office_action\",\"app\":\"excel\",\"op\":\"clear_all\"} directly instead of clicking cells or pressing Command+A.")
             } else {
                 lines.append("To undo or clear typed text/selection, prefer {\"action\":\"hotkey\",\"keys\":[\"command\",\"z\"]} or batch {\"steps\":[{\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]},{\"action\":\"key\",\"key\":\"backspace\"},{\"action\":\"done\",\"summary\":\"Cleared.\"}]} (use {\"action\":\"office_action\",\"app\":\"excel\",\"op\":\"clear_all\"} in Excel; never key:command).")
@@ -5263,7 +5316,7 @@ enum AgentPromptBuilder {
         }
         if let activeOffice = OfficeAppKind.detect(frontApp: frontApp, visibleApp: visibleApp) {
             if activeOffice.isSpreadsheet {
-                lines.append("Office skill (\(activeOffice.displayName)): prefer {\"action\":\"office_action\",\"app\":\"\(activeOffice.rawValue)\",\"op\":\"clear_all|clear_contents|clear_formats|delete_table|new_workbook|add_sheet|rename_sheet|switch_sheet|delete_sheet|duplicate_sheet|set_cell|set_formula|set_range|insert_rows|delete_rows|insert_columns|delete_columns|format_range|number_format|autofit|merge_cells|unmerge_cells|freeze_panes|sort_range|find_replace|create_table|create_chart|delete_chart|save|export_pdf\",\"target\":\"...\",\"params\":{...}} or {\"action\":\"office_query\",\"app\":\"\(activeOffice.rawValue)\",\"topic\":\"summary|sheets|tables|range|formulas\",\"target\":\"...\"} instead of clicking the Ribbon.")
+                lines.append("Office skill (\(activeOffice.displayName)): prefer {\"action\":\"office_action\",\"app\":\"\(activeOffice.rawValue)\",\"op\":\"undo|redo|clear_all|clear_contents|clear_formats|delete_table|new_workbook|add_sheet|rename_sheet|switch_sheet|delete_sheet|duplicate_sheet|set_cell|set_formula|set_range|insert_rows|delete_rows|insert_columns|delete_columns|format_range|number_format|autofit|merge_cells|unmerge_cells|freeze_panes|sort_range|find_replace|create_table|create_chart|delete_chart|save|export_pdf\",\"target\":\"...\",\"params\":{...}} or {\"action\":\"office_query\",\"app\":\"\(activeOffice.rawValue)\",\"topic\":\"summary|sheets|tables|range|formulas\",\"target\":\"...\"} instead of clicking the Ribbon. create_table takes params.rows (2D, first row = headers) or params.sample:true for random values, plus params.chart:\"column|bar|line|pie\" to link a chart; undo and redo use Excel's own Undo history, which also holds the person's changes.")
             } else if activeOffice.isDocument {
                 lines.append("Office skill (\(activeOffice.displayName)): prefer {\"action\":\"office_action\",\"app\":\"\(activeOffice.rawValue)\",\"op\":\"new_document|insert_text|append_paragraph|insert_heading|format_selection|insert_table|delete_table|find_replace|insert_page_break|clear_all|save|export_pdf\",\"target\":\"...\",\"params\":{...}} or {\"action\":\"office_query\",\"app\":\"\(activeOffice.rawValue)\",\"topic\":\"summary|word_count|tables\"}.")
             } else if activeOffice.isPresentation {

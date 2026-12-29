@@ -877,7 +877,12 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                                           recentContext: self.recentAgentContext)
                 }()
                 var instantPlan: [AgentStep] = []
-                if initialHistory.isEmpty,
+                // In a spreadsheet, “undo”/“redo” go to the Office action, which clicks Edit ▸ Undo
+                // or Redo and reports which step Excel reversed, instead of a blind Command+Z.
+                let isSpreadsheetUndo = MacOfficeIntents.parseUndo(effectiveGoal,
+                                                                   frontApp: initialFrontApp ?? "",
+                                                                   visibleApp: initialVisibleApp) != nil
+                if initialHistory.isEmpty, !isSpreadsheetUndo,
                    let fastStep = AgentFastPath.parse(effectiveGoal,
                                                       preferredBrowser: effectiveBrowser,
                                                       activeSearchSite: activeBrowserSite)
@@ -1357,7 +1362,14 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                                                        maxX: 960, maxY: 940)
                             }
                         }
-                        let finalMsg = verified ? lastResult : "Attempted the Office action, but could not confirm the change on screen."
+                        let isUndoPlan: Bool = {
+                            if case .officeAction(_, let op, _, _) = instantPlan.first?.action { return op == "undo" || op == "redo" }
+                            return false
+                        }()
+                        // An unverified undo or redo explains itself (for example, nothing left to undo).
+                        let finalMsg = (verified || (isUndoPlan && !lastResult.isEmpty))
+                            ? lastResult
+                            : "Attempted the Office action, but could not confirm the change on screen."
                         self.recordAgentContext(goal: effectiveGoal, outcome: finalMsg)
                         self.agentProgress = nil
                         self.pausedGoal = nil

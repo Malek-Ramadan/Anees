@@ -4199,5 +4199,138 @@ extension VoiceSessionTests {
         XCTAssertTrue(officePrompt.contains("Office: Microsoft Excel"))
         XCTAssertTrue(officePrompt.contains("office_action"))
     }
+
+    func testExcelUndoRoutingTableChartIntentsKeyQuoteRepairAndEchoGuard() throws {
+        // 1. Spreadsheet undo/redo go to the Office action, which clicks Excel's own Edit ▸ Undo/Redo.
+        let undoAction = AgentAction.officeAction(app: "excel", op: "undo", target: nil, params: [:])
+        for phrase in ["Undo the changes.", "undo", "Okay, undo that please", "Revert what you just did", "Undo the last change you made", "تراجع"] {
+            XCTAssertEqual(MacOfficeIntents.parseUndo(phrase, frontApp: "Microsoft Excel")?.action, undoAction, phrase)
+            XCTAssertEqual(MacOfficeIntents.parse(phrase, frontApp: "Microsoft Excel")?.action, undoAction, phrase)
+        }
+        XCTAssertEqual(MacOfficeIntents.parseUndo("undo", frontApp: "Anees", visibleApp: "Numbers")?.action,
+                       .officeAction(app: "numbers", op: "undo", target: nil, params: [:]))
+        XCTAssertNil(MacOfficeIntents.parseUndo("undo", frontApp: "Safari"))
+        XCTAssertNil(MacOfficeIntents.parseUndo("Undo the changes", frontApp: "Microsoft Word"))
+        XCTAssertNil(MacOfficeIntents.parseUndo("Undo the formatting and then add a chart", frontApp: "Microsoft Excel"))
+        let redoAction = AgentAction.officeAction(app: "excel", op: "redo", target: nil, params: [:])
+        for phrase in ["Redo", "redo that please", "Undo the undo", "إعادة"] {
+            XCTAssertEqual(MacOfficeIntents.parse(phrase, frontApp: "Microsoft Excel")?.action, redoAction, phrase)
+        }
+        XCTAssertNil(MacOfficeIntents.parseUndo("Redo the whole report from scratch", frontApp: "Microsoft Excel"))
+
+        // 2. Op aliases never rename destructive ops; undo needs no confirmation.
+        XCTAssertEqual(MacOfficeExcel.normalizedSpreadsheetOp("undo_last_change"), "undo")
+        XCTAssertEqual(MacOfficeExcel.normalizedSpreadsheetOp("redo_last_change"), "redo")
+        XCTAssertEqual(MacOfficeSafety.classify(app: .excel, op: "redo"), .allow)
+        XCTAssertEqual(MacOfficeExcel.normalizedSpreadsheetOp("insert_table"), "create_table")
+        XCTAssertEqual(MacOfficeExcel.normalizedSpreadsheetOp("add_chart"), "create_chart")
+        XCTAssertEqual(MacOfficeExcel.normalizedSpreadsheetOp("delete_chart"), "delete_chart")
+        XCTAssertEqual(MacOfficeExcel.normalizedSpreadsheetOp("clear_all"), "clear_all")
+        XCTAssertEqual(MacOfficeSafety.classify(app: .excel, op: "undo"), .allow)
+        let undoStep = AgentStep(thought: "Undo", action: undoAction)
+        XCTAssertEqual(SafetyInterceptor.evaluate(step: undoStep, frontApp: "Microsoft Excel", nearbyLabels: []), .allow)
+
+        // 3. Sample-value tables with a linked chart, and charts from existing data.
+        XCTAssertEqual(
+            MacOfficeIntents.parse("Add a table and add some random values and link it to charts.", frontApp: "Microsoft Excel")?.action,
+            .officeAction(app: "excel", op: "create_table", target: nil, params: ["sample": "true", "chart": "column"])
+        )
+        XCTAssertEqual(
+            MacOfficeIntents.parse("Create a table with sample data and a pie chart", frontApp: "Microsoft Excel")?.action,
+            .officeAction(app: "excel", op: "create_table", target: nil, params: ["sample": "true", "chart": "pie"])
+        )
+        XCTAssertEqual(
+            MacOfficeIntents.parse("Insert a table with random numbers", frontApp: "Microsoft Excel")?.action,
+            .officeAction(app: "excel", op: "create_table", target: nil, params: ["sample": "true"])
+        )
+        XCTAssertEqual(
+            MacOfficeIntents.parse("Create a line chart from A1:D7", frontApp: "Microsoft Excel")?.action,
+            .officeAction(app: "excel", op: "create_chart", target: "A1:D7", params: ["type": "line"])
+        )
+        XCTAssertEqual(
+            MacOfficeIntents.parse("Add a chart", frontApp: "Microsoft Excel")?.action,
+            .officeAction(app: "excel", op: "create_chart", target: nil, params: ["type": "column"])
+        )
+        XCTAssertNil(MacOfficeIntents.parse("Add a table", frontApp: "Microsoft Excel"))
+        XCTAssertNil(MacOfficeIntents.parse("Add some random values to the table", frontApp: "Microsoft Excel"))
+        XCTAssertNil(MacOfficeIntents.parse("Put random numbers in the table", frontApp: "Microsoft Excel"))
+        XCTAssertNil(MacOfficeIntents.parse("Add a table with random values", frontApp: "Microsoft Word"))
+
+        // 4. Model JSON whose keys lost their opening quote (seen from qwen.iq2) still parses.
+        let broken = "{\n\n\naction\": \"click\",\n\nx\": 217,\n\n\n\"y\": 54\n\n}"
+        XCTAssertEqual(AgentStep.parse(broken)?.action, .click(x: 217, y: 54, button: .left, clicks: 1))
+        XCTAssertEqual(AgentStep.parsePlan(broken).first?.action, .click(x: 217, y: 54, button: .left, clicks: 1))
+        let officeBroken = #"{action": "office_action", app": "excel", "op": "undo"}"#
+        XCTAssertEqual(AgentStep.parse(officeBroken)?.action, undoAction)
+        // Valid JSON is never rewritten, even when a value looks like a broken key.
+        let wellFormed = #"{"action":"office_action","app":"excel","op":"set_cell","target":"A1","params":{"value":"x, y\": z"}}"#
+        XCTAssertEqual(AgentStep.parse(wellFormed)?.action,
+                       .officeAction(app: "excel", op: "set_cell", target: "A1", params: ["value": #"x, y": z"#]))
+
+        // 5. Writing the bare spoken request into a cell becomes a question instead.
+        let echo = AgentStep(thought: "Set A1", action: .officeAction(app: "excel", op: "set_cell", target: "A1", params: ["value": "Okay now please."]))
+        guard case .askUser = AgentPlanGuard.sanitizePlan([echo], goal: "Okay now please.").first?.action else {
+            return XCTFail("Expected an echoed set_cell to become ask_user")
+        }
+        let asked = AgentStep(thought: "Set A1", action: .officeAction(app: "excel", op: "set_cell", target: "A1", params: ["value": "Hello"]))
+        XCTAssertEqual(AgentPlanGuard.sanitizePlan([asked], goal: "Write Hello in A1"), [asked])
+        let writeEcho = AgentStep(thought: "Set A1", action: .officeAction(app: "excel", op: "set_cell", target: "A1", params: ["value": "Write hello"]))
+        XCTAssertEqual(AgentPlanGuard.sanitizePlan([writeEcho], goal: "Write hello"), [writeEcho])
+
+        // 6. Prompt steers Excel undo to the undo op (Excel's own history) instead of clear_all.
+        let undoPrompt = AgentPromptBuilder.prompt(goal: "Undo the changes.", frontApp: "Microsoft Excel",
+                                                   step: 1, maxSteps: 10, history: [])
+        XCTAssertTrue(undoPrompt.contains(#""op":"undo""#))
+        XCTAssertTrue(undoPrompt.contains("Excel's own Edit > Undo"))
+        XCTAssertFalse(undoPrompt.contains("cannot undo automated edits"))
+        XCTAssertFalse(undoPrompt.contains("To remove a table or clear the active Excel sheet"))
+        let clearPrompt = AgentPromptBuilder.prompt(goal: "Clear the sheet", frontApp: "Microsoft Excel",
+                                                    step: 1, maxSteps: 10, history: [])
+        XCTAssertTrue(clearPrompt.contains("To remove a table or clear the active Excel sheet"))
+        XCTAssertTrue(clearPrompt.contains("params.sample:true"))
+    }
+
+    func testExcelUIHelpersBuildNameBoxReferencesPasteTextAndMenuChoices() {
+        // Name Box references for rows, columns and ranges, and what the Name Box shows afterwards.
+        XCTAssertEqual(ExcelUIActions.rowSpec("3", count: 2), "3:4")
+        XCTAssertEqual(ExcelUIActions.rowSpec("5:7", count: 1), "5:7")
+        XCTAssertNil(ExcelUIActions.rowSpec("7:5", count: 1))
+        XCTAssertNil(ExcelUIActions.rowSpec("0", count: 1))
+        XCTAssertEqual(ExcelUIActions.columnSpec("c", count: 1), "C:C")
+        XCTAssertEqual(ExcelUIActions.columnSpec("Z", count: 2), "Z:AA")
+        XCTAssertNil(ExcelUIActions.columnSpec("XFE", count: 1))
+        XCTAssertEqual(ExcelUIDriver.nameBoxCaption(for: "11:12"), "A11")
+        XCTAssertEqual(ExcelUIDriver.nameBoxCaption(for: "C:E"), "C1")
+        XCTAssertEqual(ExcelUIDriver.nameBoxCaption(for: "b4:e10"), "B4")
+        XCTAssertEqual(ExcelUIDriver.nameBoxCaption(for: "Chart 2"), "Chart 2")
+        XCTAssertEqual(ExcelUIActions.rangeAddress(row: 4, col: 2, rows: 7, cols: 4), "B4:E10")
+        XCTAssertEqual(ExcelUIActions.rangeAddress(row: 1, col: 1, rows: 1, cols: 1), "A1")
+        XCTAssertEqual(ExcelUIActions.parseCell("aa10")?.col, 27)
+        XCTAssertTrue(ExcelUIActions.isRangeRef("A1:D7"))
+        XCTAssertFalse(ExcelUIActions.isRangeRef("Table1"))
+
+        // Pasted text keeps quotes and formulas, and never splits a value across cells.
+        XCTAssertEqual(ExcelUIActions.tabSeparated([["Name", "Note"], [#"Mona "M""#, "a\tb\nc"], ["=B2-C2", ""]]),
+                       "Name\tNote\n\"Mona \"\"M\"\"\"\ta b c\n=B2-C2\t")
+        XCTAssertEqual(ExcelUIActions.gridFromParams(["rows_json": #"[["A","B"],[1,true],[2]]"#]),
+                       [["A", "B"], ["1", "TRUE"], ["2", ""]])
+        XCTAssertEqual(ExcelUIActions.gridFromParams(["rows_json": #"[{"b":2,"a":1}]"#]), [["a", "b"], ["1", "2"]])
+        XCTAssertTrue(ExcelUIActions.sameCellText("1,200", "1200"))
+
+        // Formats, colours and chart menus map onto Excel's own dialog choices.
+        XCTAssertEqual(ExcelUIActions.numberFormatCode("Currency"), "$#,##0.00")
+        XCTAssertEqual(ExcelUIActions.numberFormatCode("0.000"), "0.000")
+        XCTAssertEqual(ExcelUIActions.standardColor(for: "#FFFF00", fill: true), "Yellow")
+        XCTAssertEqual(ExcelUIActions.standardColor(for: "#0066CC", fill: false), "Blue")
+        XCTAssertEqual(ExcelUIActions.standardColor(for: "none", fill: true), "No Color")
+        XCTAssertNil(ExcelUIActions.standardColor(for: "none", fill: false))
+        XCTAssertEqual(ExcelUIActions.standardColor(for: "white", fill: true), "White, Background 1")
+        XCTAssertEqual(ExcelUIActions.chartMenuChoice("pie_chart").menu, "Pie")
+        XCTAssertEqual(ExcelUIActions.chartMenuChoice("scatter").menu, "X Y (Scatter)")
+        XCTAssertEqual(ExcelUIActions.chartMenuChoice("whatever").menu, "Column")
+        XCTAssertEqual(ExcelUIActions.sanitizedSheetName("Q1/Q2: Budget"), "Q1-Q2- Budget")
+        XCTAssertTrue(ExcelUIActions.supportedOps.contains("redo"))
+        XCTAssertTrue(ExcelUIActions.supportedOps.contains("create_table"))
+    }
 }
 #endif
