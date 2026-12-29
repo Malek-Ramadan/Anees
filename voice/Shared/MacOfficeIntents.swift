@@ -99,20 +99,53 @@ enum MacOfficeIntents {
 
     private static let chartKinds = ["column", "bar", "line", "pie", "area", "scatter", "doughnut"]
 
-    /// “Add a table with some random values and link it to a chart”, “Create a pie chart from the table”.
+    /// Table and chart requests for the active spreadsheet, so they never fall through to
+    /// `create_spreadsheet` (which writes a separate new workbook file).
+    static func parseSheetTableOrChart(_ raw: String, frontApp: String, visibleApp: String? = nil) -> AgentStep? {
+        guard let sheetApp = OfficeAppKind.detect(frontApp: frontApp, visibleApp: visibleApp), sheetApp.isSpreadsheet else { return nil }
+        let text = clean(raw)
+        guard !text.isEmpty, text.count <= 200, !text.contains(where: \.isNewline) else { return nil }
+        return parseTableOrChart(text, lower: text.lowercased(), sheetApp: sheetApp)
+    }
+
+    private static let tableTemplateWords = [
+        "budget", "payroll", "invoice", "tracker", "schedule", "inventory", "expense", "sales", "report",
+        "calendar", "timeline", "gantt", "checklist", "kpi", "template", "employee", "project", "student",
+        "grade", "attendance", "financial", "profit", "empty", "blank"
+    ]
+
+    /// “Add a table with some random values and link it to a chart”, “Create a pie chart from the table”,
+    /// “Draw a table”, “Draw a table of 4 columns and 5 rows”, “I can’t see any chart, link it to the table”.
     private static func parseTableOrChart(_ text: String, lower: String, sheetApp: OfficeAppKind) -> AgentStep? {
         guard text.count <= 160,
-              lower.range(of: #"\b(?:delete|remove|clear|erase|wipe)\b"#, options: .regularExpression) == nil else { return nil }
+              lower.range(of: #"\b(?:delete|remove|clear|erase|wipe)\b"#, options: .regularExpression) == nil,
+              lower.range(of: #"^(?:how|what|why|when|which|where\s+can|is|are|does|do\s+you\s+know)\b"#, options: .regularExpression) == nil else { return nil }
+        let mentionsChart = lower.range(of: #"\b(?:charts?|graphs?)\b"#, options: .regularExpression) != nil
+        let chartKind = firstCaptures(#"\b(column|bar|line|pie|area|scatter|doughnut)\s+(?:charts?|graphs?)\b"#, in: lower)?.first
+            .flatMap { chartKinds.contains($0) ? $0 : nil }
+        let range = firstCaptures(#"\b([a-z]{1,3}[0-9]{1,6}:[a-z]{1,3}[0-9]{1,6})\b"#, in: lower)?.first?.uppercased()
+        let isExcel = sheetApp == .excel
+
+        // “I can’t see any chart, I’ve asked you to draw a chart and link it to the current table.”
+        if isExcel, mentionsChart {
+            let complaint = lower.range(of: #"\b(?:can'?t|cannot|don'?t|do\s+not)\s+see\b|\bno\s+(?:chart|graph)s?\b|\bwhere(?:'s|\s+is)\s+(?:the|my)\s+(?:chart|graph)\b|\b(?:didn'?t|did\s+not|haven'?t|have\s+not)\s+(?:add|create|draw|insert|make|link)"#, options: .regularExpression) != nil
+            let linksToTable = lower.range(of: #"\b(?:link|connect|attach|tie|bind)(?:ed|ing|s)?\b.*\btable\b"#, options: .regularExpression) != nil
+            let createsTable = lower.range(of: #"^(?:draw|add|create|insert|make|build|generate|put)\s+(?:me\s+)?(?:(?:a|an|one|the|new|simple|small|basic|sample|random)\s+)*table\b"#, options: .regularExpression) != nil
+            if (complaint || linksToTable) && !createsTable {
+                return AgentStep(
+                    thought: "Creating a \(chartKind ?? "column") chart from the table in \(sheetApp.displayName)",
+                    action: .officeAction(app: sheetApp.rawValue, op: "create_chart", target: range, params: ["type": chartKind ?? "column"])
+                )
+            }
+        }
+
         let createsSomething = lower.range(of: #"^(?:add|create|insert|make|build|generate|put|draw|plot)\b"#, options: .regularExpression) != nil
         guard createsSomething else { return nil }
         // The table must be the thing being created (“Add a table …”), not a target being filled
         // (“Add some random values to the table” is left to the agent).
-        let mentionsTable = lower.range(of: #"^(?:add|create|insert|make|build|generate)\s+(?:me\s+)?(?:a\s+|an\s+|one\s+|the\s+)?(?:new\s+)?(?:sample\s+|simple\s+|small\s+|random\s+)?table\b"#, options: .regularExpression) != nil
-        let mentionsChart = lower.range(of: #"\b(?:charts?|graphs?)\b"#, options: .regularExpression) != nil
+        let mentionsTable = lower.range(of: #"^(?:add|create|insert|make|build|generate|draw|put)\s+(?:me\s+)?(?:a\s+|an\s+|one\s+|the\s+)?(?:new\s+)?(?:sample\s+|simple\s+|small\s+|random\s+|basic\s+)?table\b"#, options: .regularExpression) != nil
         let wantsSample = lower.range(of: #"\b(?:random|sample|dummy|test|fake|example)\s+(?:values?|data|numbers?|rows?|entries|figures)\b"#, options: .regularExpression) != nil
-        let chartKind = firstCaptures(#"\b(column|bar|line|pie|area|scatter|doughnut)\s+(?:charts?|graphs?)\b"#, in: lower)?.first
-            .flatMap { chartKinds.contains($0) ? $0 : nil }
-        let range = firstCaptures(#"\b([a-z]{1,3}[0-9]{1,6}:[a-z]{1,3}[0-9]{1,6})\b"#, in: lower)?.first?.uppercased()
+        let isTemplate = tableTemplateWords.contains { lower.contains($0) }
 
         if mentionsTable && wantsSample {
             var params = ["sample": "true"]
@@ -122,8 +155,32 @@ enum MacOfficeIntents {
                 action: .officeAction(app: sheetApp.rawValue, op: "create_table", target: range, params: params)
             )
         }
+        if isExcel && mentionsTable && !isTemplate {
+            // “Draw a table of 4 columns and 5 rows”: the exact grid, in the open workbook.
+            if let dims = AgentPromptBuilder.parseRequestedTableDimensions(text) {
+                let cols = max(1, min(16, dims.columns))
+                let rows = max(1, min(60, dims.rows))
+                let grid = [(1...cols).map { "Column \($0)" }] +
+                    (1...rows).map { r in ["Row \(r)"] + Array(repeating: "", count: cols - 1) }
+                let json = (try? JSONSerialization.data(withJSONObject: grid)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+                return AgentStep(
+                    thought: "Creating a \(cols)-column by \(rows)-row table in the open workbook",
+                    action: .officeAction(app: sheetApp.rawValue, op: "create_table", target: range, params: ["rows_json": json])
+                )
+            }
+            // “Draw a table”, “Add a table here and link it to a chart”.
+            let plain = lower.range(of: #"^(?:draw|add|create|insert|make|build|generate|put)\s+(?:me\s+)?(?:(?:a|an|one|the|new|simple|small|basic|excel)\s+)*table(?:\s+(?:here|please|now|for\s+me|in\s+(?:excel|(?:the|this)\s+(?:sheet|worksheet|workbook))|on\s+(?:the|this)\s+(?:sheet|worksheet)))*(?:\s+and\s+(?:then\s+)?(?:link|connect|add|draw|create|insert|attach|make)\s+(?:it\s+to\s+|it\s+with\s+)?(?:a\s+|an\s+|the\s+)?(?:(?:column|bar|line|pie|area|scatter|doughnut)\s+)?(?:charts?|graphs?)(?:\s+(?:to|for|from)\s+it)?)?$"#, options: .regularExpression) != nil
+            if plain {
+                var params = ["sample_if_empty": "true"]
+                if mentionsChart { params["chart"] = chartKind ?? "column" }
+                return AgentStep(
+                    thought: mentionsChart ? "Creating a table and a linked chart in the open workbook" : "Creating a table in the open workbook",
+                    action: .officeAction(app: sheetApp.rawValue, op: "create_table", target: range, params: params)
+                )
+            }
+        }
         // A chart from existing data (“Add a column chart”, “Create a chart from the table”).
-        let chartOnly = lower.range(of: #"^(?:add|create|insert|make|draw|plot)\s+(?:a\s+|an\s+|the\s+|me\s+a\s+)?(?:new\s+)?(?:(?:column|bar|line|pie|area|scatter|doughnut)\s+)?(?:chart|graph)\b"#, options: .regularExpression) != nil
+        let chartOnly = lower.range(of: #"^(?:add|create|insert|make|draw|plot|build|generate)\s+(?:a\s+|an\s+|the\s+|me\s+a\s+)?(?:new\s+)?(?:(?:column|bar|line|pie|area|scatter|doughnut)\s+)?(?:chart|graph)\b"#, options: .regularExpression) != nil
         if chartOnly && !wantsSample {
             return AgentStep(
                 thought: "Creating a \(chartKind ?? "column") chart in \(sheetApp.displayName)",

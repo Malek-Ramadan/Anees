@@ -95,6 +95,23 @@ final class ExcelUIDriver {
     }
 
     /// Brings Excel to the front and checks that it can be driven safely.
+    /// With no workbook open (Excel’s start screen or an empty menu bar), opens one with
+    /// File → New, as a person would before drawing a table. Otherwise applies the same checks
+    /// as `attach(requireWorkbook: true)`.
+    func ensureWorkbook() async throws {
+        if documentWindow() == nil {
+            try await chooseMenu([.named("File"), .named("New")], label: "New workbook")
+            guard try await waitFor(5.0, { () -> Bool? in documentWindow() != nil ? true : nil }) == true else {
+                throw ExcelUIError("Excel didn’t open a new workbook.")
+            }
+            try await Task.sleep(for: .milliseconds(400))
+        }
+        if let blocking = modalTitle() {
+            throw ExcelUIError("Excel is showing “\(blocking)”. Close it, then ask again.")
+        }
+        try await finishCellEditing()
+    }
+
     static func attach(display: CGDirectDisplayID, overlay: DesktopOverlay, speed: CopilotActionSpeed,
                        requireWorkbook: Bool = true) async throws -> ExcelUIDriver {
         guard AXIsProcessTrusted() else {
@@ -784,8 +801,11 @@ enum ExcelUIActions {
         var ui: ExcelUIDriver?
         do {
             let driver = try await ExcelUIDriver.attach(display: display, overlay: overlay, speed: speed,
-                                                         requireWorkbook: op != "new_workbook")
+                                                         requireWorkbook: !["new_workbook", "create_table"].contains(op))
             ui = driver
+            if op == "create_table" {
+                try await driver.ensureWorkbook()
+            }
             var result = try await perform(op: op, target: target, params: params, ui: driver)
             var data = result.data
             data["method"] = "ui"
@@ -1385,13 +1405,19 @@ enum ExcelUIActions {
         let explicit = target.isEmpty ? (params["range"] ?? "") : target
         let explicitRange = isRangeRef(explicit) ? explicit.uppercased() : ""
         var grid = gridFromParams(params)
-        let wantSample = grid.isEmpty && ["sample", "random", "sample_data", "dummy"].contains { truthy(params[$0] ?? "") }
+        var wantSample = grid.isEmpty && ["sample", "random", "sample_data", "dummy"].contains { truthy(params[$0] ?? "") }
         var regionAddr: String
         var wrote = false
         guard let state = await readState(["region": true, "target": explicitRange]) else {
             throw ExcelUIError("Anees couldn’t read the workbook. Allow Anees to control Microsoft Excel in System Settings → Privacy & Security → Automation.")
         }
         let tablesBefore = state.tables ?? []
+        // “Draw a table” with nothing under the active cell: make a small sample table rather
+        // than fail, so there is something to see and chart.
+        if grid.isEmpty, !wantSample, truthy(params["sample_if_empty"] ?? ""),
+           state.region == nil || (state.regionBlank ?? true) {
+            wantSample = true
+        }
 
         if !grid.isEmpty || wantSample {
             var r0 = 1, c0 = 1
@@ -1452,9 +1478,10 @@ enum ExcelUIActions {
     }
 
     private static func createChart(target: String, params: [String: String], ui: ExcelUIDriver) async throws -> OfficeBridgeResult {
-        let explicit = target.isEmpty ? (params["range"] ?? "") : target
-        guard let state = await readState(["region": true, "target": isRangeRef(explicit) ? explicit.uppercased() : ""]),
-              let region = state.region, !region.isEmpty, !(state.regionBlank ?? true) else {
+        let explicit = target.isEmpty ? (params["range"] ?? params["table"] ?? "") : target
+        let explicitRange = isRangeRef(explicit) ? explicit.uppercased() : ""
+        guard let state = await readState(["region": true, "target": explicitRange]),
+              let region = chartSource(explicit: explicit, explicitRange: explicitRange, state: state) else {
             return .failure("There is no data to chart\(explicit.isEmpty ? "" : " at \(explicit)"). Add values first, for example create_table with params.sample=true.")
         }
         let kind = params["type"] ?? params["chart_type"] ?? params["chart"] ?? "column"
@@ -1464,6 +1491,23 @@ enum ExcelUIActions {
         let titleNote = (params["title"] ?? "").isEmpty ? "" : " Excel’s menu doesn’t set a chart title; click the title on the chart to type one."
         return .success("Created a \(made.key) chart (“\(made.name)”) from \(region) with Insert → Chart → \(made.menu).\(titleNote)",
                         verified: true, data: ["chart": made.name, "source": region])
+    }
+
+    /// The data a chart should use: an explicit range or table, else the data around the active
+    /// cell, else the newest table on the sheet, else the used range. So “link a chart to the
+    /// table” works even after clicking an empty cell.
+    nonisolated static func chartSource(explicit: String, explicitRange: String, state: ExcelSheetState) -> String? {
+        let tables = state.tables ?? []
+        let named = explicit.trimmingCharacters(in: .whitespaces)
+        if explicitRange.isEmpty, !named.isEmpty, !isGenericTarget(named),
+           let table = tables.first(where: { $0.name.caseInsensitiveCompare(named) == .orderedSame }) {
+            return table.addr
+        }
+        if let region = state.region, !region.isEmpty, !(state.regionBlank ?? true) { return region }
+        guard explicitRange.isEmpty else { return nil }
+        if let table = tables.last { return table.addr }
+        if let used = state.used, !used.isEmpty, !(state.usedBlank ?? true) { return used }
+        return nil
     }
 
     private static func insertChart(kind: String, source: String, ui: ExcelUIDriver) async throws -> (name: String, key: String, menu: String)? {

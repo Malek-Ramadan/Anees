@@ -4968,9 +4968,23 @@ enum AgentPromptBuilder {
             return false
         }
         let hasCreateVerb = lower.range(of: #"\b(draw|drawing|create|design|build|make|generate|fill|populate|prepare|format)\b"#, options: .regularExpression) != nil
+        // create_spreadsheet writes a separate new workbook. With Excel in front, tables and charts
+        // belong in the open workbook (office_action) unless a new file or template is asked for.
+        let excelFront = [frontApp, visibleApp ?? ""].contains { $0.lowercased().contains("excel") }
+        if excelFront && !wantsNewSpreadsheetFile(lower) { return false }
         if mentionsExcel && hasCreateVerb && (wantsTemplate || lower.contains("workbook")) { return true }
         if excelActive && hasCreateVerb && wantsTemplate { return true }
         return false
+    }
+
+    /// “Create a new workbook with a budget”, “Make an expense template”, “Build a spreadsheet for …”,
+    /// but not “Draw a table in this workbook” or “Add a chart to the sheet”.
+    static func wantsNewSpreadsheetFile(_ lower: String) -> Bool {
+        if lower.range(of: #"\b(?:charts?|graphs?)\b"#, options: .regularExpression) != nil { return false }
+        let current = lower.replacingOccurrences(
+            of: #"\b(?:in|on|into|to|inside)\s+(?:this|the|current|my|existing|open|same)\s+(?:open\s+)?(?:excel\s+)?(?:workbook|spreadsheet|sheet|worksheet|file)\b"#,
+            with: " ", options: .regularExpression)
+        return current.range(of: #"\b(?:new|separate|another)\s+(?:excel\s+)?(?:workbook|spreadsheet|file|document|xlsx)\b|\b(?:template|workbook|spreadsheet|xlsx)\b|\.xlsx\b"#, options: .regularExpression) != nil
     }
 
     static func wantsWebDrawIO(_ goal: String) -> Bool {
@@ -5316,7 +5330,7 @@ enum AgentPromptBuilder {
         }
         if let activeOffice = OfficeAppKind.detect(frontApp: frontApp, visibleApp: visibleApp) {
             if activeOffice.isSpreadsheet {
-                lines.append("Office skill (\(activeOffice.displayName)): prefer {\"action\":\"office_action\",\"app\":\"\(activeOffice.rawValue)\",\"op\":\"undo|redo|clear_all|clear_contents|clear_formats|delete_table|new_workbook|add_sheet|rename_sheet|switch_sheet|delete_sheet|duplicate_sheet|set_cell|set_formula|set_range|insert_rows|delete_rows|insert_columns|delete_columns|format_range|number_format|autofit|merge_cells|unmerge_cells|freeze_panes|sort_range|find_replace|create_table|create_chart|delete_chart|save|export_pdf\",\"target\":\"...\",\"params\":{...}} or {\"action\":\"office_query\",\"app\":\"\(activeOffice.rawValue)\",\"topic\":\"summary|sheets|tables|range|formulas\",\"target\":\"...\"} instead of clicking the Ribbon. create_table takes params.rows (2D, first row = headers) or params.sample:true for random values, plus params.chart:\"column|bar|line|pie\" to link a chart; undo and redo use Excel's own Undo history, which also holds the person's changes.")
+                lines.append("Office skill (\(activeOffice.displayName)): prefer {\"action\":\"office_action\",\"app\":\"\(activeOffice.rawValue)\",\"op\":\"undo|redo|clear_all|clear_contents|clear_formats|delete_table|new_workbook|add_sheet|rename_sheet|switch_sheet|delete_sheet|duplicate_sheet|set_cell|set_formula|set_range|insert_rows|delete_rows|insert_columns|delete_columns|format_range|number_format|autofit|merge_cells|unmerge_cells|freeze_panes|sort_range|find_replace|create_table|create_chart|delete_chart|save|export_pdf\",\"target\":\"...\",\"params\":{...}} or {\"action\":\"office_query\",\"app\":\"\(activeOffice.rawValue)\",\"topic\":\"summary|sheets|tables|range|formulas\",\"target\":\"...\"} instead of clicking the Ribbon. create_table takes params.rows (2D, first row = headers) or params.sample:true for random values, plus params.chart:\"column|bar|line|pie\" to link a chart; undo and redo use Excel's own Undo history, which also holds the person's changes. Put tables and charts in the open workbook with create_table/create_chart; never make a separate new workbook file unless one is asked for.")
             } else if activeOffice.isDocument {
                 lines.append("Office skill (\(activeOffice.displayName)): prefer {\"action\":\"office_action\",\"app\":\"\(activeOffice.rawValue)\",\"op\":\"new_document|insert_text|append_paragraph|insert_heading|format_selection|insert_table|delete_table|find_replace|insert_page_break|clear_all|save|export_pdf\",\"target\":\"...\",\"params\":{...}} or {\"action\":\"office_query\",\"app\":\"\(activeOffice.rawValue)\",\"topic\":\"summary|word_count|tables\"}.")
             } else if activeOffice.isPresentation {

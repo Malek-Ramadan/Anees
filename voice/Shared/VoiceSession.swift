@@ -879,10 +879,15 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 var instantPlan: [AgentStep] = []
                 // In a spreadsheet, “undo”/“redo” go to the Office action, which clicks Edit ▸ Undo
                 // or Redo and reports which step Excel reversed, instead of a blind Command+Z.
-                let isSpreadsheetUndo = MacOfficeIntents.parseUndo(effectiveGoal,
-                                                                   frontApp: initialFrontApp ?? "",
-                                                                   visibleApp: initialVisibleApp) != nil
-                if initialHistory.isEmpty, !isSpreadsheetUndo,
+                // Table and chart requests also go there, so “Draw a table of 3 columns and 4 rows”
+                // fills the open workbook instead of creating a new file.
+                let prefersSpreadsheetIntent = MacOfficeIntents.parseUndo(effectiveGoal,
+                                                                          frontApp: initialFrontApp ?? "",
+                                                                          visibleApp: initialVisibleApp) != nil ||
+                    MacOfficeIntents.parseSheetTableOrChart(effectiveGoal,
+                                                            frontApp: initialFrontApp ?? "",
+                                                            visibleApp: initialVisibleApp) != nil
+                if initialHistory.isEmpty, !prefersSpreadsheetIntent,
                    let fastStep = AgentFastPath.parse(effectiveGoal,
                                                       preferredBrowser: effectiveBrowser,
                                                       activeSearchSite: activeBrowserSite)

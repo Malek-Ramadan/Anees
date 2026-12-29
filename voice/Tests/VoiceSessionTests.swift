@@ -4251,7 +4251,8 @@ extension VoiceSessionTests {
             MacOfficeIntents.parse("Add a chart", frontApp: "Microsoft Excel")?.action,
             .officeAction(app: "excel", op: "create_chart", target: nil, params: ["type": "column"])
         )
-        XCTAssertNil(MacOfficeIntents.parse("Add a table", frontApp: "Microsoft Excel"))
+        XCTAssertEqual(MacOfficeIntents.parse("Add a table", frontApp: "Microsoft Excel")?.action,
+                       .officeAction(app: "excel", op: "create_table", target: nil, params: ["sample_if_empty": "true"]))
         XCTAssertNil(MacOfficeIntents.parse("Add some random values to the table", frontApp: "Microsoft Excel"))
         XCTAssertNil(MacOfficeIntents.parse("Put random numbers in the table", frontApp: "Microsoft Excel"))
         XCTAssertNil(MacOfficeIntents.parse("Add a table with random values", frontApp: "Microsoft Word"))
@@ -4331,6 +4332,67 @@ extension VoiceSessionTests {
         XCTAssertEqual(ExcelUIActions.sanitizedSheetName("Q1/Q2: Budget"), "Q1-Q2- Budget")
         XCTAssertTrue(ExcelUIActions.supportedOps.contains("redo"))
         XCTAssertTrue(ExcelUIActions.supportedOps.contains("create_table"))
+    }
+
+    func testDrawTableAndChartFollowUpsStayInTheOpenExcelWorkbook() throws {
+        // Seen in telemetry: both created a separate “Sales Performance Report” workbook.
+        let tableInSheet = AgentAction.officeAction(app: "excel", op: "create_table", target: nil, params: ["sample_if_empty": "true"])
+        for phrase in ["Draw a Table.", "Okay, please draw a table", "Create a new table in this sheet"] {
+            XCTAssertEqual(MacOfficeIntents.parse(phrase, frontApp: "Microsoft Excel")?.action, tableInSheet, phrase)
+            XCTAssertEqual(MacOfficeIntents.parseSheetTableOrChart(phrase, frontApp: "Anees", visibleApp: "Microsoft Excel")?.action, tableInSheet, phrase)
+            XCTAssertFalse(AgentPromptBuilder.isSpreadsheetGoal(phrase, frontApp: "Microsoft Excel"), phrase)
+        }
+        XCTAssertEqual(MacOfficeIntents.parse("Draw a table and link it to a pie chart", frontApp: "Microsoft Excel")?.action,
+                       .officeAction(app: "excel", op: "create_table", target: nil, params: ["sample_if_empty": "true", "chart": "pie"]))
+        let chart = AgentAction.officeAction(app: "excel", op: "create_chart", target: nil, params: ["type": "column"])
+        for phrase in ["I can't see any chart, I've asked you to draw a chart and to link this chart to the current table.",
+                       "Link a chart to this table", "Where is the chart?"] {
+            XCTAssertEqual(MacOfficeIntents.parse(phrase, frontApp: "Microsoft Excel")?.action, chart, phrase)
+            XCTAssertFalse(AgentPromptBuilder.isSpreadsheetGoal(phrase, frontApp: "Microsoft Excel"), phrase)
+        }
+        XCTAssertNil(MacOfficeIntents.parse("How do I link a chart to a table?", frontApp: "Microsoft Excel"))
+        XCTAssertNil(MacOfficeIntents.parse("Remove the chart linked to the table", frontApp: "Microsoft Excel")
+            .flatMap { step -> AgentStep? in
+                if case .officeAction(_, "create_chart", _, _) = step.action { return step }
+                return nil
+            })
+
+        // Exact dimensions fill the open workbook instead of the new-file fast path.
+        let dims = try XCTUnwrap(MacOfficeIntents.parseSheetTableOrChart("Draw a table of 3 columns and 2 rows", frontApp: "Microsoft Excel"))
+        guard case .officeAction("excel", "create_table", nil, let params) = dims.action,
+              let rowsJSON = params["rows_json"], let data = rowsJSON.data(using: .utf8) else {
+            return XCTFail("Expected create_table with rows_json")
+        }
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: data) as? [[String]],
+                       [["Column 1", "Column 2", "Column 3"], ["Row 1", "", ""], ["Row 2", "", ""]])
+        XCTAssertNil(MacOfficeIntents.parseSheetTableOrChart("Draw a table of 3 columns and 2 rows", frontApp: "Safari"))
+        // Templates and Numbers keep their earlier routes.
+        XCTAssertNil(MacOfficeIntents.parseSheetTableOrChart("Draw a budget table", frontApp: "Microsoft Excel"))
+        XCTAssertNil(MacOfficeIntents.parseSheetTableOrChart("Draw a table", frontApp: "Numbers"))
+
+        // A new file only when one is asked for.
+        XCTAssertTrue(AgentPromptBuilder.isSpreadsheetGoal("Create a budget template", frontApp: "Microsoft Excel"))
+        XCTAssertTrue(AgentPromptBuilder.isSpreadsheetGoal("Make a new spreadsheet for my expenses", frontApp: "Microsoft Excel"))
+        XCTAssertFalse(AgentPromptBuilder.isSpreadsheetGoal("Draw a sales table in this workbook", frontApp: "Microsoft Excel"))
+        XCTAssertFalse(AgentPromptBuilder.isSpreadsheetGoal("Create a budget table", frontApp: "Microsoft Excel"))
+        XCTAssertTrue(AgentPromptBuilder.isSpreadsheetGoal("Create a budget table", frontApp: "Numbers"))
+        XCTAssertTrue(AgentPromptBuilder.isSpreadsheetGoal("Create a payroll template in Excel"))
+        let prompt = AgentPromptBuilder.prompt(goal: "Draw a sales table", frontApp: "Microsoft Excel", step: 1, maxSteps: 10, history: [])
+        XCTAssertFalse(prompt.contains("Return ONLY ONE create_spreadsheet"))
+        XCTAssertTrue(prompt.contains("Put tables and charts in the open workbook"))
+
+        // A chart finds its data after the person clicks an empty cell.
+        func state(_ json: String) throws -> ExcelSheetState {
+            try JSONDecoder().decode(ExcelSheetState.self, from: Data(json.utf8))
+        }
+        let blankCell = try state(#"{"used":"$A$1:$D$7","usedBlank":false,"region":"$H$20","regionBlank":true,"tables":[{"name":"Table1","addr":"$A$1:$D$7"},{"name":"Sales","addr":"$F$1:$G$4"}]}"#)
+        XCTAssertEqual(ExcelUIActions.chartSource(explicit: "", explicitRange: "", state: blankCell), "$F$1:$G$4")
+        XCTAssertEqual(ExcelUIActions.chartSource(explicit: "table1", explicitRange: "", state: blankCell), "$A$1:$D$7")
+        XCTAssertNil(ExcelUIActions.chartSource(explicit: "K1:L4", explicitRange: "K1:L4", state: blankCell))
+        let inData = try state(#"{"region":"$A$1:$C$5","regionBlank":false,"tables":[]}"#)
+        XCTAssertEqual(ExcelUIActions.chartSource(explicit: "", explicitRange: "", state: inData), "$A$1:$C$5")
+        let empty = try state(#"{"used":"$A$1","usedBlank":true,"region":"$A$1","regionBlank":true}"#)
+        XCTAssertNil(ExcelUIActions.chartSource(explicit: "", explicitRange: "", state: empty))
     }
 }
 #endif
