@@ -1435,6 +1435,8 @@ enum AgentAction: Equatable {
     case systemQuery(topic: String)
     case tileWindows(targets: [TileTarget], count: Int?, layout: TileLayoutMode, displayIndex: Int?, swapIndices: TileSwapPair?, restore: Bool)
     case openSystemSetting(pane: String, targetApp: String?, settingQuery: String?, desiredState: String?, autoClose: Bool)
+    case officeAction(app: String?, op: String, target: String?, params: [String: String])
+    case officeQuery(app: String?, topic: String, target: String?)
     case drawDiagram(title: String, nodes: [DiagramNode], edges: [DiagramEdge], browser: String?)
     case drawShapes(title: String, shapes: [DiagramShape], edges: [DiagramEdge], target: String?)
     case drawCanvasShapes(shapes: [CanvasShape], clearFirst: Bool, tool: String?)
@@ -1491,6 +1493,19 @@ enum AgentAction: Equatable {
                 return "System Settings (\(pane)): \(targetApp) → \(desiredState)"
             }
             return "Open System Settings (\(pane))"
+        case .officeAction(let app, let op, let target, _):
+            let appLabel = OfficeAppKind.parse(app)?.displayName ?? (app?.capitalized ?? "Office")
+            let opLabel = op.replacingOccurrences(of: "_", with: " ")
+            if let target, !target.isEmpty {
+                return "\(appLabel): \(opLabel) (\(target))"
+            }
+            return "\(appLabel): \(opLabel)"
+        case .officeQuery(let app, let topic, let target):
+            let appLabel = OfficeAppKind.parse(app)?.displayName ?? (app?.capitalized ?? "Office")
+            if let target, !target.isEmpty {
+                return "Inspect \(appLabel) \(topic) (\(target))"
+            }
+            return "Inspect \(appLabel) \(topic)"
         case .drawDiagram(let title, let nodes, _, let browser):
             let target = (browser == nil || browser == "draw.io") ? "draw.io" : "draw.io (\(browser!.capitalized))"
             return "Draw “\(title)” (\(nodes.count) components) in \(target)"
@@ -1580,6 +1595,8 @@ enum AgentAction: Equatable {
         case .systemQuery: return "system_query"
         case .tileWindows: return "tile_windows"
         case .openSystemSetting: return "open_system_setting"
+        case .officeAction: return "office_action"
+        case .officeQuery: return "office_query"
         case .drawDiagram: return "draw_diagram"
         case .drawShapes: return "draw_shapes"
         case .drawCanvasShapes: return "canvas_shapes"
@@ -1949,6 +1966,10 @@ struct AgentStep: Equatable {
         case "system_query", "system_status", "get_system_status", "query_system": rawKind = "system_query"
         case "tile_windows", "split_screen", "tile_screen", "arrange_windows", "split_windows": rawKind = "tile_windows"
         case "open_system_setting", "system_setting", "system_settings", "open_setting", "configure_setting": rawKind = "open_system_setting"
+        case "office_action", "office", "excel_action", "word_action", "powerpoint_action", "ppt_action", "spreadsheet_action", "document_action", "slide_action":
+            rawKind = "office_action"
+        case "office_query", "excel_query", "word_query", "powerpoint_query", "inspect_office", "read_spreadsheet":
+            rawKind = "office_query"
         case "open": rawKind = object["url"] != nil ? "open_url" : "open_app"
         default: rawKind = rawAction
         }
@@ -2518,6 +2539,63 @@ struct AgentStep: Equatable {
                 settingQuery: query.map { String($0.prefix(100)) },
                 desiredState: desiredState.map { String($0.prefix(32)) },
                 autoClose: autoClose
+            )
+        case "office_action":
+            let inferredApp: String? = {
+                if let explicit = (object["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+                    return String(explicit.prefix(32))
+                }
+                if rawAction.hasPrefix("excel") || rawAction.hasPrefix("spreadsheet") { return "excel" }
+                if rawAction.hasPrefix("word") || rawAction.hasPrefix("document") { return "word" }
+                if rawAction.hasPrefix("powerpoint") || rawAction.hasPrefix("ppt") || rawAction.hasPrefix("slide") { return "powerpoint" }
+                return nil
+            }()
+            let opRaw = ((object["op"] as? String) ?? (object["operation"] as? String) ?? (object["command"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !opRaw.isEmpty else { return nil }
+            let targetStr = ((object["target"] as? String) ?? (object["range"] as? String) ?? (object["cell"] as? String))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            var params: [String: String] = [:]
+            if let paramDict = object["params"] as? [String: Any] {
+                for (k, v) in paramDict {
+                    if let arr = v as? [Any],
+                       let data = try? JSONSerialization.data(withJSONObject: arr),
+                       let json = String(data: data, encoding: .utf8) {
+                        params["\(k)_json"] = String(json.prefix(4000))
+                    } else if let num = v as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() {
+                        params[k] = num.boolValue ? "true" : "false"
+                    } else {
+                        params[k] = String("\(v)".prefix(500))
+                    }
+                }
+            }
+            for flatKey in ["value", "formula", "text", "title", "body", "name", "format", "number_format", "by", "order", "find", "replace", "rows", "cols", "columns", "row", "column", "slide", "level", "type", "chart_type", "align", "bold", "italic", "underline", "color", "fill", "size", "font", "mode", "notes", "path"] where params[flatKey] == nil {
+                if let v = object[flatKey] {
+                    if let arr = v as? [Any],
+                       let data = try? JSONSerialization.data(withJSONObject: arr),
+                       let json = String(data: data, encoding: .utf8) {
+                        params["\(flatKey)_json"] = String(json.prefix(4000))
+                    } else if let num = v as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() {
+                        params[flatKey] = num.boolValue ? "true" : "false"
+                    } else {
+                        params[flatKey] = String("\(v)".prefix(500))
+                    }
+                }
+            }
+            action = .officeAction(
+                app: inferredApp,
+                op: String(opRaw.lowercased().replacingOccurrences(of: "-", with: "_").prefix(48)),
+                target: (targetStr?.isEmpty == false) ? String(targetStr!.prefix(80)) : nil,
+                params: params
+            )
+        case "office_query":
+            let appStr = (object["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let topic = ((object["topic"] as? String) ?? (object["query"] as? String) ?? "summary").trimmingCharacters(in: .whitespacesAndNewlines)
+            let targetStr = ((object["target"] as? String) ?? (object["range"] as? String) ?? (object["cell"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
+            action = .officeQuery(
+                app: (appStr?.isEmpty == false) ? String(appStr!.prefix(32)) : nil,
+                topic: topic.isEmpty ? "summary" : String(topic.prefix(48)),
+                target: (targetStr?.isEmpty == false) ? String(targetStr!.prefix(80)) : nil
             )
         case "ask_user":
             let rawQuestion = (object["question"] as? String)
@@ -4239,8 +4317,35 @@ enum AgentPlanGuard {
         }
     }
 
+    static func isSelectionOrNavigationOnly(_ action: AgentAction) -> Bool {
+        switch action {
+        case .scroll, .wait, .move, .click:
+            return true
+        case .hotkey(let mods, let key):
+            let modSet = Set(mods.map { $0.lowercased() })
+            let k = key.lowercased()
+            return (modSet == ["command"] && k == "a") || (modSet.isEmpty && ["escape", "tab", "up", "down", "left", "right"].contains(k))
+        case .key(let name):
+            return ["escape", "tab", "up", "down", "left", "right", "page_up", "page_down"].contains(name.lowercased())
+        default:
+            return false
+        }
+    }
+
+    static func isMutatingOrDeleteGoal(_ goal: String) -> Bool {
+        let lower = goal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        let mutatingPat = #"\b(?:delete|remove|clear|erase|wipe|empty|type|write|enter|fill|insert|add|rename|format|bold|italic|sort|filter|replace|merge|unmerge|autofit|freeze|create|draw|sketch|paint|not\s+(?:deleted|removed|cleared)|still\s+exists?)\b"#
+        if lower.range(of: mutatingPat, options: .regularExpression) != nil { return true }
+        return ["امسح", "احذف", "شيل", "اكتب", "اضف", "أضف", "لسه موجود", "متمسحش"].contains { goal.contains($0) }
+    }
+
     static func hasSubstantiveAction(_ actions: [AgentAction]) -> Bool {
         actions.contains { !$0.isTerminal && !isExploratoryAction($0) }
+    }
+
+    static func hasMutatingAction(_ actions: [AgentAction]) -> Bool {
+        actions.contains { !$0.isTerminal && !isSelectionOrNavigationOnly($0) }
     }
 
     static func isScrollOrWaitOnlyGoal(_ goal: String) -> Bool {
@@ -4282,6 +4387,11 @@ enum AgentPlanGuard {
                     return kept
                 }
                 if requiresSubstantiveAction(goal) && !hasSubstantiveAction(kept.map(\.action)) && !kept.isEmpty {
+                    return kept
+                }
+                // Never accept a pre-bundled `done` after pure click / Command+A selection steps
+                // when the goal asks to delete, remove, clear, type, format, or edit content.
+                if isMutatingOrDeleteGoal(goal) && !kept.isEmpty && !hasMutatingAction(kept.map(\.action)) {
                     return kept
                 }
                 kept.append(step)
@@ -4497,7 +4607,7 @@ enum DocumentClearPlan {
             text = String(text[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         let lower = text.lowercased()
-        let locative = #"(?:\s+(?:that(?:'s|\s+is|\s+was)?\s+(?:currently\s+|already\s+)?(?:there|here|open|present|existing|on\s+(?:the\s+|this\s+|that\s+|my\s+)?(?:screen|workbook|sheet|worksheet|spreadsheet|excel|page|document))|(?:on|in|from|inside)\s+(?:the\s+|this\s+|that\s+|my\s+)?(?:screen|workbook|sheet|worksheet|spreadsheet|excel|page|document)|here|there))?"#
+        let locative = #"(?:\s+(?:(?:that(?:'s|\s+is|\s+was)?\s+)?(?:currently\s+|already\s+)?(?:exist|exists|existing|there|here|open|present|shown|visible)))?(?:\s+(?:on|in|from|inside)\s+(?:the\s+|this\s+|that\s+|my\s+|current\s+)?(?:current\s+)?(?:screen|workbook|sheet|worksheet|spreadsheet|excel|page|document))?(?:\s+(?:here|there))?"#
         let trailing = #"(?:\s+(?:again|now|please|completely|entirely|totally|all|for\s+me))*"#
         let det = #"(?:all\s+(?:of\s+)?)?(?:(?:the|this|that)\s+)?(?:(?:whole|entire|full|current|existing)\s+)?"#
         let tableOrContentMatch = lower.range(
@@ -5050,7 +5160,8 @@ enum AgentPromptBuilder {
                        preferOfflineDrawIO: Bool = false,
                        folderContext: (name: String, files: [String])? = nil,
                        canvasSummary: String? = nil,
-                       systemSnapshot: String? = nil) -> String {
+                       systemSnapshot: String? = nil,
+                       officeSnapshot: String? = nil) -> String {
         var lines = ["Goal: \(goal)"]
         let trimmedInstructions = customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedInstructions.isEmpty {
@@ -5071,6 +5182,9 @@ enum AgentPromptBuilder {
         }
         if let systemSnapshot, !systemSnapshot.isEmpty {
             lines.append("System: \(systemSnapshot)")
+        }
+        if let officeSnapshot, !officeSnapshot.isEmpty {
+            lines.append("Office: \(officeSnapshot)")
         }
         if !history.isEmpty {
             let historyWindow = inPaintApp ? 6 : 3
@@ -5142,9 +5256,18 @@ enum AgentPromptBuilder {
         } else if isEraseOrClear {
             let inExcel = [frontApp, visibleApp ?? ""].contains { $0.lowercased().contains("excel") }
             if inExcel {
-                lines.append("To remove a table or clear the active Excel sheet (contents, formatting, borders, merges, and tables), return {\"action\":\"clear_spreadsheet\"} directly instead of clicking cells or pressing Delete.")
+                lines.append("To remove a table or clear the active Excel sheet (contents, formatting, borders, merges, and tables), return {\"action\":\"office_action\",\"app\":\"excel\",\"op\":\"clear_all\"} directly instead of clicking cells or pressing Command+A.")
             } else {
-                lines.append("To undo or clear typed text/selection, prefer {\"action\":\"hotkey\",\"keys\":[\"command\",\"z\"]} or batch {\"steps\":[{\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]},{\"action\":\"key\",\"key\":\"backspace\"},{\"action\":\"done\",\"summary\":\"Cleared.\"}]} (use {\"action\":\"clear_spreadsheet\"} in Excel; never key:command).")
+                lines.append("To undo or clear typed text/selection, prefer {\"action\":\"hotkey\",\"keys\":[\"command\",\"z\"]} or batch {\"steps\":[{\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]},{\"action\":\"key\",\"key\":\"backspace\"},{\"action\":\"done\",\"summary\":\"Cleared.\"}]} (use {\"action\":\"office_action\",\"app\":\"excel\",\"op\":\"clear_all\"} in Excel; never key:command).")
+            }
+        }
+        if let activeOffice = OfficeAppKind.detect(frontApp: frontApp, visibleApp: visibleApp) {
+            if activeOffice.isSpreadsheet {
+                lines.append("Office skill (\(activeOffice.displayName)): prefer {\"action\":\"office_action\",\"app\":\"\(activeOffice.rawValue)\",\"op\":\"clear_all|clear_contents|clear_formats|delete_table|new_workbook|add_sheet|rename_sheet|switch_sheet|delete_sheet|duplicate_sheet|set_cell|set_formula|set_range|insert_rows|delete_rows|insert_columns|delete_columns|format_range|number_format|autofit|merge_cells|unmerge_cells|freeze_panes|sort_range|find_replace|create_table|create_chart|delete_chart|save|export_pdf\",\"target\":\"...\",\"params\":{...}} or {\"action\":\"office_query\",\"app\":\"\(activeOffice.rawValue)\",\"topic\":\"summary|sheets|tables|range|formulas\",\"target\":\"...\"} instead of clicking the Ribbon.")
+            } else if activeOffice.isDocument {
+                lines.append("Office skill (\(activeOffice.displayName)): prefer {\"action\":\"office_action\",\"app\":\"\(activeOffice.rawValue)\",\"op\":\"new_document|insert_text|append_paragraph|insert_heading|format_selection|insert_table|delete_table|find_replace|insert_page_break|clear_all|save|export_pdf\",\"target\":\"...\",\"params\":{...}} or {\"action\":\"office_query\",\"app\":\"\(activeOffice.rawValue)\",\"topic\":\"summary|word_count|tables\"}.")
+            } else if activeOffice.isPresentation {
+                lines.append("Office skill (\(activeOffice.displayName)): prefer {\"action\":\"office_action\",\"app\":\"\(activeOffice.rawValue)\",\"op\":\"new_presentation|add_slide|duplicate_slide|delete_slide|goto_slide|set_title|set_body_bullets|set_speaker_notes|start_slideshow|end_slideshow|next_slide|previous_slide|save|export_pdf\",\"target\":\"...\",\"params\":{...}} or {\"action\":\"office_query\",\"app\":\"\(activeOffice.rawValue)\",\"topic\":\"summary\"}.")
             }
         }
         if isWindowTilingGoal(goal) && noRealStepYet {
@@ -5173,6 +5296,8 @@ enum AgentExecutor {
     static var currentPaintActiveTool: String? = nil
     static var currentPaintToolStale: Bool = false
     static var currentDesktopLabels: [DesktopLabel] = []
+    static var lastOfficeActionVerified: Bool = true
+    static var lastOfficeActionUsedAXFallback: Bool = false
 
     /// Returns the frontmost visible on-screen window bounds of a paint/canvas app normalized onto
     /// the 0–1000 display grid, so ink verification and drawing strokes never spill outside floating windows.
@@ -5254,6 +5379,16 @@ enum AgentExecutor {
             return try await MacWindowTiler.execute(targets: targets, count: count, layout: layout, displayIndex: displayIndex, swapIndices: swapIndices, restore: restore, defaultDisplay: display)
         case .openSystemSetting(let pane, let targetApp, let settingQuery, let desiredState, let autoClose):
             return try await MacSystemSettingsNavigator.openAndNavigate(pane: pane, targetApp: targetApp, settingQuery: settingQuery, desiredState: desiredState, autoClose: autoClose)
+        case .officeAction(let app, let op, let target, let params):
+            let res = try await MacOfficeBridge.executeAction(app: app, op: op, target: target, params: params,
+                                                              display: display, overlay: overlay, speed: speed)
+            lastOfficeActionVerified = res.verified
+            lastOfficeActionUsedAXFallback = (res.data["method"] == "ax_fallback")
+            return res.summary
+        case .officeQuery(let app, let topic, let target):
+            lastOfficeActionVerified = true
+            lastOfficeActionUsedAXFallback = false
+            return try await MacOfficeBridge.executeQuery(app: app, topic: topic, target: target)
         case .drawDiagram(let title, let nodes, let edges, let browser):
             return try await openDrawIO(title: title, nodes: nodes, edges: edges, shapes: [], target: browser)
         case .drawShapes(let title, let shapes, let edges, let target):
@@ -5269,7 +5404,11 @@ enum AgentExecutor {
         case .createSpreadsheet(let title, let sheetName, let headers, let rows):
             return try await openExcel(title: title, sheetName: sheetName, headers: headers, rows: rows)
         case .clearSpreadsheet:
-            return try await clearExcelSheet(display: display, overlay: overlay, speed: speed)
+            let res = try await MacOfficeBridge.executeAction(app: "excel", op: "clear_all", target: nil, params: [:],
+                                                              display: display, overlay: overlay, speed: speed)
+            lastOfficeActionVerified = res.verified
+            lastOfficeActionUsedAXFallback = (res.data["method"] == "ax_fallback")
+            return res.summary
         case .wait(let ms):
             try await Task.sleep(for: .milliseconds(ms))
             return "Waited \(ms) ms."
@@ -5501,10 +5640,10 @@ enum AgentExecutor {
         return nil
     }
 
-    /// Atomically clears the active Microsoft Excel worksheet (contents, formulas, fills, borders,
-    /// merged banners, and ListObject tables) without mid-sequence focus drops.
-    private static func clearExcelSheet(display: CGDirectDisplayID, overlay: DesktopOverlay,
-                                        speed: CopilotActionSpeed) async throws -> String {
+    /// Atomically clears the active Microsoft Excel worksheet via Accessibility (`Edit -> Clear -> All`)
+    /// with grid-focus retry and `Fn+Delete` fallback when Automation TCC is unavailable.
+    static func clearExcelSheetAX(display: CGDirectDisplayID, overlay: DesktopOverlay,
+                                  speed: CopilotActionSpeed) async throws -> String {
         try await ensureTargetForeground(display: display, action: .clearSpreadsheet)
         if let front = NSWorkspace.shared.frontmostApplication,
            !(front.localizedName?.lowercased().contains("excel") ?? false),

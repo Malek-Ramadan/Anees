@@ -141,6 +141,10 @@ Review `wiki/voice.md` when these files change.
 - `voice/Shared/DesktopReview.swift`
 - `voice/Shared/DesktopStream.swift`
 - `voice/Shared/LiveDesktop.swift`
+- `voice/Shared/MacOfficeBridge.swift`
+- `voice/Shared/MacOfficeExcel.swift`
+- `voice/Shared/MacOfficeIntents.swift`
+- `voice/Shared/MacOfficeWordPowerPoint.swift`
 - `voice/Shared/MacSystemControl.swift`
 - `voice/Shared/MacSystemSettingsNavigator.swift`
 - `voice/Shared/MacWindowTiler.swift`

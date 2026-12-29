@@ -4017,7 +4017,187 @@ extension VoiceSessionTests {
             maxSteps: 10,
             history: []
         )
-        XCTAssertTrue(excelRemovePrompt.contains("clear_spreadsheet"))
+        XCTAssertTrue(excelRemovePrompt.contains("office_action"))
+    }
+
+    func testFullOfficeSkillIntentsSafetyAndPlanGuard() throws {
+        // 1. Exact failing utterances and corrective retries from real telemetry logs
+        let spokenExist = try XCTUnwrap(MacOfficeIntents.parse(
+            "Delete the table Exist on the current workbook.",
+            frontApp: "Microsoft Excel"
+        ))
+        XCTAssertEqual(spokenExist.action, .officeAction(app: "excel", op: "clear_all", target: nil, params: [:]))
+
+        let retryWithTable = try XCTUnwrap(MacOfficeIntents.parse(
+            "The table still exists. It's not deleted yet. Please try again.",
+            frontApp: "Microsoft Excel"
+        ))
+        XCTAssertEqual(retryWithTable.action, .officeAction(app: "excel", op: "clear_all", target: nil, params: [:]))
+
+        let retryViaContext = try XCTUnwrap(MacOfficeIntents.parse(
+            "It still exists. It's not deleted yet.",
+            frontApp: "Microsoft Excel",
+            recentContext: ["Delete the table => Deleted the table contents"]
+        ))
+        XCTAssertEqual(retryViaContext.action, .officeAction(app: "excel", op: "clear_all", target: nil, params: [:]))
+
+        let arabicRetry = try XCTUnwrap(MacOfficeIntents.parse(
+            "الجدول لسه موجود متمسحش",
+            frontApp: "Microsoft Excel"
+        ))
+        XCTAssertEqual(arabicRetry.action, .officeAction(app: "excel", op: "clear_all", target: nil, params: [:]))
+
+        let tryAgainDelete = try XCTUnwrap(MacOfficeIntents.parse(
+            "Please try again to delete the table.",
+            frontApp: "Microsoft Excel"
+        ))
+        XCTAssertEqual(tryAgainDelete.action, .officeAction(app: "excel", op: "clear_all", target: nil, params: [:]))
+
+        let stillOnScreen = try XCTUnwrap(MacOfficeIntents.parse(
+            "The table is still on the screen. I need to delete the table, existing on the workbook.",
+            frontApp: "Microsoft Excel"
+        ))
+        XCTAssertEqual(stillOnScreen.action, .officeAction(app: "excel", op: "clear_all", target: nil, params: [:]))
+
+        let explicitRangeClear = try XCTUnwrap(MacOfficeIntents.parse(
+            "I need you to delete the table Exist on the workbook starting from cell A1 until H10.",
+            frontApp: "Microsoft Excel"
+        ))
+        XCTAssertEqual(explicitRangeClear.action, .officeAction(app: "excel", op: "clear_all", target: "A1:H10", params: [:]))
+
+        // 2. AgentPlanGuard MUST strip premature `done` bundled after click + Cmd+A on a delete/edit goal
+        let fakeDeleteBatch = [
+            AgentStep(thought: "Click", action: .click(x: 50, y: 150, button: .left, clicks: 1)),
+            AgentStep(thought: "Select all", action: .hotkey(modifiers: ["command"], key: "a")),
+            AgentStep(thought: "Done", action: .done(summary: "Deleted the table contents from the current workbook."))
+        ]
+        let sanitized = AgentPlanGuard.sanitizePlan(fakeDeleteBatch, goal: "Delete the table Exist on the current workbook.")
+        XCTAssertEqual(sanitized.count, 2)
+        XCTAssertFalse(sanitized.contains { if case .done = $0.action { return true }; return false })
+
+        // Real mutating batch keeps `done`
+        let realDeleteBatch = [
+            AgentStep(thought: "Clear sheet", action: .officeAction(app: "excel", op: "clear_all", target: nil, params: [:])),
+            AgentStep(thought: "Done", action: .done(summary: "Cleared."))
+        ]
+        XCTAssertEqual(AgentPlanGuard.sanitizePlan(realDeleteBatch, goal: "Delete the table").count, 2)
+
+        // 3. Excel fast-path intents
+        XCTAssertEqual(
+            MacOfficeIntents.parse("Add a new sheet called Q2 Revenue", frontApp: "Microsoft Excel")?.action,
+            .officeAction(app: "excel", op: "add_sheet", target: "Q2 Revenue", params: ["name": "Q2 Revenue"])
+        )
+        XCTAssertEqual(
+            MacOfficeIntents.parse("Rename this sheet to Summary", frontApp: "Microsoft Excel")?.action,
+            .officeAction(app: "excel", op: "rename_sheet", target: "Summary", params: ["name": "Summary"])
+        )
+        XCTAssertEqual(
+            MacOfficeIntents.parse("Put =SUM(B3:B10) in B11", frontApp: "Microsoft Excel")?.action,
+            .officeAction(app: "excel", op: "set_formula", target: "B11", params: ["formula": "=SUM(B3:B10)"])
+        )
+        XCTAssertEqual(
+            MacOfficeIntents.parse("Format column C as currency", frontApp: "Microsoft Excel")?.action,
+            .officeAction(app: "excel", op: "number_format", target: "C:C", params: ["format": "currency"])
+        )
+        XCTAssertEqual(
+            MacOfficeIntents.parse("Auto-fit all columns", frontApp: "Microsoft Excel")?.action,
+            .officeAction(app: "excel", op: "autofit", target: nil, params: [:])
+        )
+        XCTAssertEqual(
+            MacOfficeIntents.parse("Freeze the top row", frontApp: "Microsoft Excel")?.action,
+            .officeAction(app: "excel", op: "freeze_panes", target: "top_row", params: ["mode": "top_row"])
+        )
+        XCTAssertEqual(
+            MacOfficeIntents.parse("Sort by B descending", frontApp: "Microsoft Excel")?.action,
+            .officeAction(app: "excel", op: "sort_range", target: nil, params: ["by": "B", "order": "descending"])
+        )
+        XCTAssertEqual(
+            MacOfficeIntents.parse("Delete row 5", frontApp: "Microsoft Excel")?.action,
+            .officeAction(app: "excel", op: "delete_rows", target: "5", params: ["rows": "5"])
+        )
+        XCTAssertEqual(
+            MacOfficeIntents.parse("Export this workbook as PDF", frontApp: "Microsoft Excel")?.action,
+            .officeAction(app: "excel", op: "export_pdf", target: nil, params: [:])
+        )
+
+        // 4. Word & PowerPoint fast-path intents
+        XCTAssertEqual(
+            MacOfficeIntents.parse("Insert heading 2 Project Timeline", frontApp: "Microsoft Word")?.action,
+            .officeAction(app: "word", op: "insert_heading", target: nil, params: ["level": "2", "text": "Project Timeline"])
+        )
+        XCTAssertEqual(
+            MacOfficeIntents.parse("Delete the table in the document", frontApp: "Microsoft Word")?.action,
+            .officeAction(app: "word", op: "delete_table", target: nil, params: [:])
+        )
+        XCTAssertEqual(
+            MacOfficeIntents.parse("How many words are in this document?", frontApp: "Microsoft Word")?.action,
+            .officeQuery(app: "word", topic: "word_count", target: nil)
+        )
+        XCTAssertEqual(
+            MacOfficeIntents.parse("Add a new slide titled Q4 Highlights", frontApp: "Microsoft PowerPoint")?.action,
+            .officeAction(app: "powerpoint", op: "add_slide", target: "Q4 Highlights", params: ["title": "Q4 Highlights"])
+        )
+        XCTAssertEqual(
+            MacOfficeIntents.parse("Go to slide 4", frontApp: "Microsoft PowerPoint")?.action,
+            .officeAction(app: "powerpoint", op: "goto_slide", target: "4", params: ["slide": "4"])
+        )
+        XCTAssertEqual(
+            MacOfficeIntents.parse("Start the slideshow", frontApp: "Microsoft PowerPoint")?.action,
+            .officeAction(app: "powerpoint", op: "start_slideshow", target: nil, params: [:])
+        )
+
+        // 5. JSON parsing for office_action & office_query
+        let parsedExcel = try XCTUnwrap(AgentStep.parse(#"{"action":"office_action","app":"excel","op":"format_range","target":"A1:H1","params":{"bold":true,"align":"center","fill":"navy"}}"#))
+        XCTAssertEqual(
+            parsedExcel.action,
+            .officeAction(app: "excel", op: "format_range", target: "A1:H1", params: ["bold": "true", "align": "center", "fill": "navy"])
+        )
+        let parsedQuery = try XCTUnwrap(AgentStep.parse(#"{"action":"office_query","app":"excel","topic":"tables"}"#))
+        XCTAssertEqual(parsedQuery.action, .officeQuery(app: "excel", topic: "tables", target: nil))
+
+        // 6. Safety classification & SafetyInterceptor integration
+        let benign = AgentStep(thought: "Autofit", action: .officeAction(app: "excel", op: "autofit", target: nil, params: [:]))
+        XCTAssertEqual(SafetyInterceptor.evaluate(step: benign, frontApp: "Microsoft Excel", nearbyLabels: []), .allow)
+
+        let query = AgentStep(thought: "Inspect", action: .officeQuery(app: "excel", topic: "summary", target: nil))
+        XCTAssertEqual(SafetyInterceptor.evaluate(step: query, frontApp: "Microsoft Excel", nearbyLabels: []), .allow)
+
+        let destructive = AgentStep(thought: "Clear sheet", action: .officeAction(app: "excel", op: "clear_all", target: nil, params: [:]))
+        guard case .requireConfirmation(let cat, _) = SafetyInterceptor.evaluate(step: destructive, frontApp: "Microsoft Excel", nearbyLabels: []) else {
+            return XCTFail("Expected upfront confirmation for clear_all")
+        }
+        XCTAssertEqual(cat, .deletingData)
+
+        if case .blocked = MacOfficeSafety.classify(app: .excel, op: "run_macro") {
+            // Expected
+        } else {
+            XCTFail("Expected run_macro to be hard-blocked")
+        }
+
+        // 7. Bridge helpers, Automation TCC detection & live Office snapshot injection
+        XCTAssertTrue(MacOfficeBridge.isAutomationDenied("execution error: Not authorized to send Apple events to Microsoft Excel. (-1743)"))
+        XCTAssertFalse(MacOfficeBridge.isAutomationDenied("normal output"))
+        let snap = MacOfficeSnapshot(
+            app: .excel,
+            documentName: "Budget.xlsx",
+            locationSummary: "sheet=\"Budget\" (1)",
+            selectionSummary: "A1",
+            structureSummary: "used=A1:H10 tables=1",
+            headersPreview: ["Category", "Planned", "Actual"]
+        )
+        let snapLine = snap.promptLine()
+        XCTAssertTrue(snapLine.contains("Microsoft Excel"))
+        XCTAssertTrue(snapLine.contains("used=A1:H10"))
+        let officePrompt = AgentPromptBuilder.prompt(
+            goal: "Make row 1 bold and auto-fit columns",
+            frontApp: "Microsoft Excel",
+            step: 1,
+            maxSteps: 10,
+            history: [],
+            officeSnapshot: snapLine
+        )
+        XCTAssertTrue(officePrompt.contains("Office: Microsoft Excel"))
+        XCTAssertTrue(officePrompt.contains("office_action"))
     }
 }
 #endif

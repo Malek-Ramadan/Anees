@@ -525,7 +525,7 @@ enum SafetyInterceptor {
         switch step.action {
         case .move, .wait, .annotate, .drawCircle, .drawBox, .drawArrow, .drawSpotlight,
              .showText, .clearOverlay, .setOverlayStyle, .askUser, .done, .scroll, .openFolder, .organizeFolder,
-             .drawCanvasShapes, .selectTool, .systemQuery, .tileWindows:
+             .drawCanvasShapes, .selectTool, .systemQuery, .tileWindows, .officeQuery:
             return .allow
         case .windowAction(let op, _) where op != "close_window":
             return .allow
@@ -555,6 +555,16 @@ enum SafetyInterceptor {
                 category: .deletingData,
                 reason: "Clearing the active Excel sheet removes all cell contents, formatting, and tables."
             )
+        case .officeAction(let app, let op, let target, let params):
+            let kind = OfficeAppKind.parse(app) ?? OfficeAppKind.parse(frontApp) ?? .excel
+            switch MacOfficeSafety.classify(app: kind, op: op, target: target, params: params) {
+            case .allow:
+                return .allow
+            case .requireConfirmation(let reason):
+                return .requireConfirmation(category: .deletingData, reason: reason)
+            case .blocked(let reason):
+                return .requireConfirmation(category: .systemModification, reason: reason)
+            }
         default:
             break
         }

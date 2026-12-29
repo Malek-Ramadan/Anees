@@ -130,6 +130,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
     var reviewDecision: ((VoiceAction, @escaping (Bool) -> Void) -> Void)?
     var reviewAgentDecision: ((AgentStep, @escaping (Bool) -> Void) -> Void)?
     var executeAgentAction: @MainActor (AgentAction, CGDirectDisplayID, DesktopOverlay) async throws -> String = AgentExecutor.execute
+    var captureOfficeSnapshot: (@MainActor (String, String?) async -> String?)? = nil
     var startLiveStream: @MainActor (LiveDesktop) async throws -> Void = { try await $0.start() }
     @Published var speechLanguage = "en"
     @Published private(set) var outlookAllowed = false
@@ -1008,6 +1009,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 // or organizing/moving Finder folder files locally.
                 var isPaintClearFastPlan = false
                 var isExcelClearFastPlan = false
+                var isOfficeActionFastPlan = false
                 var paintClearPriorTool: String? = nil
                 var paintFastShapes: [CanvasShape]? = nil
                 var paintFastClearFirst = false
@@ -1063,6 +1065,14 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             paintFastClearFirst = clearFirst
                         } else {
                             instantPlan = [shapeStep]
+                        }
+                        metrics.route = "fast_plan"
+                    } else if let officeStep = MacOfficeIntents.parse(effectiveGoal, frontApp: frontAppName, visibleApp: visibleAppName, recentContext: self.recentAgentContext) {
+                        instantPlan = [officeStep]
+                        isOfficeActionFastPlan = true
+                        if case .officeAction(_, let op, _, _) = officeStep.action,
+                           ["clear_all", "clear_sheet", "delete_table", "delete_all_tables"].contains(op) {
+                            isExcelClearFastPlan = true
                         }
                         metrics.route = "fast_plan"
                     } else if let clearPlan = DocumentClearPlan.parse(effectiveGoal, frontApp: frontAppName, visibleApp: visibleAppName) {
@@ -1333,30 +1343,25 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         self.finishOutcome(.verified(summary), turn: turn)
                         return
                     }
-                    if isExcelClearFastPlan {
-                        if desk.liveFrameCount > 1, let beforeFrame = beforeFastFrame {
+                    if isExcelClearFastPlan || isOfficeActionFastPlan {
+                        var verified = isOfficeActionFastPlan ? AgentExecutor.lastOfficeActionVerified : true
+                        let needsVisualCheck = !isOfficeActionFastPlan || AgentExecutor.lastOfficeActionUsedAXFallback
+                        if isExcelClearFastPlan && needsVisualCheck && desk.liveFrameCount > 1, let beforeFrame = beforeFastFrame {
                             let stampAfterClear = desk.newest?.stamp
                             try await Task.sleep(for: .milliseconds(180))
                             _ = await desk.waitForFreshFrame(after: stampAfterClear, timeoutMs: 400)
                             guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
                             if let afterFrame = desk.newest, afterFrame.stamp != beforeFrame.stamp {
-                                let changed = DesktopChange.regionChanged(beforeFrame, afterFrame,
-                                                                          minX: 40, minY: 160,
-                                                                          maxX: 960, maxY: 940)
-                                if !changed {
-                                    let msg = "Sent Excel Clear All, but no visible change appeared on the sheet."
-                                    self.recordAgentContext(goal: effectiveGoal, outcome: msg)
-                                    self.agentProgress = nil
-                                    self.pausedGoal = nil
-                                    self.finishOutcome(.sentUnverified(msg), turn: turn)
-                                    return
-                                }
+                                verified = DesktopChange.regionChanged(beforeFrame, afterFrame,
+                                                                       minX: 40, minY: 160,
+                                                                       maxX: 960, maxY: 940)
                             }
                         }
-                        self.recordAgentContext(goal: effectiveGoal, outcome: lastResult)
+                        let finalMsg = verified ? lastResult : "Attempted the Office action, but could not confirm the change on screen."
+                        self.recordAgentContext(goal: effectiveGoal, outcome: finalMsg)
                         self.agentProgress = nil
                         self.pausedGoal = nil
-                        self.finishOutcome(.verified(lastResult), turn: turn)
+                        self.finishOutcome(verified ? .verified(finalMsg) : .sentUnverified(finalMsg), turn: turn)
                         return
                     }
                     if let shapes = paintFastShapes {
@@ -1661,6 +1666,16 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                 || AgentPromptBuilder.isWindowTilingGoal(effectiveGoal))
                                 ? MacSystemController.captureSnapshot(display: desk.newest?.display ?? CGMainDisplayID()).promptLine()
                                 : nil
+                            let officeTargetActive = OfficeAppKind.parse(frontApp) != nil
+                                || (frontApp.lowercased().contains("anees") && OfficeAppKind.parse(visibleApp) != nil)
+                            let resolvedOfficeSnap: String?
+                            if let customSnap = self.captureOfficeSnapshot {
+                                resolvedOfficeSnap = await customSnap(frontApp, visibleApp)
+                            } else if officeTargetActive && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+                                resolvedOfficeSnap = await MacOfficeBridge.captureSnapshot(frontApp: frontApp, visibleApp: visibleApp)?.promptLine()
+                            } else {
+                                resolvedOfficeSnap = nil
+                            }
                             let prompt = AgentPromptBuilder.prompt(goal: effectiveGoal, frontApp: frontApp,
                                                                    visibleApp: visibleApp, openApps: openApps,
                                                                    recentContext: self.recentAgentContext,
@@ -1670,7 +1685,8 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                                                    preferOfflineDrawIO: preferOfflineDrawIO,
                                                                    folderContext: folderOrganizeContext,
                                                                    canvasSummary: inPaintAppStep ? self.paintCanvasState.promptLine() : nil,
-                                                                   systemSnapshot: systemSnap)
+                                                                   systemSnapshot: systemSnap,
+                                                                   officeSnapshot: resolvedOfficeSnap)
                             self.agentProgress = fastOrganizeStep
                                 ? "Step \(stepNum) · Organizing \(folderOrganizeContext?.name ?? "folder")…"
                                 : (fastSpreadsheetStep
@@ -2298,31 +2314,31 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     var stepNoVisibleChange = false
                     var alreadyWaitedPostFrameMs: Double? = nil
                     switch step.action {
-                    case .drawDiagram, .drawShapes, .createSpreadsheet, .openFolder, .organizeFolder, .windowAction, .copyPaste:
+                    case .drawDiagram, .drawShapes, .createSpreadsheet, .openFolder, .organizeFolder, .windowAction, .copyPaste, .officeQuery:
                         logStepSummary()
                         self.recordAgentContext(goal: goal, outcome: result)
                         self.agentProgress = nil
                         self.pausedGoal = nil
                         self.finishOutcome(.verified(result), turn: turn)
                         return
-                    case .clearSpreadsheet:
-                        var sheetChanged = true
-                        if desk.liveFrameCount > 1, let beforeFrame = beforeExecFrame {
+                    case .clearSpreadsheet, .officeAction:
+                        var actionVerified = AgentExecutor.lastOfficeActionVerified
+                        if AgentExecutor.lastOfficeActionUsedAXFallback && desk.liveFrameCount > 1, let beforeFrame = beforeExecFrame {
                             try await Task.sleep(for: .milliseconds(180))
                             alreadyWaitedPostFrameMs = await desk.waitForFreshFrame(after: afterExecStamp, timeoutMs: 400)
                             guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
                             if let afterFrame = desk.newest, afterFrame.stamp != beforeFrame.stamp {
-                                sheetChanged = DesktopChange.regionChanged(beforeFrame, afterFrame,
-                                                                           minX: 40, minY: 160,
-                                                                           maxX: 960, maxY: 940)
+                                actionVerified = DesktopChange.regionChanged(beforeFrame, afterFrame,
+                                                                             minX: 40, minY: 160,
+                                                                             maxX: 960, maxY: 940)
                             }
                         }
                         logStepSummary(postFrameMs: alreadyWaitedPostFrameMs ?? 0)
-                        let finalMsg = sheetChanged ? result : "Sent Excel Clear All, but no visible change appeared on the sheet."
+                        let finalMsg = actionVerified ? result : "Attempted the Office action, but could not confirm the change on screen."
                         self.recordAgentContext(goal: goal, outcome: finalMsg)
                         self.agentProgress = nil
                         self.pausedGoal = nil
-                        self.finishOutcome(sheetChanged ? .verified(finalMsg) : .sentUnverified(finalMsg), turn: turn)
+                        self.finishOutcome(actionVerified ? .verified(finalMsg) : .sentUnverified(finalMsg), turn: turn)
                         return
                     case .selectTool(let toolName):
                         self.paintCanvasState.activeTool = PaintToolResolver.canonicalName(for: toolName)

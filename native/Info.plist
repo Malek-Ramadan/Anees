@@ -11,6 +11,7 @@
   <key>NSAudioCaptureUsageDescription</key><string>Transcribe sound from other Mac apps locally when you include system audio in Live desktop.</string>
   <key>NSScreenCaptureUsageDescription</key><string>Share your main display with the local Voice assistant while Live desktop is enabled.</string>
   <key>NSMicrophoneUsageDescription</key><string>Record questions for local speech recognition in Voice mode.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Automate supported Office and productivity apps such as Excel, Word, PowerPoint, Numbers, Pages and Keynote when you ask Anees Voice Co-Pilot to edit documents.</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
 </dict></plist>
