@@ -933,17 +933,19 @@ enum ExcelUIActions {
         let tables = state.tables ?? []
         var range = ""
         var what = ""
-        if op == "delete_table" || op == "delete_all_tables", !isGenericTarget(target), let table = findTable(target, in: state) {
+        let wholeSheet = isWholeSheetTarget(target, sheet: state.sheet)
+        if op == "delete_table" || op == "delete_all_tables", !wholeSheet, let table = findTable(target, in: state) {
             range = table.addr
             what = "table “\(table.name)” (\(table.addr))"
-        } else if isGenericTarget(target) {
+        } else if wholeSheet {
             if op == "clear_formats" || !(state.usedBlank ?? true) || !tables.isEmpty { range = state.used ?? "" }
             what = range.isEmpty ? "“\(sheet)”" : "\(range) on “\(sheet)”"
         } else {
             range = try resolveRange(target, state: state)
             what = range
         }
-        let charts = op == "clear_sheet" ? (state.charts ?? []) : []
+        // Edit → Clear → All leaves charts behind, so a whole-sheet clear deletes them itself.
+        let charts = clearRemovesCharts(op: op, wholeSheet: wholeSheet) ? (state.charts ?? []) : []
         if range.isEmpty && charts.isEmpty {
             return .success("“\(sheet)” is already empty.", verified: true)
         }
@@ -970,6 +972,10 @@ enum ExcelUIActions {
             if op == "delete_table" || op == "delete_all_tables" {
                 verified = verified && (after?.tables ?? []).count < tables.count
             }
+        }
+        if !charts.isEmpty {
+            let left = (await readState())?.charts ?? charts
+            verified = verified && !charts.contains(where: left.contains)
         }
         let lead = range.isEmpty ? "Cleared “\(sheet)”" : "Cleared \(item.label == "All" ? "everything" : item.label.lowercased()) in \(what) with Edit → Clear → \(item.label)"
         return .success("\(lead)\(chartNote).", verified: verified)
@@ -1619,6 +1625,18 @@ enum ExcelUIActions {
     }
 
     // MARK: - Pure helpers (unit tested)
+
+    /// A target that means the whole active sheet: a generic word or the sheet's own name.
+    nonisolated static func isWholeSheetTarget(_ t: String, sheet: String?) -> Bool {
+        if isGenericTarget(t) { return true }
+        guard let sheet, !sheet.isEmpty else { return false }
+        return t.trimmingCharacters(in: .whitespaces).caseInsensitiveCompare(sheet) == .orderedSame
+    }
+
+    /// Whether a clear also deletes the sheet's charts, which Edit → Clear never removes.
+    nonisolated static func clearRemovesCharts(op: String, wholeSheet: Bool) -> Bool {
+        op == "clear_sheet" || (op == "clear_all" && wholeSheet)
+    }
 
     nonisolated static func isGenericTarget(_ t: String) -> Bool {
         ["", "all", "used", "sheet", "table", "tables", "workbook", "current", "everything", "data"].contains(t.trimmingCharacters(in: .whitespaces).lowercased())

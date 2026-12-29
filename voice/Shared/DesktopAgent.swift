@@ -5323,7 +5323,7 @@ enum AgentPromptBuilder {
             if inExcel && isUndoGoal {
                 lines.append("To undo the last Excel change, return {\"action\":\"office_action\",\"app\":\"excel\",\"op\":\"undo\"} (params.count for several steps; op redo reverses an undo). It clicks Excel's own Edit > Undo, so the history stays in Excel. Never use clear_all to undo.")
             } else if inExcel {
-                lines.append("To remove a table or clear the active Excel sheet (contents, formatting, borders, merges, and tables), return {\"action\":\"office_action\",\"app\":\"excel\",\"op\":\"clear_all\"} directly instead of clicking cells or pressing Command+A.")
+                lines.append("To remove a table or clear the active Excel sheet (contents, formatting, borders, merges, tables, and charts), return {\"action\":\"office_action\",\"app\":\"excel\",\"op\":\"clear_all\"} directly instead of clicking cells or pressing Command+A.")
             } else {
                 lines.append("To undo or clear typed text/selection, prefer {\"action\":\"hotkey\",\"keys\":[\"command\",\"z\"]} or batch {\"steps\":[{\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]},{\"action\":\"key\",\"key\":\"backspace\"},{\"action\":\"done\",\"summary\":\"Cleared.\"}]} (use {\"action\":\"office_action\",\"app\":\"excel\",\"op\":\"clear_all\"} in Excel; never key:command).")
             }

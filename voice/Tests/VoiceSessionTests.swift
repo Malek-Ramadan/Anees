@@ -4310,6 +4310,16 @@ extension VoiceSessionTests {
         XCTAssertTrue(ExcelUIActions.isRangeRef("A1:D7"))
         XCTAssertFalse(ExcelUIActions.isRangeRef("Table1"))
 
+        // A whole-sheet clear (generic word or the sheet's own name) also deletes charts; a range clear does not.
+        XCTAssertTrue(ExcelUIActions.isWholeSheetTarget("", sheet: "Sales"))
+        XCTAssertTrue(ExcelUIActions.isWholeSheetTarget("sales", sheet: "Sales"))
+        XCTAssertFalse(ExcelUIActions.isWholeSheetTarget("B2:D9", sheet: "Sales"))
+        XCTAssertFalse(ExcelUIActions.isWholeSheetTarget("Sales", sheet: nil))
+        XCTAssertTrue(ExcelUIActions.clearRemovesCharts(op: "clear_all", wholeSheet: true))
+        XCTAssertFalse(ExcelUIActions.clearRemovesCharts(op: "clear_all", wholeSheet: false))
+        XCTAssertTrue(ExcelUIActions.clearRemovesCharts(op: "clear_sheet", wholeSheet: false))
+        XCTAssertFalse(ExcelUIActions.clearRemovesCharts(op: "clear_contents", wholeSheet: true))
+
         // Pasted text keeps quotes and formulas, and never splits a value across cells.
         XCTAssertEqual(ExcelUIActions.tabSeparated([["Name", "Note"], [#"Mona "M""#, "a\tb\nc"], ["=B2-C2", ""]]),
                        "Name\tNote\n\"Mona \"\"M\"\"\"\ta b c\n=B2-C2\t")

@@ -64,7 +64,7 @@ Supported operations include clearing Excel tables, formatting, merges and `List
 
 ## Work in Excel with the visible pointer
 
-Anees edits Excel the way a person does. The pointer glides to the Name Box, menu bar, sheet tabs and dialog fields, then clicks and types. Values arrive through Edit → Paste, and the clipboard is restored afterwards. Clearing uses Edit → Clear, formatting uses the Format Cells dialog, and sorting, find & replace, rows, columns, sheets, tables and charts use Excel’s own menus. Each change therefore joins Excel’s Undo history. Reading the workbook still uses Automation, which leaves that history untouched. Exporting to PDF is still scripted.
+Anees edits Excel the way a person does. The pointer glides to the Name Box, menu bar, sheet tabs and dialog fields, then clicks and types. Values arrive through Edit → Paste, and the clipboard is restored afterwards. Clearing uses Edit → Clear. Clearing the whole active sheet also deletes its charts, because Edit → Clear leaves them behind. A clear limited to a range keeps the charts. Formatting uses the Format Cells dialog, and sorting, find & replace, rows, columns, sheets, tables and charts use Excel’s own menus. Each change therefore joins Excel’s Undo history. Reading the workbook still uses Automation, which leaves that history untouched. Exporting to PDF is still scripted.
 
 Allow Accessibility for Anees and keep Excel in front while it works. Moving Excel to the background, secure text entry or **Stop** ends the action before the next click. Anees uses English menu titles and refuses to start while an Excel dialog is open. Colours map to the nearest standard swatch, and new charts have no title. Excel can’t undo a deleted sheet.
 
