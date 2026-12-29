@@ -106,10 +106,18 @@ final class ExcelUIDriver {
             }
             try await Task.sleep(for: .milliseconds(400))
         }
-        if let blocking = modalTitle() {
-            throw ExcelUIError("Excel is showing “\(blocking)”. Close it, then ask again.")
-        }
+        try await clearBlockers()
         try await finishCellEditing()
+    }
+
+    /// Closes open menus, pop-ups and dialogs in Excel without confirming anything, and fails only
+    /// if one is still open afterwards.
+    func clearBlockers() async throws {
+        try ensureFront()
+        await ScreenBlockers.clearAll(pid: pid)
+        if let blocking = modalTitle() {
+            throw ExcelUIError("Excel is showing “\(blocking)”, and Anees couldn’t close it safely. Close it, then ask again.")
+        }
     }
 
     static func attach(display: CGDirectDisplayID, overlay: DesktopOverlay, speed: CopilotActionSpeed,
@@ -133,12 +141,12 @@ final class ExcelUIDriver {
             try await Task.sleep(for: .milliseconds(50))
         }
         try driver.ensureFront()
+        // A menu left open blocks Excel’s clicks and its Automation reads, and a leftover notice
+        // swallows clicks: clear them as a person would before starting.
+        try await driver.clearBlockers()
         if requireWorkbook {
             guard driver.documentWindow() != nil else {
                 throw ExcelUIError("Open a workbook in Microsoft Excel first.")
-            }
-            if let blocking = driver.modalTitle() {
-                throw ExcelUIError("Excel is showing “\(blocking)”. Close it, then ask again.")
             }
             try await driver.finishCellEditing()
         }
@@ -486,6 +494,17 @@ final class ExcelUIDriver {
             return nil
         }
         return item
+    }
+
+    /// Opens a dialog from the menu bar. If it doesn’t appear (a click landed while a menu was
+    /// fading, or something else was open), clears what is in the way and tries once more.
+    func openDialog(_ steps: [ExcelMenuStep], titled name: String, label: String) async throws -> AXUIElement? {
+        for attempt in 0..<2 {
+            if attempt > 0 { try await clearBlockers() }
+            try await chooseMenu(steps, label: label)
+            if let dialog = try await waitFor(2.5, { self.window(titled: name) }) { return dialog }
+        }
+        return nil
     }
 
     /// Excel ignores the next click while a menu is still fading out, so wait until it has gone.
@@ -1076,8 +1095,8 @@ enum ExcelUIActions {
             if let from = params["sheet"] ?? (target.isEmpty ? nil : target), let match = matchSheet(from, in: sheets), match != state.sheet {
                 try await activateSheet(match, ui: ui)
             }
-            try await ui.chooseMenu([.named("Edit", "تحرير"), .named("Sheet"), .named("Move or Copy Sheet")], label: "Copy sheet")
-            guard let dlg = try await ui.waitFor(2.0, { ui.window(titled: "Move or Copy") }) else {
+            guard let dlg = try await ui.openDialog([.named("Edit", "تحرير"), .named("Sheet"), .named("Move or Copy Sheet")],
+                                                    titled: "Move or Copy", label: "Copy sheet") else {
                 return .failure("Excel’s Move or Copy dialog didn’t open.")
             }
             if let end = ExcelUIDriver.descendant(of: dlg, maxDepth: 8, where: {
@@ -1144,8 +1163,7 @@ enum ExcelUIActions {
         var changes: [String] = []
 
         try await ui.goTo(range, label: "Select \(range)")
-        try await ui.chooseMenu([.named("Format"), .named("Cells")], label: "Format Cells")
-        guard let dialog = try await ui.waitFor(2.5, { ui.window(titled: "Format Cells") }) else {
+        guard let dialog = try await ui.openDialog([.named("Format"), .named("Cells")], titled: "Format Cells", label: "Format Cells") else {
             return .failure("Excel’s Format Cells dialog didn’t open.")
         }
 
@@ -1321,8 +1339,7 @@ enum ExcelUIActions {
         }
 
         try await ui.goTo(range, label: "Select \(range)")
-        try await ui.chooseMenu([.named("Data"), .named("Sort")], label: "Sort")
-        guard let dlg = try await ui.waitFor(2.5, { ui.window(titled: "Sort") }) else {
+        guard let dlg = try await ui.openDialog([.named("Data"), .named("Sort")], titled: "Sort", label: "Sort") else {
             return .failure("Excel’s Sort dialog didn’t open.")
         }
         if let header = checkbox("My list has headers", in: dlg) {
@@ -1580,17 +1597,26 @@ enum ExcelUIActions {
 
     // MARK: - Reads (never write)
 
+    /// Whether the last failed read was refused by macOS Automation permission, not a busy Excel.
+    private static var lastReadDenied = false
+
     static func readState(_ request: [String: Any] = [:]) async -> ExcelSheetState? {
         let res = await MacOfficeBridge.runJXA(script: readScript, payload: request, timeoutSeconds: 5)
+        lastReadDenied = res.tccDenied
         guard res.ok, let json = res.data["json"], let data = json.data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode(ExcelSheetState.self, from: data)
     }
 
     private static func requireState(_ request: [String: Any] = [:]) async throws -> ExcelSheetState {
-        guard let state = await readState(request) else {
-            throw ExcelUIError("Anees couldn’t read the workbook. Allow Anees to control Microsoft Excel in System Settings → Privacy & Security → Automation.")
+        if let state = await readState(request) { return state }
+        // Excel stops answering Automation while a menu is open or a dialog is up: clear it, read again.
+        if !lastReadDenied, let excel = NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Excel").first {
+            let cleared = await ScreenBlockers.clearAll(pid: excel.processIdentifier)
+            if !cleared.isEmpty, let state = await readState(request) { return state }
         }
-        return state
+        throw ExcelUIError(lastReadDenied
+            ? "Anees couldn’t read the workbook. Allow Anees to control Microsoft Excel in System Settings → Privacy & Security → Automation."
+            : "Excel didn’t answer when Anees read the workbook. Check that no Excel dialog is waiting, then ask again.")
     }
 
     private static func resolveRange(_ target: String, state: ExcelSheetState) throws -> String {
@@ -1639,7 +1665,14 @@ enum ExcelUIActions {
     }
 
     nonisolated static func isGenericTarget(_ t: String) -> Bool {
-        ["", "all", "used", "sheet", "table", "tables", "workbook", "current", "everything", "data"].contains(t.trimmingCharacters(in: .whitespaces).lowercased())
+        // Models also write “active_sheet”, “the current sheet”, “whole workbook” and the like.
+        var key = t.trimmingCharacters(in: .whitespaces).lowercased()
+            .replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " ")
+        for prefix in ["the ", "this ", "active ", "current ", "whole ", "entire ", "all "] where key.hasPrefix(prefix) {
+            key = String(key.dropFirst(prefix.count))
+        }
+        return ["", "all", "used", "used range", "sheet", "worksheet", "table", "tables", "workbook", "current",
+                "everything", "data", "active", "page", "screen", "contents"].contains(key)
     }
 
     nonisolated static func isCellRef(_ s: String) -> Bool {

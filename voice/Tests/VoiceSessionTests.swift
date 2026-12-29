@@ -1110,6 +1110,25 @@ extension VoiceSessionTests {
         monitor.handleKeyDown(keyCode: 53, timestamp: now + 1.3, isLocal: false)
         XCTAssertTrue(killed)
         monitor.stop()
+
+        // Escapes Anees posts itself (closing a menu in the way) never trigger the emergency stop,
+        // but the person's own Esc×2 still does right after them.
+        killed = false
+        monitor.start(onKillSwitch: { killed = true }, onUserTakeover: { _ in })
+        monitor.watchUserInput = true
+        monitor.handleKeyDown(keyCode: 53, timestamp: now + 3.0, isLocal: false, synthetic: true)
+        monitor.handleKeyDown(keyCode: 53, timestamp: now + 3.1, isLocal: false, synthetic: true)
+        monitor.handleKeyDown(keyCode: 53, timestamp: now + 3.2, isLocal: false, synthetic: true)
+        XCTAssertFalse(killed)
+        monitor.markSyntheticKeyboard(graceSeconds: 0.25)
+        let later = ProcessInfo.processInfo.systemUptime
+        monitor.handleKeyDown(keyCode: 53, timestamp: later + 0.05, isLocal: false)
+        monitor.handleKeyDown(keyCode: 53, timestamp: later + 0.1, isLocal: false)
+        XCTAssertFalse(killed)
+        monitor.handleKeyDown(keyCode: 53, timestamp: later + 1.0, isLocal: false)
+        monitor.handleKeyDown(keyCode: 53, timestamp: later + 1.2, isLocal: false)
+        XCTAssertTrue(killed)
+        monitor.stop()
     }
 
     func testSafetyInterceptorOverridesAutoRunForHighImpactActions() async throws {
@@ -4315,10 +4334,42 @@ extension VoiceSessionTests {
         XCTAssertTrue(ExcelUIActions.isWholeSheetTarget("sales", sheet: "Sales"))
         XCTAssertFalse(ExcelUIActions.isWholeSheetTarget("B2:D9", sheet: "Sales"))
         XCTAssertFalse(ExcelUIActions.isWholeSheetTarget("Sales", sheet: nil))
+        XCTAssertTrue(ExcelUIActions.isWholeSheetTarget("active_sheet", sheet: "Sales"))
+        XCTAssertTrue(ExcelUIActions.isWholeSheetTarget("the current sheet", sheet: nil))
+        XCTAssertTrue(ExcelUIActions.isWholeSheetTarget("whole workbook", sheet: nil))
+        XCTAssertFalse(ExcelUIActions.isGenericTarget("Table1"))
+        // Every app-facing step closes open menus first; overlays and waits touch nothing.
+        XCTAssertTrue(AgentExecutor.clearsMenusBeforeRunning(.officeAction(app: "excel", op: "create_table", target: nil, params: [:])))
+        XCTAssertTrue(AgentExecutor.clearsMenusBeforeRunning(.openApp(name: "Notes")))
+        XCTAssertFalse(AgentExecutor.clearsMenusBeforeRunning(.wait(ms: 500)))
+        XCTAssertFalse(AgentExecutor.clearsMenusBeforeRunning(.key(name: "down")))
         XCTAssertTrue(ExcelUIActions.clearRemovesCharts(op: "clear_all", wholeSheet: true))
         XCTAssertFalse(ExcelUIActions.clearRemovesCharts(op: "clear_all", wholeSheet: false))
         XCTAssertTrue(ExcelUIActions.clearRemovesCharts(op: "clear_sheet", wholeSheet: false))
         XCTAssertFalse(ExcelUIActions.clearRemovesCharts(op: "clear_contents", wholeSheet: true))
+
+        // Clearing what is in the way never confirms anything.
+        XCTAssertEqual(ScreenBlockerPolicy.dismissButton(["OK"]), "OK")
+        XCTAssertEqual(ScreenBlockerPolicy.dismissButton(["Delete", "Cancel"]), "Cancel")
+        XCTAssertEqual(ScreenBlockerPolicy.dismissButton(["Don’t Save", "Cancel", "Save"]), "Cancel")
+        XCTAssertNil(ScreenBlockerPolicy.dismissButton(["Replace", "Keep Both"]))
+        XCTAssertNil(ScreenBlockerPolicy.dismissButton(["Delete"]))
+        XCTAssertNil(ScreenBlockerPolicy.dismissButton(["Continue"]))
+        // A click inside an open menu, or on the menu bar, is deliberate; one elsewhere is swallowed.
+        let editMenu = ScreenBlocker(kind: .menu, title: "Edit menu", frame: CGRect(x: 100, y: 25, width: 220, height: 400), buttons: [])
+        let menuBar = CGRect(x: 0, y: 0, width: 1600, height: 24)
+        XCTAssertFalse(ScreenBlockerPolicy.covers(editMenu, point: CGPoint(x: 150, y: 200), menuBar: menuBar))
+        XCTAssertFalse(ScreenBlockerPolicy.covers(editMenu, point: CGPoint(x: 40, y: 10), menuBar: menuBar))
+        XCTAssertTrue(ScreenBlockerPolicy.covers(editMenu, point: CGPoint(x: 600, y: 500), menuBar: menuBar))
+        XCTAssertEqual(ScreenBlockerPolicy.note([editMenu]), "closed the Edit menu")
+        XCTAssertTrue(AgentExecutor.retriesAfterClearingBlockers(.click(x: 1, y: 1, button: .left, clicks: 2)))
+        XCTAssertTrue(AgentExecutor.retriesAfterClearingBlockers(.officeAction(app: "excel", op: "format_range", target: "A1:D1", params: [:])))
+        XCTAssertFalse(AgentExecutor.retriesAfterClearingBlockers(.type(text: "hello", submit: false)))
+        XCTAssertTrue(AgentPromptBuilder.needsRecoveryHint("Step 2: Click at (138, 240) failed (Couldn’t click) — use a different action"))
+        XCTAssertTrue(AgentPromptBuilder.needsRecoveryHint("Step 3: Click produced no visible screen change — you may have clicked empty space"))
+        XCTAssertFalse(AgentPromptBuilder.needsRecoveryHint("Step 1: Opened Microsoft Excel."))
+        XCTAssertTrue(AgentStep.parseFailureHint(#"{"action": "office_action", "app": "excel", "op": "create_table", "target": "S"#)
+            .contains("cut off"))
 
         // Pasted text keeps quotes and formulas, and never splits a value across cells.
         XCTAssertEqual(ExcelUIActions.tabSeparated([["Name", "Note"], [#"Mona "M""#, "a\tb\nc"], ["=B2-C2", ""]]),

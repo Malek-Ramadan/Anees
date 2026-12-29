@@ -2010,7 +2010,17 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         clickBucket = nil
                         dragBucket = nil
                     }
-                    let consecutiveRepeats = recentActionKeys.reversed().prefix(while: { $0 == actionKey }).count
+                    // A repeated click is fair when a menu or dialog swallowed the last one: clear it and
+                    // let the click through instead of treating it as a loop.
+                    let coveredRetry = await Self.clearBlockersCoveringClick(step.action,
+                        display: evidence?.frame.display ?? desk.newest?.display ?? CGMainDisplayID())
+                    if !coveredRetry.isEmpty {
+                        VoiceTelemetry.shared.record(stage: "recovery.blocker", status: "ok", turnId: metrics.turnId, step: stepNum,
+                                                     meta: ["cleared": coveredRetry, "reason": "covered_click"])
+                        history.append("Step \(stepNum): Anees \(coveredRetry) that covered the target, then clicked again.")
+                    }
+                    let consecutiveRepeats = coveredRetry.isEmpty
+                        ? recentActionKeys.reversed().prefix(while: { $0 == actionKey }).count : 0
                     let repeatLimit: Int
                     if case .click = step.action { repeatLimit = 1 }
                     else if case .wait = step.action { repeatLimit = 1 }
@@ -2055,7 +2065,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     }
                     // Detect period-2/3+ repeating cycles where the exact same click or drag keeps
                     // recurring separated by intermediate steps (e.g. Drag -> Click tool -> Drag).
-                    if let bucket = clickBucket {
+                    if let bucket = clickBucket, coveredRetry.isEmpty {
                         let priorHitsInWindow = recentClickBuckets.suffix(9).filter { $0 == bucket }.count
                         if priorHitsInWindow >= 2 {
                             plannedQueue.removeAll()
@@ -2161,7 +2171,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         continue
                     }
                     // Detect ping-pong A -> B -> A click oscillations (e.g. clicking back and forth between two fields).
-                    if case .click = step.action, recentActionKeys.count >= 2,
+                    if case .click = step.action, coveredRetry.isEmpty, recentActionKeys.count >= 2,
                        recentActionKeys[recentActionKeys.count - 2] == actionKey {
                         oscillationCount += 1
                         lastStepWasLoopGuardBlock = true
@@ -2290,7 +2300,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         if executionErrorCount >= 2 || stepNum >= maxSteps {
                             throw error
                         }
-                        history.append("Step \(stepNum): \(step.action.title) failed (\(error.localizedDescription)) — use a different action (e.g. minimize/hotkey) or an interior point.")
+                        history.append("Step \(stepNum): \(step.action.title) failed (\(error.localizedDescription))\(Self.blockerContext()) — use a different action (e.g. minimize/hotkey) or an interior point.")
                         self.pausedHistory = history
                         continue
                     }
@@ -2451,7 +2461,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                 VoiceTelemetry.shared.record(stage: "loop_guard.triggered", status: "blocked",
                                                              turnId: metrics.turnId, step: stepNum,
                                                              meta: ["reason": "click_no_screen_change", "x": "\(cx)", "y": "\(cy)"])
-                                history.append("Step \(stepNum): \(step.action.title) produced no visible screen change — you may have clicked empty space. Use exact coordinates from the UI list.")
+                                history.append("Step \(stepNum): \(step.action.title) produced no visible screen change — you may have clicked empty space\(Self.blockerContext()). Use exact coordinates from the UI list.")
                                 self.pausedHistory = history
                             }
                         }
@@ -2588,6 +2598,36 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                 self.finishOutcome(.failed(error.localizedDescription), turn: turn)
             }
         }
+    }
+
+    /// Clears a menu or dialog that would swallow `action`'s click, returning what was closed
+    /// (empty when nothing was in the way).
+    static func clearBlockersCoveringClick(_ action: AgentAction, display: CGDirectDisplayID) async -> String {
+        #if os(macOS)
+        guard case .click(let x, let y, _, _) = action else { return "" }
+        let b = CGDisplayBounds(display)
+        let point = CGPoint(x: b.minX + b.width * CGFloat(x) / 1000, y: b.minY + b.height * CGFloat(y) / 1000)
+        return ScreenBlockerPolicy.note(await ScreenBlockers.clearCovering(point: point))
+        #else
+        return ""
+        #endif
+    }
+
+    /// What is still open over the front window (a menu or dialog Anees couldn’t close), so the
+    /// model can see why its step failed and deal with it first.
+    static func blockerContext() -> String {
+        #if os(macOS)
+        guard let pid = ScreenBlockers.frontPid() else { return "" }
+        let open = ScreenBlockers.detect(pid: pid)
+        guard !open.isEmpty else { return "" }
+        let list = open.prefix(3).map { b -> String in
+            let buttons = b.buttons.isEmpty ? "" : " (buttons: \(b.buttons.prefix(4).joined(separator: ", ")))"
+            return "\(b.spoken)\(buttons)"
+        }
+        return "; still open on screen: " + list.joined(separator: ", ") + ". Close or answer it before retrying"
+        #else
+        return ""
+        #endif
     }
 
     private func recordAgentContext(goal: String, outcome: String) {

@@ -824,15 +824,17 @@ final class GlobalSafetyMonitor {
         globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let keyCode = event.keyCode
             let now = ProcessInfo.processInfo.systemUptime
+            let synthetic = Self.postedByAnees(event)
             Task { @MainActor [weak self] in
-                self?.handleKeyDown(keyCode: keyCode, timestamp: now, isLocal: false)
+                self?.handleKeyDown(keyCode: keyCode, timestamp: now, isLocal: false, synthetic: synthetic)
             }
         }
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let keyCode = event.keyCode
             let now = ProcessInfo.processInfo.systemUptime
+            let synthetic = Self.postedByAnees(event)
             Task { @MainActor [weak self] in
-                self?.handleKeyDown(keyCode: keyCode, timestamp: now, isLocal: true)
+                self?.handleKeyDown(keyCode: keyCode, timestamp: now, isLocal: true, synthetic: synthetic)
             }
             return event
         }
@@ -840,8 +842,9 @@ final class GlobalSafetyMonitor {
             let type = event.type
             let quartzLoc = CGEvent(source: nil)?.location
             let now = ProcessInfo.processInfo.systemUptime
+            let synthetic = Self.postedByAnees(event)
             Task { @MainActor [weak self] in
-                self?.handleMouseEvent(type: type, quartzLocation: quartzLoc, timestamp: now)
+                self?.handleMouseEvent(type: type, quartzLocation: quartzLoc, timestamp: now, synthetic: synthetic)
             }
         }
     }
@@ -860,9 +863,19 @@ final class GlobalSafetyMonitor {
         onUserTakeover = nil
     }
 
-    /// Exposed for unit testing.
-    func handleKeyDown(keyCode: UInt16, timestamp: TimeInterval, isLocal: Bool) {
+    /// Whether macOS records this process as the event's sender, which is true of every key and
+    /// click Anees posts and never of the person's own input.
+    nonisolated static func postedByAnees(_ event: NSEvent) -> Bool {
+        guard let cg = event.cgEvent else { return false }
+        return cg.getIntegerValueField(.eventSourceUnixProcessID) == Int64(ProcessInfo.processInfo.processIdentifier)
+    }
+
+    /// Exposed for unit testing. Anees’s own keys, such as the Escape it uses to close a menu that
+    /// is in the way, never count toward the Esc×2 emergency stop or as the person taking over.
+    func handleKeyDown(keyCode: UInt16, timestamp: TimeInterval, isLocal: Bool, synthetic: Bool = false) {
+        if synthetic { return }
         if keyCode == UInt16(kVK_Escape) {
+            if timestamp <= syntheticKeyDeadline { return }
             if escapeDetector.recordEscape(at: timestamp) {
                 watchUserInput = false
                 onKillSwitch?()
@@ -876,8 +889,8 @@ final class GlobalSafetyMonitor {
     }
 
     /// Exposed for unit testing.
-    func handleMouseEvent(type: NSEvent.EventType, quartzLocation: CGPoint?, timestamp: TimeInterval) {
-        guard watchUserInput else { return }
+    func handleMouseEvent(type: NSEvent.EventType, quartzLocation: CGPoint?, timestamp: TimeInterval, synthetic: Bool = false) {
+        guard watchUserInput, !synthetic else { return }
         if type == .leftMouseDown || type == .rightMouseDown {
             if timestamp <= syntheticMouseDeadline { return }
             watchUserInput = false

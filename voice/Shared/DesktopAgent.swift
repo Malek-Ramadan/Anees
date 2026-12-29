@@ -1891,6 +1891,9 @@ struct AgentStep: Equatable {
             (lower.contains("\"from_x\"") || lower.contains("\"to_x\"") || lower.contains("\"x1\"") || lower.contains("\"y1\"") || lower.contains("\"stroke\"") || lower.contains("\"fill\"") || lower.contains("\"line_")) {
             return "draw_box/draw_circle/draw_arrow are screen overlay annotations, NOT canvas drawing tools. To draw shapes on a paint canvas, use {\"action\":\"canvas_shapes\",\"shapes\":[{\"kind\":\"pyramid\",\"x\":80,\"y\":180,\"width\":220,\"height\":320}]} or {\"action\":\"drag\",\"from_x\":400,\"from_y\":300,\"to_x\":450,\"to_y\":400}."
         }
+        if lower.contains("office_action") && !raw.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("}") {
+            return "your office_action reply was cut off before it closed. Keep it short: no long rows (use params.sample:true for random values), and a short target (a range like A1:D7, or leave it out). For a new empty workbook use op new_workbook."
+        }
         if lower.contains("\"drag\"") {
             return "drag needs integer 0-1000 coordinates from_x, from_y, to_x, to_y (or use hotkey/key)."
         }
@@ -5218,6 +5221,14 @@ enum AgentPromptBuilder {
         return ["اقسم الشاشة", "قسم الشاشة", "رتب النوافذ", "رجع النوافذ", "بدل النافذة"].contains { goal.contains($0) }
     }
 
+    /// Shown after a step failed or changed nothing, so the model checks the screen before retrying.
+    static let recoveryHint = "Recover: the last step did not work. Look at the screen first. If a menu, pop-up or dialog is open over your target, close it with {\"action\":\"key\",\"key\":\"escape\"} or its Cancel/OK button, then retry. If the wrong window or app is in front, switch to the right one first."
+
+    static func needsRecoveryHint(_ lastHistory: String) -> Bool {
+        let lower = lastHistory.lowercased()
+        return lower.contains(" failed (") || lower.contains("no visible screen change") || lower.contains("still open on screen")
+    }
+
     static func prompt(goal: String, frontApp: String, visibleApp: String? = nil, openApps: [String] = [],
                        recentContext: [String] = [], customInstructions: String = "",
                        step: Int, maxSteps: Int, history: [String],
@@ -5253,6 +5264,9 @@ enum AgentPromptBuilder {
         if !history.isEmpty {
             let historyWindow = inPaintApp ? 6 : 3
             lines.append("Done:\n" + history.suffix(historyWindow).joined(separator: "\n"))
+            if let last = history.last, needsRecoveryHint(last) {
+                lines.append(recoveryHint)
+            }
         }
         let noRealStepYet = !history.contains(where: { !$0.contains("invalid reply") })
         if isSpreadsheetGoal(goal, frontApp: frontApp, visibleApp: visibleApp) && noRealStepYet {
@@ -5406,8 +5420,43 @@ enum AgentExecutor {
                         speed: CopilotActionSpeed) async throws -> String {
         try Task.checkCancellation()
         let span = VoiceTelemetry.shared.begin("action.execute")
+        recoveryNotes = []
+        if clearsMenusBeforeRunning(action) {
+            // Menus and pop-ups are always transient: one left open (in the front app or the
+            // system menu bar) would swallow this step or stall the app’s scripting.
+            let cleared = await ScreenBlockers.clearCovering(point: nil)
+            if !cleared.isEmpty { recoveryNotes.append(ScreenBlockerPolicy.note(cleared)) }
+        }
         do {
-            let result = try await executeInner(action, display: display, overlay: overlay, speed: speed)
+            var result: String
+            do {
+                result = try await executeInner(action, display: display, overlay: overlay, speed: speed)
+            } catch where !(error is CancellationError) && retriesAfterClearingBlockers(action) {
+                // Something on screen may have swallowed the step: look, clear it, and try once more.
+                // A failed click only clears what covers its own point, so a dialog the agent is
+                // working in stays open; any other step clears everything in the front app.
+                let cleared: [ScreenBlocker]
+                switch action {
+                case .click(let x, let y, _, _), .scroll(let x, let y, _):
+                    let b = CGDisplayBounds(display)
+                    cleared = await ScreenBlockers.clearCovering(point: CGPoint(x: b.minX + b.width * CGFloat(x) / 1000,
+                                                                                y: b.minY + b.height * CGFloat(y) / 1000))
+                default:
+                    cleared = await ScreenBlockers.clearAll()
+                }
+                guard !cleared.isEmpty else { throw error }
+                recoveryNotes.append(ScreenBlockerPolicy.note(cleared))
+                VoiceTelemetry.shared.record(stage: "recovery.retry", status: "ok", meta: [
+                    "kind": action.kindName,
+                    "cleared": ScreenBlockerPolicy.note(cleared),
+                    "error": error.localizedDescription
+                ])
+                result = try await executeInner(action, display: display, overlay: overlay, speed: speed)
+            }
+            if !recoveryNotes.isEmpty {
+                let note = recoveryNotes.joined(separator: "; ")
+                result += " (First \(note), which was in the way.)"
+            }
             VoiceTelemetry.shared.end(span, status: "ok", meta: [
                 "kind": action.kindName,
                 "speed": speed.rawValue
@@ -5421,6 +5470,56 @@ enum AgentExecutor {
             ])
             throw error
         }
+    }
+
+    /// What Anees cleared out of the way during the current step, for its result text.
+    private static var recoveryNotes: [String] = []
+
+    /// Steps that run with open menus and pop-ups closed first. Pointer and keyboard steps are left
+    /// out because `postInput` checks them against their own target (a click inside an open menu
+    /// is deliberate), as are overlay drawings, waits and questions, which touch no app.
+    nonisolated static func clearsMenusBeforeRunning(_ action: AgentAction) -> Bool {
+        switch action {
+        case .click, .move, .drag, .scroll, .type, .key, .hotkey, .wait, .annotate, .drawCircle, .drawBox,
+             .drawArrow, .drawSpotlight, .showText, .clearOverlay, .setOverlayStyle, .askUser, .done, .systemQuery:
+            return false
+        default:
+            return true
+        }
+    }
+
+    /// Steps that can safely run again after a menu or dialog swallowed them. Typing and drawing
+    /// are left out, because a partial first attempt could repeat text or strokes.
+    nonisolated static func retriesAfterClearingBlockers(_ action: AgentAction) -> Bool {
+        switch action {
+        case .click, .scroll, .hotkey, .officeAction, .officeQuery, .clearSpreadsheet, .selectTool,
+             .windowAction, .systemQuery:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Before pointer or shortcut input, closes a menu or dialog that would swallow it: a click
+    /// outside an open menu only closes the menu, and a click outside a dialog does nothing.
+    private static func clearBlockersBeforeInput(_ action: AgentAction, area: DesktopArea) async {
+        let point: CGPoint?
+        switch action {
+        case .click(let x, let y, _, _), .scroll(let x, let y, _):
+            guard let p = try? area.point(x: x, y: y) else { return }
+            point = p
+        case .drag(let fx, let fy, _, _):
+            guard let p = try? area.point(x: fx, y: fy) else { return }
+            point = p
+        case .hotkey(let modifiers, _) where !modifiers.isEmpty:
+            point = nil
+        case .type:
+            point = nil
+        default:
+            return
+        }
+        let cleared = await ScreenBlockers.clearCovering(point: point)
+        if !cleared.isEmpty { recoveryNotes.append(ScreenBlockerPolicy.note(cleared)) }
     }
 
     private static func executeInner(_ action: AgentAction, display: CGDirectDisplayID, overlay: DesktopOverlay,
@@ -7050,6 +7149,8 @@ enum AgentExecutor {
     private static func postInput(_ action: AgentAction, display: CGDirectDisplayID, overlay: DesktopOverlay,
                                   speed: CopilotActionSpeed) async throws -> String? {
         try await ensureTargetForeground(display: display, action: action)
+        let (_, preflightArea) = try validateForeground(display: display)
+        await clearBlockersBeforeInput(action, area: preflightArea)
         let (_, area) = try validateForeground(display: display)
         let frontAppName = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
         let inPaintApp = AgentPromptBuilder.isPaintOrCanvasApp(frontAppName)
