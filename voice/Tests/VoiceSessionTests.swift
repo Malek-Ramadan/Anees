@@ -3622,6 +3622,27 @@ extension VoiceSessionTests {
         XCTAssertFalse(try XCTUnwrap(info["NSBluetoothAlwaysUsageDescription"] as? String).isEmpty)
     }
 
+    func testTelemetryRestoresCommandsAfterACrash() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("anees-restore-\(UUID().uuidString)")
+        let file = folder.appendingPathComponent("voice-pipeline.jsonl")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let crashed = VoiceTelemetry(logFileURL: file, fileLoggingEnabled: true)
+        crashed.beginCommand(turnId: "first", command: "ارسم ولد", source: "speech", model: "qwen.q4", mode: "Hybrid")
+        crashed.recordStepSummary(turnId: "first", step: 1, action: "Draw", thought: "", result: "Drew it", status: "ok", durationMs: 5)
+        crashed.record(stage: "turn.summary", durationMs: 9, turnId: "first", meta: ["outcome": "Verified", "route": "agent_loop"])
+        crashed.beginCommand(turnId: "second", command: "امسح", source: "speech", model: "qwen.q4", mode: "Hybrid")
+        crashed.flushFile()
+
+        let relaunched = VoiceTelemetry(logFileURL: file, fileLoggingEnabled: true)
+        relaunched.beginCommand(turnId: "third", command: "new", source: "typed", model: "qwen.q4", mode: "Hybrid")
+        await relaunched.restorePreviousSession()
+        await relaunched.restorePreviousSession()
+        XCTAssertEqual(relaunched.commandHistory.map(\.id), ["first", "second", "third"])
+        XCTAssertEqual(relaunched.commandHistory.map(\.outcome), ["Verified", "Interrupted", "Running…"])
+        XCTAssertEqual(relaunched.commandHistory[0].steps.map(\.result), ["Drew it"])
+        XCTAssertEqual(relaunched.recentEvents.count, 5)
+    }
+
     func testPaintDrawingKeepsProportionsAndAvoidsExistingInk() throws {
         // A car as the local model writes it: fenced, with stroke-width beside width, and cut off.
         let reply = """

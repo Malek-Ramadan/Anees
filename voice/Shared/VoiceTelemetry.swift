@@ -260,6 +260,8 @@ public final class VoiceTelemetry: ObservableObject {
     @Published public private(set) var stageStats: [VoiceStageStats] = []
     @Published public private(set) var commandHistory: [VoiceCommandLog] = []
 
+    private var restoredPrevious = false
+
     public init(logFileURL: URL? = nil, fileLoggingEnabled: Bool? = nil) {
         let url = logFileURL ?? Self.defaultLogFileURL
         self.logFileURL = url
@@ -326,6 +328,67 @@ public final class VoiceTelemetry: ObservableObject {
         writer.flushSync()
     }
 
+    /// Shows commands from before this launch, so the inspector is not empty after a crash or restart.
+    public func restorePreviousSession() async {
+        guard fileLoggingEnabled, !restoredPrevious else { return }
+        restoredPrevious = true
+        let url = logFileURL, writer = writer
+        let saved = await Task.detached(priority: .userInitiated) {
+            writer.flushSync()
+            return Self.readTail(of: url)
+        }.value
+        let liveEvents = Set(recentEvents.map(\.id)), liveCommands = Set(commandHistory.map(\.id))
+        recentEvents = Array((saved.filter { !liveEvents.contains($0.id) } + recentEvents).suffix(maxRingCount))
+        commandHistory = Array((Self.commands(from: saved).filter { !liveCommands.contains($0.id) } + commandHistory).suffix(40))
+    }
+
+    /// The last 1 MiB of the log. A partial first line and any damaged line are skipped.
+    private nonisolated static func readTail(of url: URL) -> [VoiceMetricEvent] {
+        guard let file = try? FileHandle(forReadingFrom: url) else { return [] }
+        defer { try? file.close() }
+        guard let size = try? file.seekToEnd() else { return [] }
+        try? file.seek(toOffset: size > 1 << 20 ? size - 1 << 20 : 0)
+        guard let data = try? file.readToEnd() else { return [] }
+        let decoder = JSONDecoder()
+        return data.split(separator: 0x0A).compactMap { try? decoder.decode(VoiceMetricEvent.self, from: Data($0)) }
+    }
+
+    private static func commands(from events: [VoiceMetricEvent]) -> [VoiceCommandLog] {
+        var result: [VoiceCommandLog] = []
+        for event in events {
+            guard let turn = event.turnId else { continue }
+            let meta = event.meta
+            if event.stage == "turn.start" {
+                // Without a turn.summary the app closed or crashed during this command.
+                result.append(VoiceCommandLog(id: turn, ts: event.ts, command: meta["command"] ?? "", source: meta["source"] ?? "",
+                                              route: "pending", model: meta["model"] ?? "", mode: meta["mode"] ?? "",
+                                              outcome: "Interrupted", totalMs: nil, steps: []))
+                continue
+            }
+            guard let index = result.lastIndex(where: { $0.id == turn }) else { continue }
+            switch event.stage {
+            case "route.dispatch":
+                result[index].route = meta["route"] ?? result[index].route
+            case "step.summary":
+                result[index].steps.append(VoiceStepLog(
+                    step: event.step ?? 0, action: meta["action"] ?? "", thought: meta["thought"] ?? "",
+                    result: meta["result"] ?? "", status: event.status, durationMs: event.durationMs ?? 0,
+                    breakdown: breakdown(meta)))
+            case "turn.summary":
+                result[index].route = meta["route"] ?? result[index].route
+                result[index].outcome = meta["outcome"] ?? event.status
+                result[index].totalMs = event.durationMs
+            default: break
+            }
+        }
+        return result
+    }
+
+    private static func breakdown(_ meta: [String: String]) -> String {
+        ["ax_ms", "ocr_ms", "vision_ms", "ttft_ms", "model_ms", "review_ms", "action_ms", "post_frame_ms"]
+            .compactMap { key in meta[key].map { "\(key)=\($0)" } }.joined(separator: " ")
+    }
+
     public func clear() {
         recentEvents.removeAll()
         samplesByStage.removeAll()
@@ -375,8 +438,6 @@ public final class VoiceTelemetry: ObservableObject {
         fullMeta["result"] = String(result.prefix(100))
         record(stage: "step.summary", durationMs: rounded, status: status, turnId: turnId, step: step, meta: fullMeta)
 
-        let breakdownKeys = ["ax_ms", "ocr_ms", "vision_ms", "ttft_ms", "model_ms", "review_ms", "action_ms", "post_frame_ms"]
-        let breakdown = breakdownKeys.compactMap { k in meta[k].map { "\(k)=\($0)" } }.joined(separator: " ")
         let stepLog = VoiceStepLog(
             step: step,
             action: String(action.prefix(100)),
@@ -384,7 +445,7 @@ public final class VoiceTelemetry: ObservableObject {
             result: String(result.prefix(100)),
             status: status,
             durationMs: rounded,
-            breakdown: breakdown
+            breakdown: Self.breakdown(meta)
         )
         if let idx = commandHistory.lastIndex(where: { $0.id == turnId }) {
             commandHistory[idx].steps.append(stepLog)
@@ -676,6 +737,7 @@ struct VoiceTelemetryInspectorView: View {
         }
         .padding(14)
         .frame(width: 460)
+        .task { await telemetry.restorePreviousSession() }
     }
 }
 #endif
