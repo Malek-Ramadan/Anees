@@ -2,7 +2,7 @@
 
 ## What you need on a Mac
 
-Anees targets Apple silicon and was developed on a 24 GB M4 Pro. The app declares macOS 15.0 as its minimum version and macOS permission descriptions (Microphone, Screen Capture, System Audio and Apple Events Automation for Office Co-Pilot) in `native/Info.plist`. The Metal engine checks for a GPU with a 32-thread SIMD width. Qwen4 can stream a subset of experts. Muse is dense and can use much of the file size in memory even in Hybrid. Keep them on a fast local disk and leave space for macOS swap.
+Anees targets Apple silicon and was developed on a 24 GB M4 Pro. The app declares macOS 15.0 as its minimum version and macOS permission descriptions (Microphone, Screen Capture, System Audio, Bluetooth and Apple Events Automation for Office Co-Pilot) in `native/Info.plist`. The Metal engine checks for a GPU with a 32-thread SIMD width. Qwen4 can stream a subset of experts. Muse is dense and can use much of the file size in memory even in Hybrid. Keep them on a fast local disk and leave space for macOS swap.
 
 Run commands from the project folder. For a rebuild, install Xcode with the macOS SDK, Python 3 and CMake. Keep the local `llama.cpp` source tree alongside `native`. Both Mac editions build the Muse Glimmer 1.5 runtime from it. Check the tools before downloading large files.
 

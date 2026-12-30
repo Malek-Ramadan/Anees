@@ -2,6 +2,7 @@
 import AppKit
 import Carbon.HIToolbox
 import CoreAudio
+import CoreBluetooth
 import CoreWLAN
 import Darwin
 import Foundation
@@ -217,6 +218,7 @@ enum MacSystemController {
             return "Couldn’t read Wi-Fi status."
 
         case "bluetooth":
+            guard try await requestBluetoothAccess() else { return bluetoothAccessNeeded }
             if let on = readBluetoothPowered() {
                 let connected = connectedBluetoothDeviceNames()
                 if !on { return "Bluetooth is turned off." }
@@ -767,12 +769,30 @@ enum MacSystemController {
         return "Turned Wi-Fi \(turnOn ? "on" : "off")."
     }
 
+    private static let bluetoothAccessNeeded =
+        "I need permission to check Bluetooth. Allow Anees in System Settings → Privacy & Security → Bluetooth."
+
+    /// Asks macOS for Bluetooth access when needed, without blocking the main thread. IOBluetooth
+    /// would block it until the person answers, and macOS ends an app that has no usage description.
+    private static func requestBluetoothAccess() async throws -> Bool {
+        guard Bundle.main.object(forInfoDictionaryKey: "NSBluetoothAlwaysUsageDescription") != nil else { return false }
+        if CBManager.authorization == .notDetermined {
+            let manager = CBCentralManager(delegate: nil, queue: nil, options: [CBCentralManagerOptionShowPowerAlertKey: false])
+            for _ in 0..<150 where CBManager.authorization == .notDetermined { try await Task.sleep(for: .milliseconds(200)) }
+            withExtendedLifetime(manager) {}
+        }
+        return CBManager.authorization == .allowedAlways
+    }
+
+    /// Never prompts: returns nil until Bluetooth access has been granted.
     private static func readBluetoothPowered() -> Bool? {
+        guard CBManager.authorization == .allowedAlways else { return nil }
         guard let host = IOBluetoothHostController.default() else { return nil }
         return host.powerState == kBluetoothHCIPowerStateON
     }
 
     private static func connectedBluetoothDeviceNames() -> [String] {
+        guard CBManager.authorization == .allowedAlways else { return [] }
         guard let paired = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] else { return [] }
         return paired.filter { $0.isConnected() }.compactMap(\.name)
     }
@@ -780,6 +800,7 @@ enum MacSystemController {
     private static func handleBluetoothControl(operation: String, target: String?, value: String?) async throws -> String {
         let token = (value ?? operation).lowercased()
         if operation == "status" || operation == "query" {
+            guard try await requestBluetoothAccess() else { return bluetoothAccessNeeded }
             let on = readBluetoothPowered() ?? false
             let connected = connectedBluetoothDeviceNames()
             return on ? "Bluetooth is on\(connected.isEmpty ? "" : " (\(connected.joined(separator: ", ")))")." : "Bluetooth is off."
@@ -788,7 +809,10 @@ enum MacSystemController {
         let desiredOn: Bool
         if ["on", "enable", "true"].contains(token) { desiredOn = true }
         else if ["off", "disable", "false"].contains(token) { desiredOn = false }
-        else { desiredOn = !(readBluetoothPowered() ?? false) }
+        else {
+            guard try await requestBluetoothAccess() else { throw SystemError(bluetoothAccessNeeded) }
+            desiredOn = !(readBluetoothPowered() ?? false)
+        }
 
         for path in ["/opt/homebrew/bin/blueutil", "/usr/local/bin/blueutil"] where FileManager.default.isExecutableFile(atPath: path) {
             let res = runProcess(path, args: ["--power", desiredOn ? "1" : "0"])

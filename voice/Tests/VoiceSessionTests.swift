@@ -1,3 +1,4 @@
+import CoreBluetooth
 import XCTest
 @testable import AneesVoiceKit
 
@@ -3608,6 +3609,17 @@ extension VoiceSessionTests {
         XCTAssertTrue(AgentPromptBuilder.isSystemControlGoal("اقفل الشاشة"))
         XCTAssertTrue(AgentPromptBuilder.isLikelySpeechHallucination("ترجمة نانسي قنقر"))
         XCTAssertFalse(AgentPromptBuilder.isLikelySpeechHallucination("ارسم ولد"))
+    }
+
+    func testSystemSnapshotNeverTouchesBluetoothWithoutPermission() throws {
+        // Reading Bluetooth prompts, or ends an app that has no usage description, so a snapshot must not ask.
+        let before = CBManager.authorization
+        let snapshot = MacSystemController.captureSnapshot()
+        if before != .allowedAlways { XCTAssertNil(snapshot.bluetoothPowered) }
+        XCTAssertEqual(CBManager.authorization, before)
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let info = try XCTUnwrap(NSDictionary(contentsOf: root.appendingPathComponent("native/Info.plist")))
+        XCTAssertFalse(try XCTUnwrap(info["NSBluetoothAlwaysUsageDescription"] as? String).isEmpty)
     }
 
     func testPaintDrawingKeepsProportionsAndAvoidsExistingInk() throws {
