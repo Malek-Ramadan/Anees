@@ -1,0 +1,272 @@
+#if os(macOS)
+import CoreGraphics
+import Foundation
+
+// MARK: - Free-form drawing in paint apps
+//
+// "Draw a ship" is a picture, not a desktop action. A small local quant that has to emit every
+// part in screen coordinates loses the picture: car bodies come out square and wheels float.
+// The same model draws the same subject well as a small SVG in its own 200×200 box. So the
+// request is split here: Swift reads what to draw and where, the model only draws the subject,
+// and Swift scales the picture without distortion and puts it in free space on the canvas.
+
+/// What to draw and where, read from a request such as "Please draw a car on the top".
+struct PaintDrawingRequest: Equatable {
+    enum Side: Equatable { case beside, left, right, above, below }
+    enum Placement: Equatable {
+        case automatic
+        /// -1 left/top, 0 middle, 1 right/bottom. `nil` leaves that axis free.
+        case region(horizontal: Int?, vertical: Int?)
+        case relative(Side, to: String)
+    }
+
+    let subject: String
+    let placement: Placement
+    let small: Bool
+    /// The transcribed word, when speech recognition heard a similar-sounding one.
+    let heardAs: String?
+
+    /// Returns nil for anything other than one new standalone picture: edits to an existing
+    /// drawing, tool changes and requests with a further step stay with the agent loop.
+    static func parse(_ goal: String, fromSpeech: Bool = false, drawn: [String] = []) -> PaintDrawingRequest? {
+        guard goal.count <= 400, !AgentPromptBuilder.isQuestionGoal(goal) else { return nil }
+        var text = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\n", with: " ")
+        let verb = #"(?i)(?:\b(?:draw|drawing|sketch|illustrate)\b(?:\s+me\b)?|^(?:(?:please|okay|ok|now|so|and|can you|could you)[,\s]+)*paint\b(?:\s+me\b)?|(?<!\p{L})[اإأ]رسم(?:\s*لي|ي)?(?!\p{L}))\s+"#
+        guard let found = text.range(of: verb, options: .regularExpression) else { return nil }
+        text = String(text[found.upperBound...])
+
+        // Only the drawing sentence matters. A second instruction belongs to the agent loop.
+        let sentences = text.components(separatedBy: CharacterSet(charactersIn: ".!?؟"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard let first = sentences.first else { return nil }
+        let chatter = #"(?i)^(?:please|thank you|thanks|okay|ok|now|شكرا|من فضلك)$"#
+        guard sentences.dropFirst().allSatisfy({ matches($0, chatter) }) else { return nil }
+        text = first
+
+        let fillers = #"(?i)[,،\s]+(?:please|now|again|too|as well|also|for me|thanks|thank you|(?:in|on|using|with)\s+(?:the\s+|this\s+)?(?:its\s*paint|paint|canvas|screen|page)|من فضلك|لو سمحت|كمان)$"#
+        strip(fillers, from: &text)
+
+        let furtherSteps = #"(?i)\b(?:then|save|export|click|select|erase|delete|remove|undo|tool|pencil|brush|eraser)\b|(?<!\p{L})(?:ثم|احفظ|امسح|احذف)(?!\p{L})"#
+        let refersToExisting = #"(?i)^(?:it|that|this|them|these|those|on|in|inside|over|around|under|from|to|with|a line|lines?|an edge|another one|the same|the rest|the missing|again)\b"#
+        guard !matches(text, furtherSteps), !matches(text, refersToExisting) else { return nil }
+
+        var placement = Placement.automatic
+        if let relation = relation(in: text, drawn: drawn) {
+            placement = .relative(relation.side, to: relation.target)
+            text = relation.rest
+        } else if let region = region(in: text) {
+            placement = .region(horizontal: region.horizontal, vertical: region.vertical)
+            text = region.rest
+        }
+        strip(fillers, from: &text)
+
+        // "a hat on it" or "a door on the house" adds to a finished drawing instead.
+        guard !matches(text, #"(?i)\b(?:it|them)$"#) else { return nil }
+        for name in drawn where matches(text, #"(?i)\b(?:on|to|inside|in|for|of)\s+(?:the|that|this)\s+"# + NSRegularExpression.escapedPattern(for: noun(name)) + #"$"#) {
+            return nil
+        }
+
+        var heardAs: String?
+        // Whisper often writes "ship" as "shape". Nobody asks for just any shape by voice.
+        if fromSpeech, matches(text, #"(?i)^(?:(?:a|an|the|one)\s+)?shape$"#) {
+            heardAs = "shape"
+            text = "a ship"
+        }
+        let subject = String(text.trimmingCharacters(in: CharacterSet(charactersIn: " \t,،;:\"“”")).prefix(160))
+        guard subject.contains(where: \.isLetter) else { return nil }
+        return PaintDrawingRequest(subject: subject, placement: placement,
+                                   small: matches(subject, #"(?i)\b(?:small|tiny|little|mini)\b|صغير"#), heardAs: heardAs)
+    }
+
+    /// The model sees only the subject, never the position or earlier drawings, and no example
+    /// picture: a small quant copies an example whenever the request is unclear.
+    var prompt: String {
+        // Only for animals: a fixed hint leaks into other subjects (a dog once grew wheels).
+        let animal = matches(subject, #"(?i)\b(?:dog|puppy|cat|kitten|horse|pony|donkey|cow|bull|sheep|goat|lion|tiger|elephant|camel|deer|wolf|fox|bear|pig|zebra|giraffe)s?\b|كلب|قطة|قطه|حصان|حمار|بقرة|خروف|أسد|اسد|نمر|فيل|جمل"#)
+        let hint = animal ? " Side view: an ellipse for the body, a circle for the head overlapping one end of it, ears, an eye, four straight legs under the body and a tail at the other end." : ""
+        return """
+        Draw this as a simple black outline picture: \(subject)
+        Use viewBox="0 0 200 200" and 5-14 elements from path, circle, ellipse, rect, line, polygon. Show exactly this subject in its most typical view with correct proportions, and make the parts touch where they should.\(hint)
+        Write geometry attributes only, such as d, cx, cy, r, rx, ry, x, y, width, height or points. No fill, stroke, style, id, text or transform. Integer coordinates.
+        """
+    }
+
+    var summary: String {
+        var line = "Drew \(subject)."
+        if let heardAs { line += " I heard “\(heardAs)” and took it as “ship”." }
+        if matches(subject, #"(?i)\b(?:red|blue|green|yellow|orange|purple|pink|brown|gr[ae]y|white|colou?red|colou?rful)\b"#) {
+            line += " It is an outline in the current color."
+        }
+        return line
+    }
+
+    // MARK: Position words
+
+    private static func region(in text: String) -> (horizontal: Int?, vertical: Int?, rest: String)? {
+        let place = #"(?:top|bottom|upper|lower|left|right|middle|center|centre)"#
+        let pattern = #"(?i)[,\s]+(?:on|in|at|to|near|from)\s+(?:the\s+)?((?:"# + place + #")(?:[\s-]+(?:"# + place + #"))?)(?:\s+(?:hand\s+)?(?:corner|side|part|half|area|edge))?(?:\s+of\s+(?:the\s+)?(?:screen|canvas|page|window|drawing))?$"#
+        let arabic = #"\s+(?:على|في|فى|ناحية)\s+(?:ال)?(أعلى|اعلى|فوق|أسفل|اسفل|تحت|يمين|يسار|شمال|وسط|نص|منتصف)(?:\s+(?:الشاشة|الشاشه|الصفحة|الصفحه|اللوحة))?$"#
+        guard let hit = capture(pattern, in: text) ?? capture(arabic, in: text) else { return nil }
+        let words = hit.group.lowercased()
+        func has(_ options: String...) -> Bool { options.contains { words.contains($0) } }
+        let left = has("left", "يسار", "شمال"), right = has("right", "يمين")
+        let top = has("top", "upper", "أعلى", "اعلى", "فوق"), bottom = has("bottom", "lower", "أسفل", "اسفل", "تحت")
+        let middle = has("middle", "cent", "وسط", "نص", "منتصف")
+        return (left ? -1 : right ? 1 : middle ? 0 : nil, top ? -1 : bottom ? 1 : middle ? 0 : nil, hit.rest)
+    }
+
+    /// Only "it" or something already drawn counts, so "a house by the sea" stays one picture.
+    private static func relation(in text: String, drawn: [String]) -> (side: Side, target: String, rest: String)? {
+        guard let last = drawn.last else { return nil }
+        let words: [(String, Side)] = [
+            (#"to\s+the\s+left\s+of|left\s+of"#, .left), (#"to\s+the\s+right\s+of|right\s+of"#, .right),
+            (#"beside|besides|next\s+to|near|by|close\s+to"#, .beside),
+            (#"above|over|on\s+top\s+of"#, .above), (#"under|below|beneath|underneath"#, .below),
+            (#"جنب|بجانب|جمب"#, .beside), (#"فوق"#, .above), (#"تحت"#, .below)
+        ]
+        for (pattern, side) in words {
+            guard let hit = capture(#"(?i)[,\s]+(?:"# + pattern + #")\s*((?:it|that|this|them|ه|ها|(?:the|that|this|my)\s+[\p{L} ]+))$"#, in: text) else { continue }
+            let target = hit.group.lowercased()
+            if ["it", "that", "this", "them", "ه", "ها"].contains(target) { return (side, last, hit.rest) }
+            if let match = drawn.last(where: { noun($0) == noun(target) }) { return (side, match, hit.rest) }
+        }
+        return nil
+    }
+
+    /// "a big red car" and "the car" both name the car.
+    static func noun(_ subject: String) -> String {
+        subject.lowercased().components(separatedBy: " with ").first?
+            .split(whereSeparator: \.isWhitespace).last.map(String.init) ?? ""
+    }
+
+    private static func capture(_ pattern: String, in text: String) -> (group: String, rest: String)? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let whole = Range(match.range, in: text), let group = Range(match.range(at: 1), in: text) else { return nil }
+        let rest = String(text[..<whole.lowerBound])
+        return rest.contains(where: \.isLetter) ? (String(text[group]), rest) : nil
+    }
+
+    private static func strip(_ pattern: String, from text: inout String) {
+        while let range = text.range(of: pattern, options: .regularExpression), !range.isEmpty {
+            text.removeSubrange(range)
+        }
+    }
+}
+
+private func matches(_ text: String, _ pattern: String) -> Bool {
+    text.range(of: pattern, options: .regularExpression) != nil
+}
+
+/// A picture in the model's own coordinates, kept as exact outlines until it is placed.
+struct PaintDrawing {
+    let outlines: [[CGPoint]]
+    let bounds: CGRect
+
+    /// Reads a complete or cut-off `<svg>` reply. Elements after the cut-off are dropped.
+    init?(svg reply: String) {
+        guard let start = reply.range(of: "<svg", options: .caseInsensitive) else { return nil }
+        let outlines = SVGPathTessellator.outlines(inSVG: String(reply[start.lowerBound...]))
+            .map { $0.map { CGPoint(x: $0.0, y: $0.1) } }
+            .filter { $0.count >= 2 && $0.allSatisfy { abs($0.x) < 100_000 && abs($0.y) < 100_000 } }
+        let points = outlines.flatMap { $0 }
+        guard let x0 = points.map(\.x).min(), let x1 = points.map(\.x).max(),
+              let y0 = points.map(\.y).min(), let y1 = points.map(\.y).max(),
+              max(x1 - x0, y1 - y0) >= 4 else { return nil }
+        self.outlines = Array(outlines.prefix(80))
+        bounds = CGRect(x: x0, y: y0, width: max(1, x1 - x0), height: max(1, y1 - y0))
+    }
+
+    /// Fills `box` (canvas 0–1000 units, already in the picture's proportions) with the picture.
+    func shapes(in box: CGRect) -> [CanvasShape] {
+        outlines.map { outline in
+            let points = outline.map {
+                CanvasPoint(x: Int((box.minX + ($0.x - bounds.minX) / bounds.width * box.width).rounded()),
+                            y: Int((box.minY + ($0.y - bounds.minY) / bounds.height * box.height).rounded()))
+            }
+            let xs = points.map(\.x), ys = points.map(\.y)
+            return CanvasShape(kind: "outline", x: xs.min() ?? 0, y: ys.min() ?? 0,
+                               width: (xs.max() ?? 0) - (xs.min() ?? 0), height: (ys.max() ?? 0) - (ys.min() ?? 0),
+                               points: points)
+        }
+    }
+}
+
+/// Chooses where a new picture goes: as large as fits in blank space, near the requested place.
+struct PaintLayout {
+    /// Canvas width divided by its height, in pixels. Canvas units are 0–1000 on both axes.
+    let aspect: CGFloat
+    /// Existing ink, in canvas units.
+    let ink: [CGPoint]
+
+    func box(for size: CGSize, placement: PaintDrawingRequest.Placement, small: Bool = false,
+             reference: CGRect? = nil) -> CGRect {
+        let shape = size.width / size.height / max(0.1, aspect)
+        let edge: CGFloat = 25
+        var area = CGRect(x: edge, y: edge, width: 1000 - 2 * edge, height: 1000 - 2 * edge)
+        var target = CGPoint(x: 500, y: 500)
+        switch placement {
+        case .automatic: break
+        case .region(let horizontal, let vertical):
+            if let horizontal {
+                area.origin.x = [25, 200, 475][horizontal + 1]; area.size.width = horizontal == 0 ? 600 : 500
+                target.x = [area.minX, 500, area.maxX][horizontal + 1]
+            }
+            if let vertical {
+                area.origin.y = [25, 200, 475][vertical + 1]; area.size.height = vertical == 0 ? 600 : 500
+                target.y = [area.minY, 500, area.maxY][vertical + 1]
+            }
+        case .relative(let side, _):
+            guard let reference else { break }
+            target = CGPoint(x: reference.midX, y: reference.midY)
+            let gap: CGFloat = 12
+            let left = CGRect(x: edge, y: edge, width: max(0, reference.minX - gap - edge), height: 1000 - 2 * edge)
+            let right = CGRect(x: reference.maxX + gap, y: edge, width: max(0, 1000 - edge - reference.maxX - gap), height: 1000 - 2 * edge)
+            let candidate: CGRect
+            switch side {
+            case .left: candidate = left
+            case .right: candidate = right
+            case .beside: candidate = right.width >= left.width ? right : left
+            case .above: candidate = CGRect(x: edge, y: edge, width: 1000 - 2 * edge, height: max(0, reference.minY - gap - edge))
+            case .below: candidate = CGRect(x: edge, y: reference.maxY + gap, width: 1000 - 2 * edge, height: max(0, 1000 - edge - reference.maxY - gap))
+            }
+            // Too little room on that side. Take the nearest free space instead.
+            if candidate.width >= 100, candidate.height >= 100 { area = candidate }
+        }
+
+        let largest: CGFloat = ink.isEmpty && placement == .automatic ? 720 : 480
+        let factor: CGFloat = small ? 0.5 : 1
+        func fitted(_ limit: CGFloat, in area: CGRect) -> CGSize {
+            let side = limit * factor
+            let height = min(side, area.height, side / shape, area.width / shape)
+            return CGSize(width: height * shape, height: height)
+        }
+        func best(_ size: CGSize, in area: CGRect) -> (box: CGRect, covered: Int) {
+            var result = (box: CGRect(origin: area.origin, size: size), covered: Int.max, distance: CGFloat.infinity)
+            let steps = 16
+            for row in 0...steps {
+                for column in 0...steps {
+                    let box = CGRect(x: area.minX + (area.width - size.width) * CGFloat(column) / CGFloat(steps),
+                                     y: area.minY + (area.height - size.height) * CGFloat(row) / CGFloat(steps),
+                                     width: size.width, height: size.height)
+                    let clearance = box.insetBy(dx: -12, dy: -12)
+                    let covered = ink.reduce(0) { clearance.contains($1) ? $0 + 1 : $0 }
+                    let distance = hypot((box.midX - target.x) * aspect, box.midY - target.y)
+                    if covered < result.covered || (covered == result.covered && distance < result.distance) {
+                        result = (box, covered, distance)
+                    }
+                }
+            }
+            return (result.box, result.covered)
+        }
+
+        for limit in stride(from: largest, through: 180, by: -60) {
+            let found = best(fitted(limit, in: area), in: area)
+            if found.covered == 0 { return found.box }
+        }
+        // The requested place is full: a named place still wins, otherwise overlap the least.
+        return best(fitted(300, in: area), in: area).box
+    }
+}
+#endif

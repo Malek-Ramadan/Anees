@@ -91,7 +91,8 @@ enum SVGPathTessellator {
         return tokens
     }
 
-    static func tessellate(_ d: String) -> [[(Double, Double)]] {
+    /// `detail` is how much the path will be enlarged afterwards, so small pictures keep smooth curves.
+    static func tessellate(_ d: String, detail: Double = 1) -> [[(Double, Double)]] {
         let tokens = tokenize(d)
         guard !tokens.isEmpty else { return [] }
         var idx = 0
@@ -121,7 +122,7 @@ enum SVGPathTessellator {
         }
         func addQuad(p0: (Double, Double), p1: (Double, Double), p2: (Double, Double)) {
             let approxLen = hypot(p1.0 - p0.0, p1.1 - p0.1) + hypot(p2.0 - p1.0, p2.1 - p1.1)
-            let steps = max(6, min(16, Int((approxLen / 22.0).rounded())))
+            let steps = max(6, min(detail > 1 ? 40 : 16, Int((approxLen * detail / 22.0).rounded())))
             for s in 1...steps {
                 let t = Double(s) / Double(steps)
                 let mt = 1.0 - t
@@ -132,7 +133,7 @@ enum SVGPathTessellator {
         }
         func addCubic(p0: (Double, Double), p1: (Double, Double), p2: (Double, Double), p3: (Double, Double)) {
             let approxLen = hypot(p1.0 - p0.0, p1.1 - p0.1) + hypot(p2.0 - p1.0, p2.1 - p1.1) + hypot(p3.0 - p2.0, p3.1 - p2.1)
-            let steps = max(8, min(18, Int((approxLen / 22.0).rounded())))
+            let steps = max(8, min(detail > 1 ? 40 : 18, Int((approxLen * detail / 22.0).rounded())))
             for s in 1...steps {
                 let t = Double(s) / Double(steps)
                 let mt = 1.0 - t
@@ -174,7 +175,7 @@ enum SVGPathTessellator {
             var dTheta = vecAngle(ux, uy, vx, vy)
             if !sweep && dTheta > 0 { dTheta -= 2 * Double.pi }
             if sweep && dTheta < 0 { dTheta += 2 * Double.pi }
-            let steps = max(6, min(20, Int((abs(dTheta) * max(rx, ry) / 20.0).rounded())))
+            let steps = max(6, min(detail > 1 ? 48 : 20, Int((abs(dTheta) * max(rx, ry) * detail / 20.0).rounded())))
             for s in 1...steps {
                 let a = theta1 + dTheta * (Double(s) / Double(steps))
                 let ex = rx * cos(a), ey = ry * sin(a)
@@ -285,6 +286,63 @@ enum SVGPathTessellator {
         return polylines
     }
 
+    /// Exact outlines of every element in an `<svg>`, in the picture's own coordinates. Unlike
+    /// `parseSVGMarkup`, nothing is rounded, clamped to the canvas or raised to a minimum size,
+    /// so an eye of radius 3 stays small and centred.
+    static func outlines(inSVG markup: String, detail: Double = 4) -> [[(Double, Double)]] {
+        guard let tags = try? NSRegularExpression(pattern: #"<(path|circle|ellipse|rect|line|polygon|polyline)\b([^>]*)>"#, options: .caseInsensitive),
+              let pairs = try? NSRegularExpression(pattern: #"([A-Za-z][\w:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')"#) else { return [] }
+        let ns = markup as NSString
+        var result: [[(Double, Double)]] = []
+        for tag in tags.matches(in: markup, range: NSRange(location: 0, length: ns.length)).prefix(48) {
+            let body = ns.substring(with: tag.range(at: 2)) as NSString
+            var attributes: [String: String] = [:]
+            for pair in pairs.matches(in: body as String, range: NSRange(location: 0, length: body.length)) {
+                let value = pair.range(at: 2).location != NSNotFound ? pair.range(at: 2) : pair.range(at: 3)
+                attributes[body.substring(with: pair.range(at: 1)).lowercased()] = body.substring(with: value)
+            }
+            func number(_ name: String) -> Double? {
+                attributes[name].flatMap { Double($0.trimmingCharacters(in: .whitespaces)) }.flatMap { $0.isFinite ? $0 : nil }
+            }
+            func ellipse(_ rx: Double, _ ry: Double) {
+                guard rx > 0, ry > 0 else { return }
+                let cx = number("cx") ?? 0, cy = number("cy") ?? 0
+                let count = max(20, min(56, 20 + Int(max(rx, ry) * detail / 6)))
+                result.append((0...count).map {
+                    let angle = 2 * Double.pi * Double($0) / Double(count)
+                    return (cx + rx * cos(angle), cy + ry * sin(angle))
+                })
+            }
+            let kind = ns.substring(with: tag.range(at: 1)).lowercased()
+            switch kind {
+            case "path":
+                result += tessellate(attributes["d"] ?? "", detail: detail)
+            case "circle":
+                if let r = number("r") { ellipse(r, r) }
+            case "ellipse":
+                if let rx = number("rx") ?? number("ry") { ellipse(rx, number("ry") ?? rx) }
+            case "rect":
+                guard let w = number("width"), let h = number("height"), w > 0, h > 0 else { continue }
+                let x = number("x") ?? 0, y = number("y") ?? 0
+                result.append([(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y)])
+            case "line":
+                result.append([(number("x1") ?? 0, number("y1") ?? 0), (number("x2") ?? 0, number("y2") ?? 0)])
+            default:
+                var points = coordinatePairs(attributes["points"] ?? "")
+                guard points.count >= 2 else { continue }
+                if kind == "polygon" { points.append(points[0]) }
+                result.append(points)
+            }
+        }
+        return result
+    }
+
+    /// Reads "10,20 30,40" and "10 20 30 40" alike.
+    static func coordinatePairs(_ text: String) -> [(Double, Double)] {
+        let numbers = text.split(whereSeparator: { $0.isWhitespace || $0 == "," }).compactMap { Double($0) }.filter(\.isFinite)
+        return stride(from: 0, to: numbers.count - 1, by: 2).map { (numbers[$0], numbers[$0 + 1]) }
+    }
+
     /// Lightweight parser for inline `<svg>` snippets (`<path d="...">`, `<circle>`, `<ellipse>`,
     /// `<rect>`, `<line>`, `<polygon>`, `<polyline>`), turning raw SVG into `CanvasShape` items.
     static func parseSVGMarkup(_ markup: String) -> [CanvasShape] {
@@ -293,7 +351,8 @@ enum SVGPathTessellator {
         guard let tagRegex = try? NSRegularExpression(pattern: tagPattern, options: .caseInsensitive) else { return [] }
         let ns = markup as NSString
         func attr(_ name: String, in attrs: String) -> String? {
-            let p = #"\b"# + name + #"\s*=\s*["']([^"']+)["']"#
+            // Not a plain word boundary: "width" must not match inside "stroke-width".
+            let p = #"(?<![\w-])"# + name + #"\s*=\s*["']([^"']+)["']"#
             guard let rx = try? NSRegularExpression(pattern: p, options: .caseInsensitive),
                   let m = rx.firstMatch(in: attrs, range: NSRange(location: 0, length: (attrs as NSString).length)),
                   m.numberOfRanges >= 2 else { return nil }
@@ -541,7 +600,7 @@ struct CanvasShape: Equatable, Sendable {
         case "diamond", "rhombus":
             rawPolys = [closePoly([(cx, y0), (x1, cy), (cx, y1), (x0, cy)])]
         case "circle", "ellipse", "oval":
-            let n = 16
+            let n = 36
             let verts = (0..<n).map { i -> (Double, Double) in
                 let a = (2.0 * Double.pi * Double(i)) / Double(n)
                 return (cx + rx * cos(a), cy + ry * sin(a))
@@ -726,10 +785,12 @@ struct CanvasShape: Equatable, Sendable {
 
 /// Compact paint-canvas state carried across steps and consecutive turns inside the same paint app
 /// so the model never forgets finished shapes, active tool, blank status, or canvas bounds.
-struct PaintCanvasState: Equatable, Sendable {
+struct PaintCanvasState: Sendable {
     var appName: String = ""
     var bounds: DesktopChange.PaintCanvasBounds = .standard
     var drawnItems: [String] = []
+    /// Whole pictures drawn so far, so "beside it" and "next to the car" have something to mean.
+    var drawings: [(subject: String, box: CGRect)] = []
     var activeTool: String? = nil
     var isBlank: Bool? = nil
 
@@ -737,6 +798,7 @@ struct PaintCanvasState: Equatable, Sendable {
         let normalized = app.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !normalized.isEmpty && !appName.isEmpty && normalized != appName {
             drawnItems.removeAll()
+            drawings.removeAll()
             activeTool = nil
             isBlank = nil
             bounds = .standard
@@ -746,9 +808,16 @@ struct PaintCanvasState: Equatable, Sendable {
 
     mutating func recordClear(blank: Bool) {
         drawnItems.removeAll()
+        drawings.removeAll()
         // Clearing with Command+A + Backspace switches paint apps (e.g. ItsPaint) to the Select tool.
         activeTool = nil
         isBlank = blank
+    }
+
+    mutating func recordDrawing(_ subject: String, box: CGRect) {
+        drawings = Array((drawings + [(subject, box)]).suffix(10))
+        drawnItems = Array((drawnItems + ["\(subject)@(\(Int(box.minX))..\(Int(box.maxX)),\(Int(box.minY))..\(Int(box.maxY)))"]).suffix(10))
+        isBlank = false
     }
 
     mutating func recordShapes(_ shapes: [CanvasShape]) {
@@ -2151,6 +2220,11 @@ struct AgentStep: Equatable {
                             if let px = parseScalarInt(pair[0]), let py = parseScalarInt(pair[1]) {
                                 pts.append(CanvasPoint(x: px, y: py))
                             }
+                        }
+                    } else if let list = item["points"] as? String {
+                        // Small quants often write SVG-style "250,650 300,750" here.
+                        pts = SVGPathTessellator.coordinatePairs(list).prefix(48).map {
+                            CanvasPoint(x: Int(max(-9999, min(9999, $0.0)).rounded()), y: Int(max(-9999, min(9999, $0.1)).rounded()))
                         }
                     }
                     if !pts.isEmpty {
@@ -5329,7 +5403,7 @@ enum AgentPromptBuilder {
             if isEraseOrClear && !isAlsoDraw {
                 lines.append("Paint canvas erase: prefer {\"action\":\"hotkey\",\"keys\":[\"command\",\"z\"]} (undo) or {\"steps\":[{\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]},{\"action\":\"key\",\"key\":\"backspace\"}]} to clear the canvas cleanly instead of single-line eraser drags. Check Canvas blank=yes before repeating; if blank=yes emit done immediately.")
             } else {
-                lines.append("Paint canvas: draw ANY subject in ONE compact {\"action\":\"canvas_shapes\",\"tool\":\"pencil\",\"shapes\":[...],\"paths\":[...]} call (0-1000 canvas coords, <=10 items total, close } quickly; never draw_box/draw_circle/draw_diagram overlays). \"paths\" takes SVG path strings (M,L,Q,C,A,Z) for any custom drawing (animals, plants, faces, vehicles, scenes); \"shapes\" takes kinds: circle, ellipse, arc(start_deg,end_deg), petal, leaf, heart, cloud, crescent, triangle, pyramid, rectangle, square, diamond, star, house, line, curve(points), polygon(points), with optional rotation and radial count(cx,cy,r,count) + optional \"clear\":true. Example flower: {\"action\":\"canvas_shapes\",\"tool\":\"pencil\",\"shapes\":[{\"kind\":\"circle\",\"cx\":500,\"cy\":320,\"r\":48},{\"kind\":\"petal\",\"cx\":500,\"cy\":320,\"r\":125,\"count\":6}],\"paths\":[\"M500 370 Q488 570 500 800\",\"M500 610 Q420 560 400 605 Q450 645 500 610\"]}. For plural geometric requests (e.g. pyramids), include 2-3 shapes side by side.")
+                lines.append("Paint canvas: draw ANY subject in ONE compact {\"action\":\"canvas_shapes\",\"tool\":\"pencil\",\"shapes\":[...],\"paths\":[...]} call (0-1000 canvas coords, <=10 items total, close } quickly; never draw_box/draw_circle/draw_diagram overlays). Give every shape its own true proportions: rectangle, square, triangle, diamond, star, house, heart, cloud, leaf take x,y,width,height; circle takes cx,cy,r; ellipse takes cx,cy,rx,ry; line takes x1,y1,x2,y2; polygon and curve take points:[[x,y],...]; optional rotation. \"paths\" takes SVG path strings (M,L,Q,C,A,Z) for anything else. Parts of one object must touch, stay in free space unless the goal changes an existing drawing (see drawn=), and match the goal's subject exactly. For plural geometric requests (e.g. pyramids), include 2-3 shapes side by side.")
             }
         } else if isEraseOrClear {
             let inExcel = [frontApp, visibleApp ?? ""].contains { $0.lowercased().contains("excel") }

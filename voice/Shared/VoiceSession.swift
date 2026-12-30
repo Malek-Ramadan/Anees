@@ -32,6 +32,9 @@ import SwiftUI
     @objc optional func generateAgentText(_ text: String, model: String, mode: String,
                                           update: @escaping (String) -> Void,
                                           done: @escaping (Data?, String?) -> Void)
+    @objc optional func generatePicture(_ text: String, model: String, mode: String,
+                                        update: @escaping (String) -> Void,
+                                        done: @escaping (Data?, String?) -> Void)
     @objc optional func warmModel(_ model: String, mode: String)
     #endif
     func cancelGeneration()
@@ -1518,6 +1521,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     }
                 }
 
+                var pictureTried = false
                 for stepNum in (history.count + 1)...maxSteps {
                     try Task.checkCancellation()
                     guard self.epoch == turn, self.desktop === desk, self.handsFree else { return }
@@ -1532,6 +1536,8 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     var fastOrganizeStep = false
                     var folderOrganizeContext: (name: String, files: [String])? = nil
                     var stepFromDirectResolve = false
+                    var picture: PaintDrawingRequest? = nil
+                    var pictureBox: CGRect? = nil
                     var evidence: DesktopEvidence?
                     let stepFromQueue = !plannedQueue.isEmpty
                     metrics.steps = stepNum
@@ -1563,13 +1569,16 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         var fastBlankPaintStep = false
                         var reservedDeskFrame = false
                         var directResolvedStep: AgentStep? = nil
-                        if !fastStructuredStep && inPaintAppStep && noRealStepYet && provider.generateAgentText != nil,
+                        if !fastStructuredStep && inPaintAppStep && (noRealStepYet || !pictureTried) && provider.generateAgentText != nil,
                            let currentFrame = desk.newest {
                             let goalLower = effectiveGoal.lowercased()
                             let isPureDrawGoal = (goalLower.range(of: #"\b(?:draw|drawing|sketch|paint)\b"#, options: .regularExpression) != nil || effectiveGoal.contains("ارسم"))
                                 && !AgentPromptBuilder.isQuestionGoal(effectiveGoal)
                                 && goalLower.range(of: #"\b(?:tool|pencil|brush|eraser|color|colour|red|blue|green|yellow|click|select)\b"#, options: .regularExpression) == nil
-                            if isPureDrawGoal {
+                            // One new picture ("draw a ship") needs no screenshot: Swift finds the free space.
+                            let request = pictureTried ? nil : PaintDrawingRequest.parse(
+                                effectiveGoal, fromSpeech: source == "speech", drawn: self.paintCanvasState.drawings.map(\.subject))
+                            if request != nil || (isPureDrawGoal && noRealStepYet) {
                                 let paintApp = AgentPromptBuilder.isPaintOrCanvasApp(frontApp) ? frontApp : (visibleApp ?? frontApp)
                                 let axSpan = VoiceTelemetry.shared.begin("evidence.ax", turnId: metrics.turnId, step: stepNum)
                                 let quickLabels = await desk.labels(for: currentFrame)
@@ -1579,9 +1588,11 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                 let winBounds = AgentExecutor.frontPaintWindowBounds(display: currentFrame.display, appName: paintApp)
                                 let bounds = DesktopChange.inferPaintCanvasBounds(labels: quickLabels, windowBounds: winBounds)
                                 let isBlankCanvas = !DesktopChange.canvasHasInk(currentFrame, bounds: bounds)
-                                if isBlankCanvas {
+                                if isBlankCanvas || request != nil {
+                                    picture = request
+                                    pictureTried = pictureTried || request != nil
                                     self.paintCanvasState.bounds = bounds
-                                    self.paintCanvasState.isBlank = true
+                                    self.paintCanvasState.isBlank = isBlankCanvas
                                     if let detectedTool = PaintToolResolver.selectedTool(in: quickLabels, windowBounds: winBounds) {
                                         self.paintCanvasState.activeTool = detectedTool
                                     }
@@ -1593,7 +1604,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                     evidence = DesktopEvidence(frame: currentFrame, labels: quickLabels, processed: .now, audio: "")
                                     lastEvidence = evidence
                                     fastBlankPaintStep = true
-                                    self.agentProgress = "Step \(stepNum) · Designing canvas drawing…"
+                                    self.agentProgress = "Step \(stepNum) · Designing \(request?.subject ?? "canvas drawing")…"
                                 }
                             }
                         }
@@ -1693,7 +1704,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             } else {
                                 resolvedOfficeSnap = nil
                             }
-                            let prompt = AgentPromptBuilder.prompt(goal: effectiveGoal, frontApp: frontApp,
+                            let prompt = picture?.prompt ?? AgentPromptBuilder.prompt(goal: effectiveGoal, frontApp: frontApp,
                                                                    visibleApp: visibleApp, openApps: openApps,
                                                                    recentContext: self.recentAgentContext,
                                                                    customInstructions: settings.promptContextBlock,
@@ -1749,7 +1760,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                     else { finishOnce(.success(buffer)) }
                                 }
                                 if fastStructuredStep || fastBlankPaintStep {
-                                    if let runAgentText = provider.generateAgentText {
+                                    if let runAgentText = (picture != nil ? provider.generatePicture : nil) ?? provider.generateAgentText {
                                         runAgentText(prompt, self.selection, self.mode, onChunk, onDone)
                                     } else {
                                         provider.generate(prompt, model: self.selection, mode: self.mode, prior: Data(),
@@ -1775,7 +1786,27 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             guard self.epoch == turn, self.desktop === desk, !Task.isCancelled else { return }
 
                             let trimmed = rawResponse.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let rawPlan = AgentStep.parsePlan(trimmed)
+                            var rawPlan: [AgentStep] = []
+                            if let request = picture, let frame = evidence?.frame, let drawing = PaintDrawing(svg: trimmed) {
+                                let state = self.paintCanvasState
+                                var reference: CGRect? = nil
+                                if case .relative(_, let name) = request.placement {
+                                    reference = state.drawings.last { $0.subject == name }?.box
+                                }
+                                let box = PaintLayout(aspect: state.bounds.aspect(in: frame.image),
+                                                      ink: state.isBlank == true ? [] : DesktopChange.canvasInkPoints(frame, bounds: state.bounds))
+                                    .box(for: drawing.bounds.size, placement: request.placement, small: request.small, reference: reference)
+                                pictureBox = box
+                                rawPlan = [AgentStep(thought: "Drawing \(request.subject)",
+                                                     action: .drawCanvasShapes(shapes: drawing.shapes(in: box), clearFirst: false, tool: nil))]
+                                VoiceTelemetry.shared.record(stage: "paint.picture", turnId: metrics.turnId, step: stepNum, meta: [
+                                    "subject": request.subject, "heard_as": request.heardAs ?? "",
+                                    "outlines": "\(drawing.outlines.count)",
+                                    "box": "\(Int(box.minX)),\(Int(box.minY)) \(Int(box.width))x\(Int(box.height))"
+                                ])
+                            } else {
+                                rawPlan = AgentStep.parsePlan(trimmed)
+                            }
                             let parsedPlan = AgentPlanGuard.sanitizePlan(rawPlan, goal: effectiveGoal)
                             if parsedPlan.count < rawPlan.count {
                                 let stripReason: String = {
@@ -2376,7 +2407,11 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         } else if let tool, !tool.isEmpty {
                             self.paintCanvasState.activeTool = PaintToolResolver.canonicalName(for: tool)
                         }
-                        self.paintCanvasState.recordShapes(shapes)
+                        if let picture, let pictureBox {
+                            self.paintCanvasState.recordDrawing(picture.subject, box: pictureBox)
+                        } else {
+                            self.paintCanvasState.recordShapes(shapes)
+                        }
                         var shapesVisible = true
                         if desk.liveFrameCount > 1, let beforeFrame = beforeExecFrame {
                             try await Task.sleep(for: .milliseconds(200))
@@ -2409,10 +2444,11 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             self.pausedHistory = history
                         } else if plannedQueue.isEmpty {
                             logStepSummary(postFrameMs: alreadyWaitedPostFrameMs ?? 0)
-                            self.recordAgentContext(goal: goal, outcome: result)
+                            let summary = pictureBox == nil ? result : picture?.summary ?? result
+                            self.recordAgentContext(goal: goal, outcome: summary)
                             self.agentProgress = nil
                             self.pausedGoal = nil
-                            self.finishOutcome(.verified(result), turn: turn)
+                            self.finishOutcome(.verified(summary), turn: turn)
                             return
                         }
                     case .openApp(let appName):

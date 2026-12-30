@@ -150,6 +150,7 @@ Review `wiki/voice.md` when these files change.
 - `voice/Shared/MacSystemSettingsNavigator.swift`
 - `voice/Shared/MacWindowTiler.swift`
 - `voice/Shared/MacWorkflow.swift`
+- `voice/Shared/PaintDrawing.swift`
 - `voice/Shared/ScreenBlockers.swift`
 - `voice/Shared/SpokenCommand.swift`
 - `voice/Shared/VoiceAction.swift`

@@ -168,6 +168,12 @@ enum DesktopChange {
             let gy = safeMinY + Int((Double(safeMaxY - safeMinY) * Double(cy) / 1000.0).rounded())
             return (max(safeMinX, min(safeMaxX, gx)), max(safeMinY, min(safeMaxY, gy)))
         }
+
+        /// Canvas width divided by its height in real pixels, for drawing round circles.
+        func aspect(in image: CGImage) -> CGFloat {
+            let start = toDisplayGrid(x: 0, y: 0), end = toDisplayGrid(x: 1000, y: 1000)
+            return CGFloat((end.x - start.x) * image.width) / CGFloat(max(1, (end.y - start.y) * image.height))
+        }
     }
 
     /// Infers the interior canvas bounds of a paint app from its actual on-screen window rect
@@ -228,6 +234,27 @@ enum DesktopChange {
     /// Uses a high enough grayscale sampling resolution (up to 400×260) that 1-px pencil/line
     /// strokes stand out clearly from a solid light or dark canvas background.
     static func canvasInkPixelCount(_ frame: DesktopFrame, bounds: PaintCanvasBounds = .standard) -> Int? {
+        inkSample(frame, bounds: bounds)?.ink.reduce(0) { $1 ? $0 + 1 : $0 }
+    }
+
+    /// Where the canvas already has ink, in canvas-relative 0–1000 units (one point per 10×10 cell).
+    static func canvasInkPoints(_ frame: DesktopFrame, bounds: PaintCanvasBounds) -> [CGPoint] {
+        guard let sample = inkSample(frame, bounds: bounds) else { return [] }
+        let origin = bounds.toDisplayGrid(x: 0, y: 0), end = bounds.toDisplayGrid(x: 1000, y: 1000)
+        let sx = 1000 / CGFloat(frame.image.width), sy = 1000 / CGFloat(frame.image.height)
+        var cells: Set<Int> = []
+        for (index, isInk) in sample.ink.enumerated() where isInk {
+            let gx = (sample.region.minX + (CGFloat(index % sample.width) + 0.5) / CGFloat(sample.width) * sample.region.width) * sx
+            let gy = (sample.region.minY + (CGFloat(index / sample.width) + 0.5) / CGFloat(sample.height) * sample.region.height) * sy
+            let x = (gx - CGFloat(origin.x)) / CGFloat(end.x - origin.x) * 100
+            let y = (gy - CGFloat(origin.y)) / CGFloat(end.y - origin.y) * 100
+            if (0..<100).contains(x), (0..<100).contains(y) { cells.insert(Int(y) * 100 + Int(x)) }
+        }
+        return cells.map { CGPoint(x: Double($0 % 100) * 10 + 5, y: Double($0 / 100) * 10 + 5) }
+    }
+
+    private static func inkSample(_ frame: DesktopFrame, bounds: PaintCanvasBounds)
+        -> (ink: [Bool], width: Int, height: Int, region: CGRect)? {
         let width = CGFloat(frame.image.width)
         let height = CGFloat(frame.image.height)
         guard width >= 64, height >= 64 else { return nil }
@@ -273,9 +300,7 @@ enum DesktopChange {
             }
         }
         let bg = bgCount > 0 ? bgSum / bgCount : 255
-        return bytes.reduce(0) { count, v in
-            abs(Int(v) - bg) > 16 ? count + 1 : count
-        }
+        return (bytes.map { abs(Int($0) - bg) > 16 }, sampleW, sampleH, region)
     }
 
     /// Returns `true` if drawn strokes/ink are detected inside the paint canvas bounds.

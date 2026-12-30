@@ -3090,7 +3090,7 @@ extension VoiceSessionTests {
         XCTAssertEqual(parsedShapes[0].segments().count, 3)
         XCTAssertEqual(parsedShapes[0].segments().first?.0, parsedShapes[0].segments().last?.1) // closed triangle
         XCTAssertEqual(parsedShapes[1].segments().count, 4)
-        XCTAssertEqual(parsedShapes[2].segments().count, 16)
+        XCTAssertEqual(parsedShapes[2].segments().count, 36)
 
         let toolStep = try XCTUnwrap(AgentStep.parse(#"{"action":"select_tool","tool":"Pencil Tool"}"#))
         XCTAssertEqual(toolStep.action, .selectTool(name: "pencil"))
@@ -3537,6 +3537,155 @@ extension VoiceSessionTests {
             currentMainID: mainID, currentBounds: mainRect,
             isActive: false, isAsleep: false
         ))
+    }
+
+    func testPaintDrawingRequestReadsSubjectAndPlace() throws {
+        func parse(_ goal: String, speech: Bool = false, drawn: [String] = []) -> PaintDrawingRequest? {
+            PaintDrawingRequest.parse(goal, fromSpeech: speech, drawn: drawn)
+        }
+        XCTAssertEqual(parse("Please draw a butterfly.")?.subject, "a butterfly")
+        XCTAssertEqual(parse("Okay now please draw a ship.")?.subject, "a ship")
+        let car = try XCTUnwrap(parse("Please draw a car on the top."))
+        XCTAssertEqual(car.subject, "a car")
+        XCTAssertEqual(car.placement, .region(horizontal: nil, vertical: -1))
+        XCTAssertEqual(parse("Draw a tree in the bottom right corner, please.")?.placement, .region(horizontal: 1, vertical: 1))
+        XCTAssertEqual(parse("Draw a cat in ItsPaint")?.subject, "a cat")
+        XCTAssertEqual(parse("ارسم سفينة")?.subject, "سفينة")
+
+        // "Ship" was transcribed as "shape" and the model then copied the flower example.
+        let misheard = try XCTUnwrap(parse("Okay now please draw a shape.", speech: true))
+        XCTAssertEqual(misheard.subject, "a ship")
+        XCTAssertTrue(misheard.summary.contains("I heard “shape”"))
+        XCTAssertEqual(parse("Draw a shape.")?.subject, "a shape") // typed text is taken literally
+        XCTAssertFalse(misheard.prompt.lowercased().contains("flower"))
+
+        // Positions relative to earlier drawings, but scenes stay whole.
+        let beside = try XCTUnwrap(parse("Please draw a flower beside it.", drawn: ["a butterfly"]))
+        XCTAssertEqual(beside.subject, "a flower")
+        XCTAssertEqual(beside.placement, .relative(.beside, to: "a butterfly"))
+        XCTAssertEqual(parse("Draw a tree to the left of the car", drawn: ["a red car", "a cat"])?.placement, .relative(.left, to: "a red car"))
+        XCTAssertEqual(parse("Draw a house by the sea", drawn: ["a cat"])?.subject, "a house by the sea")
+
+        // Edits, tools and multi-step requests stay with the agent loop.
+        for goal in ["Draw it again.", "Draw a hat on it", "Draw with the brush", "Draw a ship and then save it",
+                     "What did you draw?", "Open draw.io", "Clear the screen."] {
+            XCTAssertNil(parse(goal, drawn: ["a cat"]), goal)
+        }
+        XCTAssertNil(parse("Draw a door on the house", drawn: ["a house"]))
+    }
+
+    func testPaintDrawingKeepsProportionsAndAvoidsExistingInk() throws {
+        // A car as the local model writes it: fenced, with stroke-width beside width, and cut off.
+        let reply = """
+        ```svg
+        <svg viewBox="0 0 200 200"><path id="body" d="M20 130 L20 100 L60 100 L75 70 L140 70 L155 100 L180 100 L180 130 Z"/>
+        <circle cx="50" cy="130" r="15"/><circle cx="150" cy="130" r="3"/>
+        <rect stroke-width="2" x="80" y="75" width="50" height="20"/><circle cx="1
+        """
+        let drawing = try XCTUnwrap(PaintDrawing(svg: reply))
+        XCTAssertEqual(drawing.outlines.count, 4)
+        XCTAssertNil(PaintDrawing(svg: #"{"action":"done"}"#))
+        let window = drawing.outlines[3].map(\.x)
+        XCTAssertEqual((window.max() ?? 0) - (window.min() ?? 0), 50, accuracy: 0.01)
+
+        // Wheels stay round in pixels on a wide canvas, and the small one keeps its size and centre.
+        let aspect: CGFloat = 1.6
+        let box = PaintLayout(aspect: aspect, ink: []).box(for: drawing.bounds.size, placement: .automatic)
+        let shapes = drawing.shapes(in: box)
+        let wheel = shapes[1].boundingBox(), hub = shapes[2].boundingBox(), body = shapes[0].boundingBox()
+        XCTAssertEqual(CGFloat(wheel.maxX - wheel.minX) * aspect, CGFloat(wheel.maxY - wheel.minY), accuracy: 4)
+        XCTAssertEqual(CGFloat(hub.maxY - hub.minY) / CGFloat(wheel.maxY - wheel.minY), 0.2, accuracy: 0.05)
+        XCTAssertGreaterThan(CGFloat(body.maxX - body.minX) * aspect, CGFloat(body.maxY - body.minY) * 2)
+
+        let ink = stride(from: 5, to: 500, by: 10).flatMap { x in stride(from: 205, to: 800, by: 10).map { CGPoint(x: x, y: $0) } }
+        let layout = PaintLayout(aspect: aspect, ink: ink)
+        for placement in [PaintDrawingRequest.Placement.automatic, .region(horizontal: 1, vertical: -1), .relative(.beside, to: "a cat")] {
+            let free = layout.box(for: drawing.bounds.size, placement: placement, reference: CGRect(x: 0, y: 200, width: 500, height: 600))
+            XCTAssertFalse(ink.contains { free.contains($0) }, "\(placement)")
+            XCTAssertTrue(CGRect(x: 0, y: 0, width: 1000, height: 1000).contains(free))
+        }
+        let top = layout.box(for: drawing.bounds.size, placement: .region(horizontal: nil, vertical: -1))
+        XCTAssertLessThan(top.maxY, 540)
+
+        // Polygon points written SVG-style inside JSON used to vanish without a word.
+        let hull = try XCTUnwrap(AgentStep.parse(#"{"action":"canvas_shapes","shapes":[{"kind":"polygon","points":"250,650 300,750 700,750 750,650"}]}"#))
+        guard case .drawCanvasShapes(let hullShapes, _, _) = hull.action else { return XCTFail("Expected the hull") }
+        XCTAssertEqual(hullShapes.first?.points.count, 4)
+    }
+
+    func testPaintDrawsRequestedPictureOnUsedCanvas() async throws {
+        final class PictureProvider: NSObject, AneesVoiceProvider {
+            var prompts: [String] = []
+            var agentCalls = 0
+            var visionCalls = 0
+            func unavailableReason(_ model: String, mode: String) -> String? { nil }
+            func generate(_ text: String, model: String, mode: String, prior: Data,
+                          update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) { done(Data(), nil) }
+            func generateAgentText(_ text: String, model: String, mode: String,
+                                   update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                agentCalls += 1
+                done(Data(), nil)
+            }
+            func generatePicture(_ text: String, model: String, mode: String,
+                                 update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                prompts.append(text)
+                update(#"<svg viewBox="0 0 200 200"><polygon points="20,130 180,130 150,170 50,170"/><line x1="100" y1="130" x2="100" y2="40"/></svg>"#)
+                done(Data(), nil)
+            }
+            func generateLiveAgent(_ text: String, model: String, mode: String, stamp: String, ocr: String,
+                                   update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                visionCalls += 1
+                done(Data(), nil)
+            }
+            func cancelGeneration() {}
+        }
+        func canvas(_ ovals: [NSRect]) throws -> CGImage {
+            let image = NSImage(size: NSSize(width: 800, height: 500), flipped: true) { rect in
+                NSColor.white.setFill(); rect.fill()
+                NSColor.black.setStroke()
+                for oval in ovals { let path = NSBezierPath(ovalIn: oval); path.lineWidth = 2; path.stroke() }
+                return true
+            }
+            var rect = NSRect(origin: .zero, size: image.size)
+            return try XCTUnwrap(image.cgImage(forProposedRect: &rect, context: nil, hints: nil))
+        }
+        // The canvas already holds a drawing on the left, as in the reported session.
+        let old = NSRect(x: 100, y: 120, width: 200, height: 250)
+        let before = try canvas([old]), after = try canvas([old, NSRect(x: 330, y: 80, width: 420, height: 380)])
+        let labels = [DesktopLabel(text: "Pencil", x: 22, y: 80, rect: CGRect(x: 0.01, y: 0.06, width: 0.028, height: 0.032), role: "button")]
+        let provider = PictureProvider()
+        let settings = CopilotSettings(defaults: UserDefaults(suiteName: "test-picture-\(UUID().uuidString)")!)
+        settings.actionSpeed = .fast
+        let session = VoiceSession(provider: provider, model: "qwen.iq2", mode: "Hybrid", settings: settings, close: {})
+        session.muted = true
+        session.overrideFrontAppName = "ItsPaint"
+        var desktop: LiveDesktop?
+        var drawn: [CanvasShape] = []
+        session.startLiveStream = { desk in
+            desktop = desk
+            for _ in 0..<2 { desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: before), labels: labels) }
+        }
+        session.executeAgentAction = { action, _, _ in
+            if case .drawCanvasShapes(let shapes, _, let tool) = action {
+                XCTAssertEqual(tool, "pencil")
+                drawn = shapes
+                desktop?.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: after), labels: labels)
+            }
+            return "Drew 2 shapes (2 strokes)."
+        }
+        session.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        for _ in 0..<25 where session.phase != .idle { try await Task.sleep(for: .milliseconds(20)) }
+        session.submitDesktopText("Please draw a ship.")
+        for _ in 0..<150 where session.phase != .idle { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(provider.prompts.count, 1)
+        XCTAssertEqual(provider.agentCalls, 0)
+        XCTAssertEqual(provider.visionCalls, 0)
+        XCTAssertTrue(provider.prompts.first?.contains("picture: a ship") == true)
+        XCTAssertEqual(session.lastActionOutcome, .verified("Drew a ship."))
+        XCTAssertEqual(drawn.count, 2)
+        // To the right of the old drawing, whose right edge is at 300 of 800 pixels.
+        XCTAssertGreaterThan(drawn.map { $0.boundingBox().minX }.min() ?? 0, 340)
+        session.end()
     }
 
     func testPaintToolRestorationAfterClearAndNonDrawingToolRecovery() async throws {
