@@ -3574,6 +3574,42 @@ extension VoiceSessionTests {
         XCTAssertNil(parse("Draw a door on the house", drawn: ["a house"]))
     }
 
+    /// Requests from a real Arabic session that drew a compass instead of a boy and then crashed.
+    func testArabicPaintRequests() throws {
+        func parse(_ goal: String) -> PaintDrawingRequest? { PaintDrawingRequest.parse(goal, fromSpeech: true) }
+        let right = PaintDrawingRequest.Placement.region(horizontal: 1, vertical: nil)
+        for goal in ["ارسم ولد في الناحية اليمين.", "ارسم ولد على اليمين", "ارسم على اليمين ولد", "ارسم ولد ناحية اليمين",
+                     "ارسم لي ولد على الجهة اليمنى من الشاشة", "ممكن ترسم ولد على اليمين لو سمحت؟"] {
+            let request = try XCTUnwrap(parse(goal), goal)
+            XCTAssertEqual(request.subject, "ولد", goal)
+            XCTAssertEqual(request.placement, right, goal)
+        }
+        XCTAssertTrue(try XCTUnwrap(parse("ارسم ولد")).prompt.contains("front view"))
+        XCTAssertFalse(try XCTUnwrap(parse("Draw a boy on a red bike")).prompt.contains("front view"))
+        XCTAssertEqual(parse("ارسم بيت في أعلى يمين الشاشة")?.placement, .region(horizontal: 1, vertical: -1))
+        XCTAssertEqual(parse("ارسم قطة تحت على الشمال")?.placement, .region(horizontal: -1, vertical: 1))
+        XCTAssertEqual(parse("إرسيم ولد.")?.subject, "ولد")
+        XCTAssertEqual(parse("ارسم شجرة تاني")?.subject, "شجرة")
+        XCTAssertEqual(parse("ارسم ولد في الحديقة")?.subject, "ولد في الحديقة")
+        for goal in ["ارسم على البيت قبعة", "هل ترسم ولد؟", "امسح الشاشة", "لا ترسم ولد"] { XCTAssertNil(parse(goal), goal) }
+
+        let redo = "بس ده مش ولد. عاوزك تمسع الشاشة وترسم ولد من أول وجديد."
+        XCTAssertEqual(parse(redo)?.subject, "ولد")
+        XCTAssertEqual(parse(redo)?.placement, .automatic)
+        XCTAssertTrue(PaintCanvasPlan.wantsClearBeforeDraw(redo, frontApp: "ItsPaint"))
+        XCTAssertFalse(PaintCanvasPlan.wantsClearBeforeDraw("لا تمسح الشاشة وارسم ولد", frontApp: "ItsPaint"))
+
+        func clears(_ goal: String) -> Bool { PaintCanvasPlan.matchesClearCanvasOnly(goal, frontApp: "ItsPaint") }
+        for goal in ["امسح الشاشة.", "امسح الشيش.", "امسحشر.", "ممكن تمسح الشاشة", "امسح كل حاجة"] { XCTAssertTrue(clears(goal), goal) }
+        for goal in [redo, "امسح الشاشة وارسم ولد", "امسح الشجرة", "امسح الشمس", "امسح الخط", "امسحها", "متمسحش الشاشة"] { XCTAssertFalse(clears(goal), goal) }
+
+        // Clearing the drawing is not a system setting, so it needs no Bluetooth or battery status.
+        XCTAssertFalse(AgentPromptBuilder.isSystemControlGoal(redo))
+        XCTAssertTrue(AgentPromptBuilder.isSystemControlGoal("اقفل الشاشة"))
+        XCTAssertTrue(AgentPromptBuilder.isLikelySpeechHallucination("ترجمة نانسي قنقر"))
+        XCTAssertFalse(AgentPromptBuilder.isLikelySpeechHallucination("ارسم ولد"))
+    }
+
     func testPaintDrawingKeepsProportionsAndAvoidsExistingInk() throws {
         // A car as the local model writes it: fenced, with stroke-width beside width, and cut off.
         let reply = """

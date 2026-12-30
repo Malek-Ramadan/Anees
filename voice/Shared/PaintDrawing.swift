@@ -10,6 +10,25 @@ import Foundation
 // request is split here: Swift reads what to draw and where, the model only draws the subject,
 // and Swift scales the picture without distortion and puts it in free space on the canvas.
 
+/// Arabic words for drawing and clearing, with the endings people say ("وترسم", "ارسملي") and the
+/// spellings speech recognition produces for them ("ارسيم", "تمسع").
+enum PaintWords {
+    static let draw = #"(?<!\p{L})(?<!لا )(?<!ما )[وف]?(?:[اأإآ]رسي?م|[تن]رسم)(?:\s*ل[يى]|ي)?(?!\p{L})"#
+    private static let clear = #"(?<!\p{L})(?<!لا )(?<!ما )[وف]?(?:[اأإآتن]مس[حع]|[تن]?نظف|[تن]?فض[يى])(?:\s*ل[يى]|ي)?\s+(?:كل\s+)?(?:ال(?:شاش[ةه]|شيش|لوح[ةه]|صفح[ةه]|رسم[ةه]?|رسومات|كل)|كل\s*(?:حاج[ةه]|ش[يئ]ء?))(?!\p{L})"#
+
+    static func asksToDraw(_ text: String) -> Bool {
+        text.contains("ارسم") || matches(text, #"(?i)\b(?:draw|drawing|sketch|paint)\b"#) || matches(text, draw)
+    }
+
+    static func asksToClear(_ text: String) -> Bool { matches(text, clear) }
+
+    /// The whole request is to clear the canvas. "امسحشر" is how a quick "امسح الشاشة" was once heard.
+    static func onlyClears(_ text: String) -> Bool {
+        matches(text, #"^(?:(?:ممكن|عا[يو]زك|لو سمحت|من فضلك)[،,\s]+)*"# + clear + #"(?:[،,\s]+(?:كلها|كله|خالص|تاني|دلوقتي|لو سمحت|من فضلك))*$"#)
+            || matches(text, #"^[اأإ]مسحش\p{L}{0,2}$"#)
+    }
+}
+
 /// What to draw and where, read from a request such as "Please draw a car on the top".
 struct PaintDrawingRequest: Equatable {
     enum Side: Equatable { case beside, left, right, above, below }
@@ -29,10 +48,10 @@ struct PaintDrawingRequest: Equatable {
     /// Returns nil for anything other than one new standalone picture: edits to an existing
     /// drawing, tool changes and requests with a further step stay with the agent loop.
     static func parse(_ goal: String, fromSpeech: Bool = false, drawn: [String] = []) -> PaintDrawingRequest? {
-        guard goal.count <= 400, !AgentPromptBuilder.isQuestionGoal(goal) else { return nil }
+        guard goal.count <= 400, !AgentPromptBuilder.isQuestionGoal(goal), !matches(goal, #"^(?:هل|ليه|لماذا|[إا]زاي|كيف|[إا]يه|مين)\s"#) else { return nil }
         var text = goal.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\n", with: " ")
-        let verb = #"(?i)(?:\b(?:draw|drawing|sketch|illustrate)\b(?:\s+me\b)?|^(?:(?:please|okay|ok|now|so|and|can you|could you)[,\s]+)*paint\b(?:\s+me\b)?|(?<!\p{L})[اإأ]رسم(?:\s*لي|ي)?(?!\p{L}))\s+"#
+        let verb = #"(?i)(?:\b(?:draw|drawing|sketch|illustrate)\b(?:\s+me\b)?|^(?:(?:please|okay|ok|now|so|and|can you|could you)[,\s]+)*paint\b(?:\s+me\b)?|"# + PaintWords.draw + #")\s+"#
         guard let found = text.range(of: verb, options: .regularExpression) else { return nil }
         text = String(text[found.upperBound...])
 
@@ -40,11 +59,11 @@ struct PaintDrawingRequest: Equatable {
         let sentences = text.components(separatedBy: CharacterSet(charactersIn: ".!?؟"))
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         guard let first = sentences.first else { return nil }
-        let chatter = #"(?i)^(?:please|thank you|thanks|okay|ok|now|شكرا|من فضلك)$"#
+        let chatter = #"(?i)^(?:please|thank you|thanks|okay|ok|now|شكرا|من فضلك|لو سمحت|تمام)$"#
         guard sentences.dropFirst().allSatisfy({ matches($0, chatter) }) else { return nil }
         text = first
 
-        let fillers = #"(?i)[,،\s]+(?:please|now|again|too|as well|also|for me|thanks|thank you|(?:in|on|using|with)\s+(?:the\s+|this\s+)?(?:its\s*paint|paint|canvas|screen|page)|من فضلك|لو سمحت|كمان)$"#
+        let fillers = #"(?i)[,،\s]+(?:please|now|again|too|as well|also|for me|thanks|thank you|(?:in|on|using|with)\s+(?:the\s+|this\s+)?(?:its\s*paint|paint|canvas|screen|page)|من فضلك|لو سمحت|كمان|دلوقتي|بس|(?:مر[ةه]\s+)?(?:تاني[ةه]?|[أا]خرى)|من\s+(?:ال)?[أا]ول(?:\s+و\s*جديد)?|من\s+جديد|(?:على|في)\s+(?:الشاش[ةه]|اللوح[ةه]|الصفح[ةه]))$"#
         strip(fillers, from: &text)
 
         let furtherSteps = #"(?i)\b(?:then|save|export|click|select|erase|delete|remove|undo|tool|pencil|brush|eraser)\b|(?<!\p{L})(?:ثم|احفظ|امسح|احذف)(?!\p{L})"#
@@ -52,7 +71,12 @@ struct PaintDrawingRequest: Equatable {
         guard !matches(text, furtherSteps), !matches(text, refersToExisting) else { return nil }
 
         var placement = Placement.automatic
-        if let relation = relation(in: text, drawn: drawn) {
+        if let region = leadingArabicRegion(in: text) {
+            placement = .region(horizontal: region.horizontal, vertical: region.vertical)
+            text = region.rest
+        } else if matches(text, #"^(?:على|عل[يى]ه[ا]?|في|فيه[ا]?|فوق|تحت|جنب|جوا|بين)(?!\p{L})"#) {
+            return nil // "ارسم على البيت قبعة" adds to a finished drawing.
+        } else if let relation = relation(in: text, drawn: drawn) {
             placement = .relative(relation.side, to: relation.target)
             text = relation.rest
         } else if let region = region(in: text) {
@@ -84,7 +108,11 @@ struct PaintDrawingRequest: Equatable {
     var prompt: String {
         // Only for animals: a fixed hint leaks into other subjects (a dog once grew wheels).
         let animal = matches(subject, #"(?i)\b(?:dog|puppy|cat|kitten|horse|pony|donkey|cow|bull|sheep|goat|lion|tiger|elephant|camel|deer|wolf|fox|bear|pig|zebra|giraffe)s?\b|كلب|قطة|قطه|حصان|حمار|بقرة|خروف|أسد|اسد|نمر|فيل|جمل"#)
-        let hint = animal ? " Side view: an ellipse for the body, a circle for the head overlapping one end of it, ears, an eye, four straight legs under the body and a tail at the other end." : ""
+        // Only for a person alone, so "a boy on a bike" keeps its own pose.
+        let person = subject.split(whereSeparator: \.isWhitespace).count <= 3
+            && matches(subject, #"(?i)\b(?:boy|girl|man|woman|child|kid|person)$|(?<!\p{L})(?:ولد|بنت|طفل[ةه]?|راجل|رجل|شخص|صبي|فتا[ةه])(?!\p{L})"#)
+        let hint = animal ? " Side view: an ellipse for the body, a circle for the head overlapping one end of it, ears, an eye, four straight legs under the body and a tail at the other end."
+            : person ? " Standing, front view: a round head with hair, two eyes and a smile, a neck, a clothed body, two arms, two legs and shoes." : ""
         return """
         Draw this as a simple black outline picture: \(subject)
         Use viewBox="0 0 200 200" and 5-14 elements from path, circle, ellipse, rect, line, polygon. Show exactly this subject in its most typical view with correct proportions, and make the parts touch where they should.\(hint)
@@ -106,14 +134,32 @@ struct PaintDrawingRequest: Equatable {
     private static func region(in text: String) -> (horizontal: Int?, vertical: Int?, rest: String)? {
         let place = #"(?:top|bottom|upper|lower|left|right|middle|center|centre)"#
         let pattern = #"(?i)[,\s]+(?:on|in|at|to|near|from)\s+(?:the\s+)?((?:"# + place + #")(?:[\s-]+(?:"# + place + #"))?)(?:\s+(?:hand\s+)?(?:corner|side|part|half|area|edge))?(?:\s+of\s+(?:the\s+)?(?:screen|canvas|page|window|drawing))?$"#
-        let arabic = #"\s+(?:على|في|فى|ناحية)\s+(?:ال)?(أعلى|اعلى|فوق|أسفل|اسفل|تحت|يمين|يسار|شمال|وسط|نص|منتصف)(?:\s+(?:الشاشة|الشاشه|الصفحة|الصفحه|اللوحة))?$"#
-        guard let hit = capture(pattern, in: text) ?? capture(arabic, in: text) else { return nil }
-        let words = hit.group.lowercased()
+        guard let hit = capture(pattern, in: text) ?? capture(#"[،,\s]+"# + arabicPlace + "$", in: text) else { return nil }
+        let axes = axes(hit.group.lowercased())
+        return (axes.horizontal, axes.vertical, hit.rest)
+    }
+
+    /// "في الناحية اليمين", "على اليمين", "ناحية الشمال", "في أعلى يمين الشاشة" or "تحت على اليسار".
+    private static let arabicPlace: String = {
+        let word = #"(?:ال)?(?:[أا]على|فوق|[أا]سفل|تحت|يمين|يمنى|يسار|يسرى|شمال|وسط|نص|منتصف)"#
+        let side = #"(?:ال)?(?:ناحي[ةه]|جه[ةه]|جانب|جزء|ركن|زاوي[ةه])"#
+        let lead = #"(?:(?:على|علي|في|فى)\s+(?:"# + side + #"\s+)?|"# + side + #"\s+|(?=(?:فوق|تحت)(?!\p{L})))"#
+        return lead + "(" + word + #"(?:\s+(?:(?:على|علي|في|فى)\s+)?"# + word + #")?)(?!\p{L})(?:\s+(?:من\s+)?(?:الشاش[ةه]|الصفح[ةه]|اللوح[ةه]|الرسم[ةه]?))?"#
+    }()
+
+    /// "ارسم على اليمين ولد" names the place first.
+    private static func leadingArabicRegion(in text: String) -> (horizontal: Int?, vertical: Int?, rest: String)? {
+        guard let place = text.range(of: "^" + arabicPlace + #"[،,\s]+"#, options: .regularExpression) else { return nil }
+        let axes = axes(String(text[place]))
+        return (axes.horizontal, axes.vertical, String(text[place.upperBound...]))
+    }
+
+    private static func axes(_ words: String) -> (horizontal: Int?, vertical: Int?) {
         func has(_ options: String...) -> Bool { options.contains { words.contains($0) } }
-        let left = has("left", "يسار", "شمال"), right = has("right", "يمين")
+        let left = has("left", "يسار", "يسرى", "شمال"), right = has("right", "يمين", "يمنى")
         let top = has("top", "upper", "أعلى", "اعلى", "فوق"), bottom = has("bottom", "lower", "أسفل", "اسفل", "تحت")
         let middle = has("middle", "cent", "وسط", "نص", "منتصف")
-        return (left ? -1 : right ? 1 : middle ? 0 : nil, top ? -1 : bottom ? 1 : middle ? 0 : nil, hit.rest)
+        return (left ? -1 : right ? 1 : middle ? 0 : nil, top ? -1 : bottom ? 1 : middle ? 0 : nil)
     }
 
     /// Only "it" or something already drawn counts, so "a house by the sea" stays one picture.

@@ -58,9 +58,11 @@ Multi-step and visual tasks run Qwen with thinking disabled over projected live 
 
 ## Draw anything in a paint app
 
-Open a paint app such as ItsPaint, then say or type what you want: “Draw a ship”, “Draw a cat on the left”, “Draw a house with a tree and a sun” or “ارسم سفينة”. Anees asks the selected Qwen4 model for one small outline picture of that subject. It then scales the picture without distortion and draws it with the Pencil in free space on the canvas. One picture usually takes about 7 to 20 seconds.
+Open a paint app such as ItsPaint, then say or type what you want: “Draw a ship”, “Draw a cat on the left”, “Draw a house with a tree and a sun” or “ارسم ولد على اليمين”. Anees asks the selected Qwen4 model for one small outline picture of that subject. It then scales the picture without distortion and draws it with the Pencil in free space on the canvas. One picture usually takes about 7 to 20 seconds.
 
 Add a place at the end of the request, such as “on the top”, “in the bottom right corner” or “in the middle”. “Beside it” or “to the left of the car” refers to pictures Anees drew earlier on this canvas. “Small” makes the picture smaller. If the requested spot is full, Anees overlaps as little as possible. Counted basic shapes such as “Draw 3 circles” use a fixed layout without the model.
+
+Arabic requests accept Egyptian phrasing and places before or after the subject, such as “ارسم بيت في أعلى يمين الشاشة” or “ارسم على الشمال شجرة”. “امسح الشاشة” clears the canvas, and “امسح الشاشة وارسم ولد من جديد” clears it before drawing when Auto-run steps is on. Anees also recognizes some common mishearings of these words.
 
 Pictures are simple outlines in the current color, and an unusual subject may look rough. Undo in the paint app removes strokes. Speech recognition can write “ship” as “shape”, so a spoken “Draw a shape” draws a ship and the reply says so. Typed text is taken literally. Requests that change an existing drawing, choose a tool or contain a further step use the step-by-step desktop agent instead.
 

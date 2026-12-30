@@ -4866,7 +4866,8 @@ enum PaintCanvasPlan {
             "امسح اللوحة", "امسح اللوحه", "امسح الكل", "امسح كل حاجة", "امسح كل حاجه",
             "نظف الشاشة", "نظف الشاشه", "فضي الشاشة", "فضي الشاشه"
         ]
-        let arabicMatch = arabicTargets.contains { text == $0 || text.hasPrefix($0 + " ") }
+        let arabicMatch = !PaintWords.asksToDraw(raw) &&
+            (arabicTargets.contains { text == $0 || text.hasPrefix($0 + " ") } || PaintWords.onlyClears(text))
         return englishMatch || arabicMatch
     }
 
@@ -4877,12 +4878,8 @@ enum PaintCanvasPlan {
         let hasClear = lower.range(
             of: #"\b(?:clear|erase|wipe|clean|reset)\s+(?:the\s+|this\s+|whole\s+|entire\s+)?(?:screen|canvas|drawing|board|everything|all)\b"#,
             options: .regularExpression
-        ) != nil || raw.contains("امسح الشاشة") || raw.contains("امسح الشاشه") || raw.contains("امسح الرسم")
-        let hasDraw = lower.range(
-            of: #"\b(?:draw|drawing|sketch|paint)\b"#,
-            options: .regularExpression
-        ) != nil || raw.contains("ارسم")
-        return hasClear && hasDraw
+        ) != nil || PaintWords.asksToClear(raw)
+        return hasClear && PaintWords.asksToDraw(raw)
     }
 
     /// Standard two-step clear sequence (`⌘A` + `⌫`) using non-destructive "clear" phrasing.
@@ -5099,7 +5096,9 @@ enum AgentPromptBuilder {
         let knownPhantoms = [
             "thank you for watching", "thanks for watching", "subscribe to my channel",
             "please subscribe", "like and subscribe", "subtitles by", "captions by",
-            "amara.org", "see you in the next video", "thank you for listening"
+            "amara.org", "see you in the next video", "thank you for listening",
+            // Whisper writes these Arabic subtitle credits and outros for silence or noise.
+            "نانسي قنقر", "اشتركوا في القناة", "اشترك في القناة", "شكرا للمشاهدة", "شكراً للمشاهدة", "شكرا على المشاهدة"
         ]
         if knownPhantoms.contains(where: { lower.contains($0) }) { return true }
 
@@ -5285,7 +5284,9 @@ enum AgentPromptBuilder {
         let lower = goal.lowercased()
         let cues = #"\b(?:brightness|volume|mute|unmute|dark\s+mode|light\s+mode|night\s+shift|true\s+tone|wi-?fi|bluetooth|airdrop|focus|do\s+not\s+disturb|dnd|battery|low\s+power|lock\s+screen|sleep|restart|shut\s*down|dock|stage\s+manager|menu\s+bar|notification|notifications|system\s+settings|system\s+preferences|privacy|security|firewall|filevault|keyboard\s+backlight|keyboard\s+language|input\s+source|trackpad|natural\s+scrolling|tap\s+to\s+click|hidden\s+files|printer|time\s+machine|wallpaper|screen\s+saver|spotlight|accessibility|reduce\s+motion|caffeinate|keep\s+awake)\b"#
         if lower.range(of: cues, options: .regularExpression) != nil { return true }
-        return ["سطوع", "إضاءة", "اضاءة", "الصوت", "الوضع الداكن", "البطارية", "واي فاي", "بلوتوث", "إشعارات", "اشعارات", "إعدادات", "اعدادات", "الشاشة"].contains { goal.contains($0) }
+        return ["سطوع", "إضاءة", "اضاءة", "الصوت", "الوضع الداكن", "البطارية", "واي فاي", "بلوتوث", "إشعارات", "اشعارات", "إعدادات", "اعدادات",
+                // Not "الشاشة" alone: "امسح الشاشة" clears a drawing.
+                "قفل الشاشة", "اقفل الشاشة", "شاشة القفل", "اطفي الشاشة", "شاشة التوقف", "نور الشاشة"].contains { goal.contains($0) }
     }
 
     static func isWindowTilingGoal(_ goal: String) -> Bool {
@@ -5397,8 +5398,8 @@ enum AgentPromptBuilder {
             lines.append("Copy/paste: prefer {\"action\":\"copy_paste\",\"from_x\":X,\"from_y\":Y,\"to_x\":X2,\"to_y\":Y2} when both fields are visible; otherwise batch {\"steps\":[click source, hotkey [\"command\",\"a\"], hotkey [\"command\",\"c\"], click target, hotkey [\"command\",\"v\"], done]}.")
         }
         let isEraseOrClear = goalLower.contains("remove") || goalLower.contains("delete") || goalLower.contains("clear") ||
-            goalLower.contains("erase") || goalLower.contains("undo") || goal.contains("امسح") || goal.contains("احذف")
-        let isAlsoDraw = goalLower.range(of: #"\b(?:draw|drawing|sketch|paint)\b"#, options: .regularExpression) != nil || goal.contains("ارسم")
+            goalLower.contains("erase") || goalLower.contains("undo") || goal.contains("امسح") || goal.contains("احذف") || PaintWords.asksToClear(goal)
+        let isAlsoDraw = PaintWords.asksToDraw(goal)
         if inPaintApp {
             if isEraseOrClear && !isAlsoDraw {
                 lines.append("Paint canvas erase: prefer {\"action\":\"hotkey\",\"keys\":[\"command\",\"z\"]} (undo) or {\"steps\":[{\"action\":\"hotkey\",\"keys\":[\"command\",\"a\"]},{\"action\":\"key\",\"key\":\"backspace\"}]} to clear the canvas cleanly instead of single-line eraser drags. Check Canvas blank=yes before repeating; if blank=yes emit done immediately.")

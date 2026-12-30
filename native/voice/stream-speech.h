@@ -199,7 +199,7 @@ struct SpeechStream {
                 if(strcmp(turn.language,"en")==0){
                     params.initial_prompt="Please help me with Outlook New Mail, From and To text boxes, Finder Desktop, Chrome, Safari, Excel, and GitHub Desktop. Open ItsPaint, then draw a ship, a sheep, a car and a house.";
                 }else if(strcmp(turn.language,"ar")==0){
-                    params.initial_prompt="ساعدني في استخدام أوتلوك وكروم ويوتيوب وفايندر وإكسل على سطح المكتب. افتح برنامج الرسم وارسم سفينة وسيارة وبيت.";
+                    params.initial_prompt="ساعدني في استخدام أوتلوك وكروم ويوتيوب وفايندر وإكسل على سطح المكتب. افتح ItsPaint. امسح الشاشة. ارسم ولد وسفينة وسيارة وبيت على اليمين.";
                 }
             }
             const int durationTokens=std::clamp(int(((end-begin)*14)/rate)+24,32,224);

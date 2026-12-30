@@ -1572,7 +1572,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         if !fastStructuredStep && inPaintAppStep && (noRealStepYet || !pictureTried) && provider.generateAgentText != nil,
                            let currentFrame = desk.newest {
                             let goalLower = effectiveGoal.lowercased()
-                            let isPureDrawGoal = (goalLower.range(of: #"\b(?:draw|drawing|sketch|paint)\b"#, options: .regularExpression) != nil || effectiveGoal.contains("ارسم"))
+                            let isPureDrawGoal = PaintWords.asksToDraw(effectiveGoal)
                                 && !AgentPromptBuilder.isQuestionGoal(effectiveGoal)
                                 && goalLower.range(of: #"\b(?:tool|pencil|brush|eraser|color|colour|red|blue|green|yellow|click|select)\b"#, options: .regularExpression) == nil
                             // One new picture ("draw a ship") needs no screenshot: Swift finds the free space.
@@ -1690,7 +1690,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                                                          meta: ["labels": "\(evidence?.labels.count ?? 0)", "post_scroll": "true"])
                             step = resolved
                         } else {
-                            let systemSnap: String? = (AgentPromptBuilder.isSystemControlGoal(effectiveGoal)
+                            let systemSnap: String? = picture == nil && (AgentPromptBuilder.isSystemControlGoal(effectiveGoal)
                                 || AgentPromptBuilder.isWindowTilingGoal(effectiveGoal))
                                 ? MacSystemController.captureSnapshot(display: desk.newest?.display ?? CGMainDisplayID()).promptLine()
                                 : nil
