@@ -72,6 +72,8 @@ Text chat and document extraction work without the optional media weights. The f
 
 The speech helper itself is built by `native/build-speech.sh`. The first build fetches the pinned whisper.cpp 1.9.6 source archive unless a local copy exists in `build-native`. It verifies the archive and builds static libraries with CMake. An offline rebuild needs the archive available in advance.
 
+Run `./download-voice.sh` for Supertonic 3, the voice that speaks replies. `native/build-voice.sh` compiles its helper, AneesSpeak, from `native/speak.mm`. The first build fetches the pinned ONNX Runtime 1.28.3 and verifies it. The script stops if the library contains network code, because later Mac releases include usage reporting.
+
 ## Building and launching each edition
 
 Build the main 4-bit app with the following commands. Save drafts and quit an earlier copy before replacing its bundle. Open the rebuilt copy to run the new code.
@@ -102,7 +104,7 @@ The libraries link directly into each Mac app. Muse and Gemma inference needs no
 
 `build-native.sh` runs `native/layout.py`, which uses the GGUF reader in `tools/make_ple_only.py`. After checking file sizes and header hashes, it writes all available Qwen layouts into `layout.inc`. The `QWEN_Q4` definition selects the initial format. The default layout and shared Q8 prediction head are required. A missing or invalid alternate layout is skipped with a warning. Install it and rebuild to enable it. Both editions include the IQ2, IQ3 and Q4_K Metal kernels. The script assembles `qwen.metal` from native shaders, compiles the command line program and exercises its Metal pipelines before packaging the Mac app.
 
-The app contains `Contents/MacOS/Anees`, `Contents/Helpers/QwenSpeech`, the offline wiki in `Contents/Resources/AneesWiki.json`, shader source, licenses and bundle metadata. The helper, shared AneesVoiceKit framework in `Contents/Frameworks`, and app are signed with `CODESIGN_IDENTITY` when set, with a local `Anees Local Dev` Code Signing certificate in Keychain Access when available, or with local ad hoc signatures otherwise. Using a stable local Code Signing certificate prevents macOS from invalidating Accessibility and Screen Recording permissions on rebuilds. Keep the app beside the external `models` directory. At startup `native/mac.mm` makes the bundle’s parent the working directory, so moving the app alone can break model loading.
+The app contains `Contents/MacOS/Anees`, `Contents/Helpers/QwenSpeech`, `Contents/Helpers/AneesSpeak` with its ONNX Runtime library in `Contents/Frameworks`, the offline wiki in `Contents/Resources/AneesWiki.json`, shader source, licenses and bundle metadata. The helpers, shared AneesVoiceKit framework in `Contents/Frameworks`, and app are signed with `CODESIGN_IDENTITY` when set, with a local `Anees Local Dev` Code Signing certificate in Keychain Access when available, or with local ad hoc signatures otherwise. Using a stable local Code Signing certificate prevents macOS from invalidating Accessibility and Screen Recording permissions on rebuilds. Keep the app beside the external `models` directory. At startup `native/mac.mm` makes the bundle’s parent the working directory, so moving the app alone can break model loading.
 
 ## Where to change the code
 
@@ -111,7 +113,7 @@ The app contains `Contents/MacOS/Anees`, `Contents/Helpers/QwenSpeech`, the offl
 - `native/chat.h` manages Qwen generation. `native/tokenizer.h` formats Qwen turns and `native/reply.h` budgets reasoning and answers.
 - `native/engine.h` runs Qwen. `native/experts.h` and `native/reclaim.h` coordinate weight reads and memory reuse.
 - `native/chat-history.h` and `native/chat-memory.h` connect the interface to local storage. `native/transcript.h` and `native/markdown.h` render replies.
-- `native/attachments.h` prepares files. `native/web-plan.h` and `native/web-research.h` select and retrieve web evidence. `native/speech.mm` runs in the separate speech helper.
+- `native/attachments.h` prepares files. `native/web-plan.h` and `native/web-research.h` select and retrieve web evidence. `native/speech.mm` runs in the separate speech recognition helper. `native/speak.mm` runs in the speaking voice helper, which `voice/Shared/NaturalVoice.swift` starts and stops.
 
 ## Checking a new build
 

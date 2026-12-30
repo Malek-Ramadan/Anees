@@ -186,13 +186,13 @@ enum DesktopAccess {
 
     static func privacySettingsURL(for message: String) -> URL? {
         let lower = message.lowercased()
-        if lower.contains("screen") && lower.contains("recording") {
+        if lower.contains("screen") && lower.contains("recording") || lower.contains("تسجيل الشاشة") {
             return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
         }
-        if lower.contains("accessibility") {
+        if lower.contains("accessibility") || lower.contains("إمكانية الوصول") {
             return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
         }
-        if lower.contains("microphone") {
+        if lower.contains("microphone") || lower.contains("إذن لاستخدام الميكروفون") {
             return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
         }
         return nil

@@ -1756,7 +1756,49 @@ struct AgentStep: Equatable {
     static func parse(_ raw: String) -> AgentStep? {
         if let step = parseSingle(raw) { return step }
         let repaired = repairMissingKeyQuotes(raw)
-        return repaired == raw ? nil : parseSingle(repaired)
+        if repaired != raw, let step = parseSingle(repaired) { return step }
+        return parseUnclosed(repaired)
+    }
+
+    /// Small quants sometimes end their turn before the closing brackets
+    /// (`{"action":"hotkey","keys":["command","["`). Closes them only when the reply stops right
+    /// after a whole string or value. A reply cut inside a string or a number stays an error,
+    /// because its meaning is unknown.
+    static func closeMissingBrackets(_ raw: String) -> String? {
+        guard raw.utf8.count <= 16384, let start = raw.firstIndex(of: "{") else { return nil }
+        var text = raw[start...].trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.last == "," { text.removeLast() }
+        guard let last = text.last, "\"]}el".contains(last) else { return nil }
+        var closers: [Character] = []
+        var inString = false
+        var escaped = false
+        for ch in text {
+            if inString {
+                if escaped { escaped = false }
+                else if ch == "\\" { escaped = true }
+                else if ch == "\"" { inString = false }
+                continue
+            }
+            switch ch {
+            case "\"": inString = true
+            case "{": closers.append("}")
+            case "[": closers.append("]")
+            case "}", "]":
+                guard closers.popLast() == ch else { return nil }
+            default: break
+            }
+        }
+        guard !inString, !closers.isEmpty else { return nil }
+        return text + String(closers.reversed())
+    }
+
+    /// Only simple input actions are repaired. A longer payload may have lost real content.
+    private static func parseUnclosed(_ raw: String) -> AgentStep? {
+        guard let closed = closeMissingBrackets(raw), let step = parseSingle(closed) else { return nil }
+        switch step.action {
+        case .hotkey, .key, .scroll, .click, .openApp: return step
+        default: return nil
+        }
     }
 
     private static func parseSingle(_ raw: String) -> AgentStep? {
@@ -1782,7 +1824,11 @@ struct AgentStep: Equatable {
         let steps = parsePlanCore(raw)
         guard steps.isEmpty else { return steps }
         let repaired = repairMissingKeyQuotes(raw)
-        return repaired == raw ? [] : parsePlanCore(repaired)
+        if repaired != raw {
+            let fixed = parsePlanCore(repaired)
+            if !fixed.isEmpty { return fixed }
+        }
+        return parseUnclosed(repaired).map { [$0] } ?? []
     }
 
     private static func parsePlanCore(_ raw: String) -> [AgentStep] {
@@ -2490,10 +2536,11 @@ struct AgentStep: Equatable {
             let app = (object["app"] as? String ?? object["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             if let app, !app.isEmpty, AgentStep.blockedAppNames.contains(app.lowercased()) { return nil }
             action = .windowAction(operation: "close_window", app: app?.isEmpty == true ? nil : app)
-        case "window_action":
-            let op = ((object["operation"] as? String) ?? (object["op"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        case "window_action", "window":
+            var op = ((object["operation"] as? String) ?? (object["op"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if op == "close" { op = "close_window" }
             guard ["minimize", "maximize", "hide", "close_window"].contains(op) else { return nil }
-            let app = (object["app"] as? String ?? object["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let app = (object["app"] as? String ?? object["name"] as? String ?? object["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             if let app, !app.isEmpty, AgentStep.blockedAppNames.contains(app.lowercased()) { return nil }
             action = .windowAction(operation: op, app: app?.isEmpty == true ? nil : app)
         case "wait":
@@ -2709,6 +2756,9 @@ struct AgentStep: Equatable {
                 ?? (object["text"] as? String)
                 ?? (object["message"] as? String)
                 ?? (object["prompt"] as? String)
+                ?? (object["query"] as? String)
+                ?? (object["content"] as? String)
+                ?? (object["answer"] as? String)
             guard let q = rawQuestion?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !q.isEmpty else { return nil }
             action = .askUser(question: String(q.prefix(400)))
@@ -2837,6 +2887,84 @@ struct AgentStep: Equatable {
             index = raw.index(after: index)
         }
         return nil
+    }
+}
+
+/// “Close the current tab”, including how speech recognition mishears it (“close the current tape”,
+/// “close the current to open the tab in Chrome right now”).
+struct CloseTabIntent: Equatable {
+    /// The browser named in the request, if any.
+    let browser: String?
+    /// True when the word heard was “tape” or “tap”, which means a tab only while a browser is in front.
+    let misheard: Bool
+
+    static func parse(_ raw: String) -> CloseTabIntent? {
+        var text = AgentFastPath.deduplicateRepeatedSentence(raw).lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r.,!?"))
+        let leadIn = #"^(?:(?:hey\s+anees|anees|okay|ok|now|so|just|well|please|can\s+you|could\s+you)[,\s]+)+"#
+        if let r = text.range(of: leadIn, options: .regularExpression) { text.removeSubrange(r) }
+        var browser: String?
+        for name in AgentStep.browserBundleIDs.keys.sorted(by: { $0.count > $1.count }) {
+            let named = #"\s+(?:in|on|from)\s+(?:the\s+)?\#(NSRegularExpression.escapedPattern(for: name))\b"#
+            if let r = text.range(of: named, options: .regularExpression) {
+                browser = name
+                text.removeSubrange(r)
+                break
+            }
+        }
+        let tail = #"(?:\s+(?:right\s+now|now|please|for\s+me))*$"#
+        let words = #"(?:(?:the|this|that|my|current|currently|active|open|opened|to)\s+)"#
+        if text.range(of: "^close\\s+\(words)*(?:browser\\s+)?tab" + tail, options: .regularExpression) != nil {
+            return CloseTabIntent(browser: browser, misheard: false)
+        }
+        if text.range(of: "^close\\s+\(words)+(?:tape|tap)" + tail, options: .regularExpression) != nil {
+            return CloseTabIntent(browser: browser, misheard: true)
+        }
+        return nil
+    }
+
+    /// Command+W goes to the front app, so it must be the named browser, or any browser for “tape”.
+    func applies(activeBrowser: String?) -> Bool {
+        if let browser { return activeBrowser != nil && activeBrowser == AgentFastPath.activeBrowserName(frontApp: browser) }
+        return !misheard || activeBrowser != nil
+    }
+}
+
+/// “Move the mouse a little to the right”, measured from where the pointer is now. It may follow
+/// an explanation (“This is not the first video. So move the mouse a little bit to the right.”).
+struct RelativeMoveIntent: Equatable {
+    let dx: Int
+    let dy: Int
+
+    static func parse(_ raw: String) -> RelativeMoveIntent? {
+        let text = AgentFastPath.deduplicateRepeatedSentence(raw).lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r.,!?"))
+        guard text.count <= 300 else { return nil }
+        let amount = #"((?:\s+(?:just|a|an|little|tiny|small|bit|slightly|more|further|lot|far))*)"#
+        let pattern = #"(?:^|[.,!?]\s*|\b(?:so|please|now|just|okay|ok|you)\s+)move\s+(?:the\s+|your\s+)?(?:mouse|cursor|pointer)"#
+            + amount + #"(?:\s+to(?:\s+the)?)?\s+(right|left|up|down)(?:\s+side)?"# + amount + #"(?:\s+(?:please|now))*$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let before = Range(match.range(at: 1), in: text),
+              let side = Range(match.range(at: 2), in: text),
+              let after = Range(match.range(at: 3), in: text) else { return nil }
+        let size = "\(text[before]) \(text[after])"
+        let step: Int
+        if size.range(of: #"\b(?:little|tiny|small|bit|slightly)\b"#, options: .regularExpression) != nil { step = 60 }
+        else if size.range(of: #"\b(?:lot|far)\b"#, options: .regularExpression) != nil { step = 250 }
+        else { step = 120 }
+        switch text[side] {
+        case "right": return RelativeMoveIntent(dx: step, dy: 0)
+        case "left": return RelativeMoveIntent(dx: -step, dy: 0)
+        case "up": return RelativeMoveIntent(dx: 0, dy: -step)
+        default: return RelativeMoveIntent(dx: 0, dy: step)
+        }
+    }
+
+    func resolve(from pointer: (x: Int, y: Int)) -> AgentStep {
+        let side = dx > 0 ? "right" : dx < 0 ? "left" : dy < 0 ? "up" : "down"
+        return AgentStep(thought: "Moving the pointer \(side)",
+                         action: .move(x: max(5, min(995, pointer.x + dx)), y: max(5, min(995, pointer.y + dy))))
     }
 }
 
@@ -3112,6 +3240,7 @@ enum AgentFastPath {
            let match = regex.firstMatch(in: workingNorm, range: NSRange(workingNorm.startIndex..., in: workingNorm)),
            let targetRange = Range(match.range(at: 1), in: workingNorm) {
             let target = String(workingNorm[targetRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: #"\s+(?:مره\s+)?(?:تاني|تانيه)$"#, with: "", options: .regularExpression)
             for (k, appName) in arabicDirectApps where normalizeArabicForMatch(k) == target {
                 return AgentStep(thought: "Opening \(appName)", action: .openApp(name: appName))
             }
@@ -3207,6 +3336,24 @@ enum AgentFastPath {
         return nil
     }
 
+    /// True for “scroll to the top”, false for the bottom, nil for anything else.
+    static func pageEdge(_ lower: String) -> Bool? {
+        let way = #"(?:all\s+the\s+way\s+)?"#
+        let until = #"(?:to|until|till|til)\s+(?:(?:you\s+)?(?:reach|get\s+to)\s+)?(?:the\s+)?(?:very\s+)?"#
+        let page = #"(?:\s+of\s+(?:the\s+|this\s+)?page)"#
+        let tail = #"(?:\s+(?:again|please|now))*$"#
+        for (direction, edge, toTop) in [("up", "(?:top|beginning|start)", true), ("down", "(?:bottom|end)", false)] {
+            let word = toTop ? "top" : "(?:bottom|end)"
+            let patterns = [
+                "^scroll\\s+\(way)(?:back\\s+)?(?:\(direction)\\s+)?\(way)\(until)\(edge)\(page)?\(tail)",
+                "^scroll\\s+all\\s+the\\s+way\\s+(?:back\\s+)?\(direction)\(tail)",
+                "^go\\s+(?:back\\s+)?(?:\(direction)\\s+)?to\\s+(?:the\\s+)?(?:\(word)\(page)?|\(edge)\(page))\(tail)"
+            ]
+            if patterns.contains(where: { lower.range(of: $0, options: .regularExpression) != nil }) { return toTop }
+        }
+        return nil
+    }
+
     static func parse(_ raw: String,
                       preferredBrowser: String = "chrome",
                       activeSearchSite: String? = nil,
@@ -3225,6 +3372,12 @@ enum AgentFastPath {
             text = String(text[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         guard !text.isEmpty else { return nil }
+        // “Go to the home of YouTube” and “go to the YouTube home page” both open the site.
+        for pattern in [#"(?i)^(?:go|navigate|return|take\s+me)\s+(?:back\s+)?to\s+(?:the\s+)?(?:home|main|front)(?:\s*page|\s+screen)?\s+(?:of|on|for|in)\s+(?:the\s+)?(youtube|google|github|gmail|linkedin|reddit)$"#,
+                        #"(?i)^(?:go|navigate|return|take\s+me)\s+(?:back\s+)?to\s+(?:the\s+)?(youtube|google|github|gmail|linkedin|reddit)(?:'s)?\s+(?:home|main|front)(?:\s*page|\s+screen)?$"#]
+        where text.range(of: pattern, options: .regularExpression) != nil {
+            text = text.replacingOccurrences(of: pattern, with: "open $1", options: .regularExpression)
+        }
         let lower = text.lowercased()
 
         // Generic explicitly-dimensioned table (e.g. "Draw a table of 7 columns and 4 rows")
@@ -3274,11 +3427,9 @@ enum AgentFastPath {
         if let sysControlStep = SystemControlIntent.parse(text) {
             return sysControlStep
         }
-        if lower.range(of: #"^(?:scroll\s+(?:all\s+the\s+way\s+)?down\s+(?:to|until)\s+(?:the\s+)?(?:end|bottom)(?:\s+of\s+(?:the\s+)?page)?|scroll\s+to\s+(?:the\s+)?(?:bottom|end)(?:\s+of\s+(?:the\s+)?page)?|go\s+to\s+(?:the\s+)?(?:bottom|end)(?:\s+of\s+(?:the\s+)?page)?)$"#, options: .regularExpression) != nil {
-            return AgentStep(thought: "Scrolling to bottom of page", action: .hotkey(modifiers: ["command"], key: "down"))
-        }
-        if lower.range(of: #"^(?:scroll\s+(?:all\s+the\s+way\s+)?up\s+(?:to|until)\s+(?:the\s+)?top(?:\s+of\s+(?:the\s+)?page)?|scroll\s+to\s+(?:the\s+)?top(?:\s+of\s+(?:the\s+)?page)?|go\s+to\s+(?:the\s+)?top(?:\s+of\s+(?:the\s+)?page)?)$"#, options: .regularExpression) != nil {
-            return AgentStep(thought: "Scrolling to top of page", action: .hotkey(modifiers: ["command"], key: "up"))
+        if let toTop = pageEdge(lower) {
+            return AgentStep(thought: "Scrolling to \(toTop ? "top" : "bottom") of page",
+                             action: .hotkey(modifiers: ["command"], key: toTop ? "up" : "down"))
         }
         if lower.range(of: #"^scroll\s+down(?:\s+(?:again|more|a\s+bit|a\s+little|further|please|now))*$"#, options: .regularExpression) != nil {
             return AgentStep(thought: "Scrolling down", action: .scroll(x: 500, y: 500, dy: -6))
@@ -3303,8 +3454,10 @@ enum AgentFastPath {
         }
         switch lower {
         case "new tab", "open new tab": return AgentStep(thought: "Opening new tab", action: .hotkey(modifiers: ["command"], key: "t"))
-        case "close tab", "close this tab": return AgentStep(thought: "Closing tab", action: .hotkey(modifiers: ["command"], key: "w"))
         default: break
+        }
+        if CloseTabIntent.parse(raw) != nil {
+            return AgentStep(thought: "Closing tab", action: .hotkey(modifiers: ["command"], key: "w"))
         }
 
         // 0c. Native macOS window management fast-paths (minimize / maximize / hide / close window)
@@ -3321,14 +3474,18 @@ enum AgentFastPath {
                 var targetApp: String?
                 if match.numberOfRanges > 1, let r = Range(match.range(at: 1), in: cleaned) {
                     var raw = String(cleaned[r]).trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r.,!?"))
-                    if let lr = raw.range(of: #"(?i)^(?:the|this|that|current|active)\s+"#, options: .regularExpression) {
+                    if let lr = raw.range(of: #"(?i)^(?:(?:the|this|that|current|active)\s+)+"#, options: .regularExpression) {
                         raw.removeSubrange(lr)
+                    }
+                    if let nr = raw.range(of: #"(?i)(?:\s+(?:right\s+now|now|please))+$"#, options: .regularExpression) {
+                        raw.removeSubrange(nr)
                     }
                     if let tr = raw.range(of: #"(?i)\s+(?:window|app|application)$"#, options: .regularExpression) {
                         raw.removeSubrange(tr)
                     }
                     let rawLower = raw.lowercased()
-                    if rawLower.contains(" and ") || rawLower.contains(" then ") || rawLower == "tab" || rawLower.hasSuffix(" tab") {
+                    if rawLower.contains(" and ") || rawLower.contains(" then ") || rawLower.range(of: #"\b(?:tabs?|to|the|open|opened|all|other|every)\b"#, options: .regularExpression) != nil {
+                        // A sentence rather than an app name, so leave it to the model.
                         continue
                     }
                     let pronouns: Set<String> = ["it", "this", "that", "window", "app", "application"]
@@ -4284,8 +4441,14 @@ struct OrdinalClickIntent: Equatable {
     let button: AgentMouseButton
     let clicks: Int
     let scope: String? // e.g. "shorts" when user asks for "first video in shorts"
+    let side: String? // "right" or "left" for "first video on the right"
+    /// Where counting starts. “From the right” and “the middle one” count along the first row.
+    enum Place { case reading, fromRight, middle }
+    let place: Place
 
-    init(ordinal: Int, noun: String, button: AgentMouseButton, clicks: Int, scope: String? = nil) {
+    init(ordinal: Int, noun: String, button: AgentMouseButton, clicks: Int, scope: String? = nil, side: String? = nil, place: Place = .reading) {
+        self.side = side
+        self.place = place
         self.ordinal = ordinal
         self.noun = noun
         self.button = button
@@ -4316,7 +4479,7 @@ struct OrdinalClickIntent: Equatable {
         let multiStep = #"\b(?:and|then|after|before)\b"#
         if lower.range(of: multiStep, options: .regularExpression) != nil { return nil }
 
-        let pattern = #"^(double[- ]?click(?:\s+on)?|right[- ]?click(?:\s+on)?|click(?:\s+on)?|tap(?:\s+on)?|open|play|watch|select|choose)\s+(?:the\s+)?(first|1st|top|second|2nd|third|3rd|fourth|4th|fifth|5th)\s+(search\s+result|result|link|video|short|article|post|item)(?:\s+(?:in|on|from|under)\s+(?:the\s+)?(shorts?|youtube|feed|page|list|results?|screen|shelf))?$"#
+        let pattern = #"^(double[- ]?click(?:\s+on)?|right[- ]?click(?:\s+on)?|click(?:\s+on)?|tap(?:\s+on)?|open|play|watch|select|choose)\s+(?:the\s+)?(first|1st|top|second|2nd|third|3rd|fourth|4th|fifth|5th|middle)\s+(search\s+result|result|link|video|short|article|post|item)(?:\s+(?:in|on|from|under)\s+(?:the\s+)?(shorts?|youtube|feed|page|list|results?|screen|shelf|(?:cent(?:er|re)|middle)(?:\s+of\s+(?:the\s+)?(?:screen|page))?))?(?:\s+(?:on|at|to|in|from)\s+(?:the\s+)?(right|left)(?:[- ]hand)?(?:\s+(?:side|column))?(?:\s+of\s+(?:the\s+)?(?:page|screen))?)?$"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
               let match = regex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
               match.numberOfRanges >= 4,
@@ -4337,7 +4500,7 @@ struct OrdinalClickIntent: Equatable {
         }
         let ordinal: Int
         switch ordWord {
-        case "first", "1st", "top": ordinal = 1
+        case "first", "1st", "top", "middle": ordinal = 1
         case "second", "2nd": ordinal = 2
         case "third", "3rd": ordinal = 3
         case "fourth", "4th": ordinal = 4
@@ -4346,11 +4509,19 @@ struct OrdinalClickIntent: Equatable {
         }
         let button: AgentMouseButton = verb.hasPrefix("right") ? .right : .left
         let clicks = verb.hasPrefix("double") ? 2 : 1
-        return OrdinalClickIntent(ordinal: ordinal, noun: noun, button: button, clicks: clicks, scope: scope)
+        var side = match.numberOfRanges > 5 ? Range(match.range(at: 5), in: lower).map { String(lower[$0]) } : nil
+        var place = ordWord == "middle" ? Place.middle : .reading
+        // “The second video from the right” counts along the row. “On the right” names the column.
+        if ordinal > 1, side != nil, lower.range(of: #"\bfrom\s+(?:the\s+)?(?:right|left)\b"#, options: .regularExpression) != nil {
+            if side == "right" { place = .fromRight }
+            side = nil
+        }
+        return OrdinalClickIntent(ordinal: ordinal, noun: noun, button: button, clicks: clicks, scope: scope, side: side, place: place)
     }
 
-    func resolve(in labels: [DesktopLabel]) -> AgentStep? {
-        guard !labels.isEmpty else { return nil }
+    /// The items on the page in reading order.
+    func cards(in labels: [DesktopLabel]) -> [DesktopLabel] {
+        guard !labels.isEmpty else { return [] }
         var minY = 175
         if scope == "shorts" {
             // Only resolve directly in Shorts when an in-page Shorts shelf heading is actually visible
@@ -4358,10 +4529,10 @@ struct OrdinalClickIntent: Equatable {
             guard let shortsHeading = labels.first(where: { lbl in
                 lbl.x >= 95 && lbl.y >= 130 &&
                 lbl.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "shorts"
-            }) else { return nil }
+            }) else { return [] }
             minY = max(175, shortsHeading.y - 10)
         }
-        let candidates = labels.filter { lbl in
+        var candidates = labels.filter { lbl in
             let role = lbl.role ?? ""
             guard role == "link" || role == "heading" else { return false }
             // Exclude top browser chrome, tabs, address bar, search bar, and narrow left nav rails.
@@ -4381,8 +4552,15 @@ struct OrdinalClickIntent: Equatable {
             guard words.count >= 2 || trimmed.count >= 16 else { return false }
             return true
         }
-        guard !candidates.isEmpty else { return nil }
+        // “On the right” means the outermost column. With a single column, leave it to the model.
+        if let side {
+            let xs = candidates.map(\.x)
+            guard let low = xs.min(), let high = xs.max(), high - low >= 200 else { return [] }
+            candidates = candidates.filter { side == "right" ? $0.x >= high - 140 : $0.x <= low + 140 }
+        }
+        guard !candidates.isEmpty else { return [] }
 
+        if noun == "video", let grid = Self.gridCards(candidates) { return grid }
         // Sort top-to-bottom (preferring links over headings at nearly the same position)
         // and collapse multiple AX nodes belonging to the same result card.
         let ordered = candidates.sorted { a, b in
@@ -4401,15 +4579,154 @@ struct OrdinalClickIntent: Equatable {
                 cards.append(item)
             }
         }
-        guard ordinal >= 1, ordinal <= cards.count else { return nil }
-        let hit = cards[ordinal - 1]
+        return cards
+    }
+
+    /// Reads a page of thumbnails, such as the YouTube home page, row by row. Each tile holds several
+    /// links (thumbnail, title, channel), and an ad tile has more of them, so tiles are counted by
+    /// column. Counting links once made the title of the first tile the “second video”.
+    /// Returns nil for a list, such as search results or the videos beside a player.
+    static func gridCards(_ links: [DesktopLabel]) -> [DesktopLabel]? {
+        var columns: [[DesktopLabel]] = []
+        for link in links.sorted(by: { $0.x < $1.x }) {
+            if let first = columns.last?.first, link.x - first.x <= 120 { columns[columns.count - 1].append(link) }
+            else { columns.append([link]) }
+        }
+        guard columns.count >= 2 else { return nil }
+        let lefts = columns.map { $0[0].x }
+        let pitch = Double(zip(lefts, lefts.dropFirst()).map { $1 - $0 }.min() ?? 0)
+        guard pitch >= 180 else { return nil }
+        // A tile is about 0.87 column widths tall, plus its title. Links closer than this share a tile.
+        let reach = Int(pitch * 0.65)
+        for column in columns {
+            let ys = column.map(\.y).sorted()
+            var spaced: [Int] = []
+            for y in ys where spaced.last.map({ y - $0 > 40 }) ?? true { spaced.append(y) }
+            if spaced.count >= 3, zip(spaced, spaced.dropFirst(2)).contains(where: { $1 - $0 < reach }) { return nil }
+        }
+        // A row starts where links in at least two columns line up.
+        var rows: [Int] = []
+        for link in links.sorted(by: { $0.y < $1.y }) where rows.last.map({ link.y - $0 > reach }) ?? true {
+            if columns.filter({ $0.contains { abs($0.y - link.y) <= 22 } }).count >= 2 { rows.append(link.y) }
+        }
+        guard !rows.isEmpty else { return nil }
+        var cards: [DesktopLabel] = []
+        for (index, row) in rows.enumerated() {
+            let next = index + 1 < rows.count ? rows[index + 1] : Int.max
+            for column in columns {
+                let tile = column.filter { $0.y >= row - reach && $0.y <= row + reach && abs($0.y - row) < abs(next - $0.y) }
+                if let best = tile.min(by: { (abs($0.y - row), $0.role == "link" ? 0 : 1) < (abs($1.y - row), $1.role == "link" ? 0 : 1) }) {
+                    cards.append(best)
+                }
+            }
+        }
+        return cards
+    }
+
+    func resolve(in labels: [DesktopLabel]) -> AgentStep? {
+        index(in: labels).flatMap { step(at: $0, in: labels) }
+    }
+
+    /// The position in reading order, counted from 0. Nil when the first row has no such item.
+    func index(in labels: [DesktopLabel]) -> Int? {
+        guard place != .reading else { return ordinal - 1 }
+        let cards = cards(in: labels)
+        guard let first = cards.first else { return nil }
+        let row = cards.prefix { abs($0.y - first.y) <= 40 }
+        guard row.count > 1, zip(row, row.dropFirst()).allSatisfy({ $0.x < $1.x }) else { return nil }
+        if place == .middle { return row.count.isMultiple(of: 2) ? nil : row.count / 2 }
+        return ordinal <= row.count ? row.count - ordinal : nil
+    }
+
+    /// The same pick, counted in reading order.
+    func counted(at index: Int) -> OrdinalClickIntent {
+        place == .reading ? self : OrdinalClickIntent(ordinal: index + 1, noun: noun, button: button, clicks: clicks, scope: scope)
+    }
+
+    /// The click for the item at `index`, counted from 0 in reading order.
+    func step(at index: Int, in labels: [DesktopLabel]) -> AgentStep? {
+        let cards = cards(in: labels)
+        guard cards.indices.contains(index) else { return nil }
+        let hit = cards[index]
         let ordNames = ["first", "second", "third", "fourth", "fifth"]
-        let ordLabel = ordNames[ordinal - 1]
+        let ordLabel = ordNames[max(0, min(4, ordinal - 1))]
         let verb = button == .right ? "Right-clicking" : (clicks == 2 ? "Double-clicking" : "Clicking")
         return AgentStep(
             thought: "\(verb) \(ordLabel) \(noun) (“\(String(hit.text.prefix(40)))”)",
             action: .click(x: hit.x, y: hit.y, button: button, clicks: clicks)
         )
+    }
+}
+
+/// The last “open the second video” style pick, kept so a correction can start from it.
+struct OrdinalPick: Equatable {
+    let intent: OrdinalClickIntent
+    /// Position among the items on the page, counted from 0.
+    let index: Int
+    let titleBefore: String?
+    var titleAfter: String? = nil
+}
+
+/// “This is not the second video” or “This is the first video, so close the current tab and open the
+/// second one”: go back and pick again, counted from the item that turned out to be wrong.
+struct PickCorrection: Equatable {
+    let wanted: OrdinalClickIntent
+    let index: Int
+    let closesTab: Bool
+
+    static func parse(_ raw: String, last: OrdinalPick) -> PickCorrection? {
+        let text = AgentFastPath.deduplicateRepeatedSentence(raw).lowercased().replacingOccurrences(of: "’", with: "'")
+        guard text.count <= 300, RelativeMoveIntent.parse(raw) == nil else { return nil }
+        func has(_ pattern: String) -> Bool { text.range(of: pattern, options: .regularExpression) != nil }
+        // Any other instruction needs the model.
+        guard !has(#"\b(?:scroll|search|type|write|move|explain|describe|pause|mute|\w+\s+tabs)\b|\?"#) else { return nil }
+        let ordinals = ["first", "second", "third", "fourth", "fifth"]
+        let ordinal = "(first|second|third|fourth|fifth)"
+        let noun = #"(?:search\s+result|result|link|video|short|article|post|item)"#
+        func number(_ pattern: String) -> Int? {
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                  let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+                  let r = Range(match.range(at: 1), in: text) else { return nil }
+            return ordinals.firstIndex(of: String(text[r]))
+        }
+        let this = #"\b(?:this|that|it)(?:\s+is|\s+was|'s)?"#
+        let actual = number(this + #"\s+(?:actually\s+)?the\s+"# + ordinal + "\\s+" + noun)
+        let wrong = has(this + #"(?:\s+not|n't)\s+(?:the\s+)?(?:first|second|third|fourth|fifth|right|correct|same)\s+"# + noun)
+            || has(#"\bwrong\s+"# + noun)
+        guard actual != nil || wrong else { return nil }
+        let asked = number(#"\b(?:open|play|watch|click(?:\s+on)?|choose|select)\s+the\s+"# + ordinal + "\\s+" + noun)
+        // “This is the first video” alone is only a remark when the first one was asked for.
+        guard wrong || asked != nil || actual != last.intent.ordinal - 1 else { return nil }
+        let target = asked ?? last.intent.ordinal - 1
+        let offset = actual.map { last.index - $0 } ?? (last.index - (last.intent.ordinal - 1) + 1)
+        let index = target + offset
+        guard index >= 0, index != last.index else { return nil }
+        let wanted = OrdinalClickIntent(ordinal: target + 1, noun: last.intent.noun, button: .left, clicks: 1,
+                                        scope: last.intent.scope, side: last.intent.side)
+        return PickCorrection(wanted: wanted, index: index, closesTab: has(#"\bclose\b[^.!?]*\b(?:tab|tape|it)\b"#))
+    }
+}
+
+/// “Skip the ad”, “Click on Skip”. While an ad plays, the microphone also hears the ad, so whatever
+/// follows the request is ignored.
+enum SkipAdIntent {
+    static func matches(_ raw: String) -> Bool {
+        let text = raw.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r.,!?؟،"))
+        let start = #"^(?:(?:hey\s+anees|anees|okay|ok|now|so|please|just|can\s+you|could\s+you)[,\s]+)*(?:(?:click|press|tap|hit)\s+(?:on\s+)?)?(?:the\s+)?skip\b"#
+        if let r = text.range(of: start, options: .regularExpression) {
+            let rest = String(text[r.upperBound...])
+            return rest.range(of: #"^(?:\s+(?:it|button|now|please))*$"#, options: .regularExpression) != nil
+                || rest.prefix(60).range(of: #"^[\s,.]*(?:skip\s+)?(?:the\s+|this\s+|that\s+|these\s+)?(?:video\s+)?(?:ads?|adverts?|advertisements?|advertising|commercials?)\b"#, options: .regularExpression) != nil
+        }
+        return text.range(of: #"^(?:دوس\s+على\s+|اضغط\s+(?:على\s+)?)?(?:[اإ]?تخط[يى]|عدي|سكيب|skip)\s*(?:ال[اإ]علان)?$"#, options: .regularExpression) != nil
+    }
+
+    static func button(in labels: [DesktopLabel]) -> AgentStep? {
+        let name = #"^\W*(?:skip(?:\s+(?:video\s+)?(?:ads?|this\s+ad|the\s+ad|advertisement))?|تخط[يى](?:\s+ال[اإ]علان(?:ات)?)?)\W*$"#
+        guard let hit = labels.first(where: {
+            $0.y >= 100 && $0.text.lowercased().range(of: name, options: .regularExpression) != nil
+        }) else { return nil }
+        return AgentStep(thought: "Skipping the ad", action: .click(x: hit.x, y: hit.y, button: .left, clicks: 1))
     }
 }
 
@@ -4464,22 +4781,121 @@ enum AgentPlanGuard {
         return lower.range(of: scrollOrWait, options: .regularExpression) != nil
     }
 
+    /// “Move the mouse to the Search button”: finished once the pointer has moved.
+    static func isPointerMoveOnlyGoal(_ goal: String) -> Bool {
+        let lower = goal.lowercased()
+        let move = #"\b(?:move\s+(?:the\s+|your\s+)?(?:mouse|cursor|pointer)|hover)\b"#
+        guard lower.range(of: move, options: .regularExpression) != nil else { return false }
+        let more = #"\b(?:and|then|after|click|double[- ]?click|right[- ]?click|tap|press|open|play|watch|type|write|drag|draw|scroll|select|choose|close|copy|paste)\b"#
+        // Look only at what follows the move, so an explanation before it does not count.
+        guard let at = lower.range(of: move, options: [.regularExpression, .backwards]) else { return false }
+        return lower[at.upperBound...].range(of: more, options: .regularExpression) == nil
+    }
+
+    /// A video, result or article the person asked to open, so a Verified reply needs proof that a page opened.
+    static func opensContentItem(_ goal: String) -> Bool {
+        let lower = goal.lowercased()
+        return lower.range(of: #"\b(?:video|short|result|article|post)\b"#, options: .regularExpression) != nil
+            && lower.range(of: #"\b(?:open|play|watch|run|click|tap)\b"#, options: .regularExpression) != nil
+            && lower.range(of: #"\bright[- ]?click\b"#, options: .regularExpression) == nil
+    }
+
+    /// How often the same action may run in a row. Scrolling and moving through a list may continue
+    /// while the screen keeps changing. A click that already worked must not run again, because the
+    /// same spot can now hold something else, such as the next tab's close button.
+    static func repeatLimit(_ action: AgentAction, screenChanged: Bool?, goal: String = "") -> Int {
+        switch action {
+        // A second Command+W closes another tab, so only repeat it when several were asked for.
+        case .hotkey(let mods, let key) where mods.map({ $0.lowercased() }) == ["command"] && ["w", "[", "]", "t", "n"].contains(key.lowercased()):
+            let several = #"\b(?:tabs|windows|pages|twice|times|all|both|every|other|two|three|four|five|\d+)\b"#
+            return goal.lowercased().range(of: several, options: .regularExpression) != nil ? 12 : 1
+        case .click, .wait, .drag: return 1
+        case .scroll: return screenChanged == true ? 12 : 2
+        case .key(let name) where ["up", "down", "left", "right", "tab", "page_up", "page_down", "page up", "page down"]
+            .contains(name.lowercased()):
+            return screenChanged == true ? 12 : 2
+        default: return 2
+        }
+    }
+
+    /// Actions worth one more model turn when they are about to repeat. Clicks and drags have their own.
+    static func asksForNextPart(_ action: AgentAction) -> Bool {
+        switch action {
+        case .hotkey, .key, .type, .move, .scroll: return true
+        default: return false
+        }
+    }
+
+    /// The part of a request with several actions that has not been attempted yet, so `done` can be
+    /// questioned once. Nil when nothing is clearly missing.
+    static func missingPart(_ goal: String, done actions: [AgentAction]) -> String? {
+        let lower = goal.lowercased()
+        func asks(_ pattern: String) -> Bool { lower.range(of: pattern, options: .regularExpression) != nil }
+        guard asks(#"\b(?:and|then|after\s+that)\b|[.;,]\s+\w"#), !AgentPromptBuilder.isQuestionGoal(goal) else { return nil }
+        func did(_ test: (AgentAction) -> Bool) -> Bool { actions.contains(where: test) }
+        let wantsItem = asks(#"\b(?:open|play|watch|click(?:\s+on)?)\s+(?:the|this|that|a|on)\s+(?:[\w-]+\s+){0,3}(?:video|result|link|article|post|item|button|email|message)\b"#)
+        if wantsItem, !did({
+            switch $0 {
+            case .click, .openURL, .openApp: return true
+            case .key(let name): return ["return", "enter", "space"].contains(name.lowercased())
+            default: return false
+            }
+        }) { return "opening or clicking the item" }
+        if asks(#"(?:^|\b(?:and|then)\s+|[.;,]\s+)(?:please\s+)?(?:type|write)\s+\w"#), !did({
+            switch $0 {
+            case .type, .copyPaste, .officeAction, .createSpreadsheet: return true
+            default: return false
+            }
+        }) { return "typing the text" }
+        if asks(#"(?:^|\b(?:and|then)\s+|[.;,]\s+)(?:please\s+)?scroll\s+(?:up|down|to)\b"#), !did({
+            switch $0 {
+            case .scroll, .key, .hotkey: return true
+            default: return false
+            }
+        }) { return "scrolling" }
+        return nil
+    }
+
+    /// What the model reads after a step. Actions that normally change nothing visible, such as
+    /// copying, are not described as failures.
+    static func resultNote(_ action: AgentAction, change: DesktopChange.Extent?, editable: Bool = false) -> String {
+        guard let change else { return "" }
+        switch (action, change) {
+        case (.move, _), (.wait, _): return ""
+        case (.scroll, .none): return " — the page did not move, so it is already at the end in that direction"
+        case (.click, .none): return editable ? "" : " — no visible screen change"
+        case (.hotkey(let mods, let key), .none):
+            let changesPage = mods.map { $0.lowercased() } == ["command"] && ["[", "]", "w", "t", "r", "left", "right"].contains(key.lowercased())
+            return changesPage ? " — no visible screen change" : ""
+        case (_, .none): return ""
+        case (_, .small): return " — a small part of the screen changed"
+        case (_, .large): return " — the screen changed"
+        }
+    }
+
     static func requiresSubstantiveAction(_ goal: String) -> Bool {
         !AgentPromptBuilder.isQuestionGoal(goal) && !isScrollOrWaitOnlyGoal(goal)
     }
 
     /// True when an Office write would insert the whole spoken request verbatim (for example
     /// writing “Okay now please.” into A1) although the request never asked to write anything.
-    static func isEchoedOfficeWrite(_ action: AgentAction, goal: String) -> Bool {
-        guard case .officeAction(_, let op, _, let params) = action,
-              ["set_cell", "insert_text", "append_paragraph", "set_title"].contains(op) else { return false }
+    static func isEchoedWrite(_ action: AgentAction, goal: String) -> Bool {
+        let written: String
+        switch action {
+        case .officeAction(_, let op, _, let params)
+            where ["set_cell", "insert_text", "append_paragraph", "set_title"].contains(op):
+            written = params["value"] ?? params["text"] ?? params["title"] ?? ""
+        // “Explain what you see” was once typed into the page.
+        case .type(let text, _): written = text
+        default: return false
+        }
         func words(_ s: String) -> String {
             s.lowercased()
                 .components(separatedBy: CharacterSet.alphanumerics.inverted)
                 .filter { !$0.isEmpty }
                 .joined(separator: " ")
         }
-        let value = words(params["value"] ?? params["text"] ?? params["title"] ?? "")
+        let value = words(written)
         let request = words(goal)
         guard !value.isEmpty, value == request else { return false }
         let asksToWrite = request.range(of: #"\b(?:write|type|put|enter|set|fill|add|insert|say|title|label|name)\b"#,
@@ -4498,7 +4914,7 @@ enum AgentPlanGuard {
         var kept: [AgentStep] = []
         var sawDrag = false
         for step in steps {
-            if isEchoedOfficeWrite(step.action, goal: goal) {
+            if isEchoedWrite(step.action, goal: goal) {
                 let spoken = goal.trimmingCharacters(in: .whitespacesAndNewlines)
                 kept.append(AgentStep(
                     thought: "Not writing the request itself into the document",
@@ -5086,8 +5502,8 @@ enum AgentPromptBuilder {
             .replacingOccurrences(of: #"[.,!?؟،؛"'“”]+"#, with: " ", options: .regularExpression)
             .split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
-        guard !stripped.isEmpty else { return true }
-        let fillers: Set<String> = [
+        guard !stripped.isEmpty, !ArabicCommand.clean(stripped).isEmpty else { return true }
+        let fillers: Set<String> = ["لا", "اه", "أه", "ايوه", "أيوه",
             "ok", "okay", "okay please", "ok please", "please", "thanks", "thank you",
             "alright", "all right", "yes", "yeah", "yep", "no", "nope", "um", "uh", "hmm",
             "hey anees", "anees", "hello", "hi", "ماشي", "تمام", "شكرا", "شكراً", "يا أنيس", "أنيس"
@@ -5176,6 +5592,14 @@ enum AgentPromptBuilder {
             return true
         }
         return ["تاني", "نفس", "امسح", "احذف", "شيل", "رجع", "كمل", "تعديل"].contains { goal.contains($0) }
+    }
+
+    /// “This is not the second video”, “you missed the button”, “wrong one, try again”.
+    static func isCorrection(_ goal: String) -> Bool {
+        let lower = goal.lowercased().replacingOccurrences(of: "’", with: "'")
+        let english = #"\b(?:this|that|it)(?:'s|\s+is|\s+was)?(?:\s+not|n't)\s+(?:the|what|right|correct|working|opened|done)\b|\bwrong\b|\bincorrect\b|\byou\s+(?:missed|forgot|didn't|did\s+not|have\s+not|haven't|skipped|(?:have\s+)?clicked|(?:have\s+)?opened|(?:have\s+)?closed)\b|\btry\s+again\b|\bnot\s+(?:this|that)\s+one\b"#
+        return lower.range(of: english, options: .regularExpression) != nil
+            || goal.range(of: #"(?<!\p{L})(?:غلط|مش\s+(?:ده|دي|هو|هي|صح)|نسيت|حاول\s+تاني)(?!\p{L})"#, options: .regularExpression) != nil
     }
 
     static func isSimpleOpenAppGoal(_ goal: String) -> Bool {
@@ -5320,14 +5744,20 @@ enum AgentPromptBuilder {
                        folderContext: (name: String, files: [String])? = nil,
                        canvasSummary: String? = nil,
                        systemSnapshot: String? = nil,
-                       officeSnapshot: String? = nil) -> String {
+                       officeSnapshot: String? = nil,
+                       pointer: (x: Int, y: Int)? = nil,
+                       replyInArabic: Bool = false) -> String {
         var lines = ["Goal: \(goal)"]
         let trimmedInstructions = customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedInstructions.isEmpty {
             lines.append("Prefs: \(String(trimmedInstructions.prefix(240)))")
         }
-        if !recentContext.isEmpty && referencesPriorContext(goal) {
-            lines.append("Prev: " + recentContext.suffix(1).joined(separator: " | "))
+        let corrects = isCorrection(goal)
+        if !recentContext.isEmpty && (corrects || referencesPriorContext(goal)) {
+            lines.append("Prev: " + recentContext.suffix(corrects ? 2 : 1).joined(separator: " | "))
+        }
+        if corrects && !recentContext.isEmpty {
+            lines.append("The person says the last action was wrong or incomplete. Compare the screen with what they asked for in Prev, then do the missing or corrected action on the right target. Never repeat the wrong click. Use ask_user if the screen does not show which target they mean.")
         }
         var appLine = "App: \(frontApp)"
         if frontApp.lowercased().contains("anees"), let visibleApp, !visibleApp.isEmpty {
@@ -5336,6 +5766,7 @@ enum AgentPromptBuilder {
         appLine += " | Step \(step)/\(maxSteps)"
         lines.append(appLine)
         let inPaintApp = isPaintOrCanvasApp(frontApp) || (visibleApp.map(isPaintOrCanvasApp) ?? false)
+        if let pointer { lines.append("Pointer now: x=\(pointer.x) y=\(pointer.y)") }
         if let canvasSummary, !canvasSummary.isEmpty, inPaintApp {
             lines.append("Canvas: \(canvasSummary)")
         }
@@ -5401,7 +5832,9 @@ enum AgentPromptBuilder {
             lines.append("Installed app match: \"\(matchedApp)\" (use {\"action\":\"open_app\",\"app\":\"\(matchedApp)\"} to open it directly).")
         }
         if goalLower.contains("go back") || goalLower.contains("navigate back") {
-            lines.append("To go back in a browser or Finder, prefer {\"action\":\"hotkey\",\"keys\":[\"command\",\"[\"]} instead of clicking tiny back buttons.")
+            lines.append("To go back in a browser or Finder, prefer {\"action\":\"hotkey\",\"keys\":[\"command\",\"[\"]} instead of clicking tiny back buttons. If that changes nothing, the page opened in its own tab: close it with {\"action\":\"hotkey\",\"keys\":[\"command\",\"w\"]}.")
+        } else if goalLower.range(of: #"\bclose\b.*\btab\b"#, options: .regularExpression) != nil {
+            lines.append("To close the current browser tab, use {\"action\":\"hotkey\",\"keys\":[\"command\",\"w\"]} once, never close_window.")
         }
         if goalLower.contains("copy") || goalLower.contains("paste") || goal.contains("انسخ") || goal.contains("الصق") {
             lines.append("Copy/paste: prefer {\"action\":\"copy_paste\",\"from_x\":X,\"from_y\":Y,\"to_x\":X2,\"to_y\":Y2} when both fields are visible; otherwise batch {\"steps\":[click source, hotkey [\"command\",\"a\"], hotkey [\"command\",\"c\"], click target, hotkey [\"command\",\"v\"], done]}.")
@@ -5440,8 +5873,24 @@ enum AgentPromptBuilder {
         } else if isSystemControlGoal(goal) && noRealStepYet {
             lines.append("macOS settings priority: (1) Native {\"action\":\"system_control\",\"category\":\"brightness|volume|appearance|wifi|bluetooth|focus|power|dock|stage_manager|finder|keyboard|trackpad|media|printers|time_machine\",\"operation\":\"...\",\"value\":\"...\"} or {\"action\":\"system_query\",\"topic\":\"overview|battery|brightness|volume|wifi|bluetooth|storage|displays|windows\"}. (2) UI-only settings (e.g. per-app notifications, privacy panes): {\"action\":\"open_system_setting\",\"pane\":\"notifications|displays|sound|bluetooth|focus|privacy_security|...\",\"target_app\":\"Slack\",\"query\":\"Allow notifications\",\"state\":\"off\"}. Never bypass Touch ID/password dialogs — emit ask_user instead.")
         }
+        if replyInArabic {
+            lines.append("The person reads and hears only Egyptian Arabic. Write every done summary, ask_user question, show_text text and label in short Egyptian Arabic. Keep names and titles from the screen as they are.")
+        }
         lines.append("Return ONE JSON object only (single action or short steps batch; never bundle done after scroll/wait/drag).")
         return lines.joined(separator: "\n")
+    }
+}
+
+extension CGEvent {
+    /// A mouse event with no modifier keys. A new event copies the modifiers macOS believes are held,
+    /// and right after a posted shortcut such as Command+W that can still include Command. The click
+    /// then opened a link in a background tab.
+    static func plainMouse(mouseEventSource source: CGEventSource?, mouseType: CGEventType,
+                           mouseCursorPosition: CGPoint, mouseButton: CGMouseButton) -> CGEvent? {
+        let event = CGEvent(mouseEventSource: source, mouseType: mouseType,
+                            mouseCursorPosition: mouseCursorPosition, mouseButton: mouseButton)
+        event?.flags = []
+        return event
     }
 }
 
@@ -6915,14 +7364,14 @@ enum AgentExecutor {
         if moveBeforeDown {
             GlobalSafetyMonitor.shared.markSyntheticMouse(at: start)
             CGWarpMouseCursorPosition(start)
-            CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: start, mouseButton: .left)?
+            CGEvent.plainMouse(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: start, mouseButton: .left)?
                 .post(tap: .cghidEventTap)
             overlay.showLiveCursor(display: display, quartzPoint: start, clicking: false, label: label)
             try await Task.sleep(for: .milliseconds(min(20, max(8, speed.clickSettleMs / 2))))
         }
         _ = try validateForeground(display: display)
         GlobalSafetyMonitor.shared.markSyntheticMouse(at: start)
-        guard let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left) else {
+        guard let down = CGEvent.plainMouse(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left) else {
             throw AgentIssue("Couldn’t start stroke.")
         }
         overlay.showLiveCursor(display: display, quartzPoint: start, clicking: true, label: label)
@@ -6930,7 +7379,7 @@ enum AgentExecutor {
         var currentPos = start
         defer {
             GlobalSafetyMonitor.shared.markSyntheticMouse(at: currentPos)
-            CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: currentPos, mouseButton: .left)?
+            CGEvent.plainMouse(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: currentPos, mouseButton: .left)?
                 .post(tap: .cghidEventTap)
             overlay.showLiveCursor(display: display, quartzPoint: currentPos, clicking: false, label: label)
         }
@@ -6942,7 +7391,7 @@ enum AgentExecutor {
             currentPos = p
             GlobalSafetyMonitor.shared.markSyntheticMouse(at: p)
             CGWarpMouseCursorPosition(p)
-            CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)?
+            CGEvent.plainMouse(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)?
                 .post(tap: .cghidEventTap)
             if idx % 4 == 0 || idx == points.count - 1 {
                 overlay.showLiveCursor(display: display, quartzPoint: p, clicking: true, label: label)
@@ -6961,14 +7410,14 @@ enum AgentExecutor {
         guard let first = points.first, points.count >= 2 else { return }
         GlobalSafetyMonitor.shared.markSyntheticMouse(at: first)
         CGWarpMouseCursorPosition(first)
-        CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: first, mouseButton: .left)?
+        CGEvent.plainMouse(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: first, mouseButton: .left)?
             .post(tap: .cghidEventTap)
         overlay.showLiveCursor(display: display, quartzPoint: first, clicking: false, label: label)
         try await Task.sleep(for: .milliseconds(min(18, max(8, speed.clickSettleMs / 2))))
 
         _ = try validateForeground(display: display)
         GlobalSafetyMonitor.shared.markSyntheticMouse(at: first)
-        guard let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: first, mouseButton: .left) else {
+        guard let down = CGEvent.plainMouse(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: first, mouseButton: .left) else {
             throw AgentIssue("Couldn’t start stroke.")
         }
         overlay.showLiveCursor(display: display, quartzPoint: first, clicking: true, label: label)
@@ -6976,7 +7425,7 @@ enum AgentExecutor {
         var currentPos = first
         defer {
             GlobalSafetyMonitor.shared.markSyntheticMouse(at: currentPos)
-            CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: currentPos, mouseButton: .left)?
+            CGEvent.plainMouse(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: currentPos, mouseButton: .left)?
                 .post(tap: .cghidEventTap)
             overlay.showLiveCursor(display: display, quartzPoint: currentPos, clicking: false, label: label)
         }
@@ -6998,7 +7447,7 @@ enum AgentExecutor {
                 currentPos = p
                 GlobalSafetyMonitor.shared.markSyntheticMouse(at: p)
                 CGWarpMouseCursorPosition(p)
-                CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)?
+                CGEvent.plainMouse(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)?
                     .post(tap: .cghidEventTap)
                 emitted += 1
                 if emitted % 5 == 0 {
@@ -7163,7 +7612,7 @@ enum AgentExecutor {
             try Task.checkCancellation()
             GlobalSafetyMonitor.shared.markSyntheticMouse(at: p)
             CGWarpMouseCursorPosition(p)
-            CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?
+            CGEvent.plainMouse(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?
                 .post(tap: .cghidEventTap)
             overlay.showLiveCursor(display: display, quartzPoint: p, clicking: false, label: label)
             if points.count > 1 {
@@ -7274,8 +7723,8 @@ enum AgentExecutor {
             for count in 1...clicks {
                 _ = try validateForeground(display: display)
                 GlobalSafetyMonitor.shared.markSyntheticMouse(at: pt)
-                guard let down = CGEvent(mouseEventSource: source, mouseType: downType, mouseCursorPosition: pt, mouseButton: mouseButton),
-                      let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: pt, mouseButton: mouseButton) else {
+                guard let down = CGEvent.plainMouse(mouseEventSource: source, mouseType: downType, mouseCursorPosition: pt, mouseButton: mouseButton),
+                      let up = CGEvent.plainMouse(mouseEventSource: source, mouseType: upType, mouseCursorPosition: pt, mouseButton: mouseButton) else {
                     throw AgentIssue("Couldn’t create mouse click.")
                 }
                 down.setIntegerValueField(.mouseEventClickState, value: Int64(count))
@@ -7302,7 +7751,7 @@ enum AgentExecutor {
                                       label: "Anees · Dragging", speed: speed)
             try await Task.sleep(for: .milliseconds(speed.clickSettleMs))
             GlobalSafetyMonitor.shared.markSyntheticMouse(at: start)
-            guard let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left) else {
+            guard let down = CGEvent.plainMouse(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left) else {
                 throw AgentIssue("Couldn’t start drag.")
             }
             overlay.showLiveCursor(display: display, quartzPoint: start, clicking: true, label: "Anees · Dragging")
@@ -7310,7 +7759,7 @@ enum AgentExecutor {
             var currentPos = start
             defer {
                 GlobalSafetyMonitor.shared.markSyntheticMouse(at: currentPos)
-                CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: currentPos, mouseButton: .left)?
+                CGEvent.plainMouse(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: currentPos, mouseButton: .left)?
                     .post(tap: .cghidEventTap)
                 overlay.showLiveCursor(display: display, quartzPoint: currentPos, clicking: false, label: "Anees · Dragged")
             }
@@ -7321,7 +7770,7 @@ enum AgentExecutor {
                 currentPos = p
                 GlobalSafetyMonitor.shared.markSyntheticMouse(at: p)
                 CGWarpMouseCursorPosition(p)
-                CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)?
+                CGEvent.plainMouse(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)?
                     .post(tap: .cghidEventTap)
                 overlay.showLiveCursor(display: display, quartzPoint: p, clicking: true, label: "Anees · Dragging")
             }
@@ -7414,6 +7863,7 @@ enum AgentExecutor {
                     throw AgentIssue("Couldn’t create scroll event.")
                 }
                 event.location = pt
+                event.flags = [] // A stuck Command key would zoom instead of scrolling.
                 event.post(tap: .cghidEventTap)
                 if idx + 1 < ticks { try await Task.sleep(for: .milliseconds(max(12, speed.keyDelayMs + 10))) }
             }
@@ -7469,8 +7919,8 @@ enum AgentExecutor {
             for count in 1...clicks {
                 _ = try validateForeground(display: display)
                 GlobalSafetyMonitor.shared.markSyntheticMouse(at: pt)
-                guard let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
-                      let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) else {
+                guard let down = CGEvent.plainMouse(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
+                      let up = CGEvent.plainMouse(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) else {
                     throw AgentIssue("Couldn’t create mouse click.")
                 }
                 down.setIntegerValueField(.mouseEventClickState, value: Int64(count))
@@ -7630,6 +8080,13 @@ enum AgentExecutor {
               !trimmed.lowercased().hasSuffix(".app"),
               trimmed.rangeOfCharacter(from: .controlCharacters) == nil else { return false }
         return true
+    }
+
+    /// Where the pointer is on `display`, in the 0–1000 grid the model uses. Nil on another display.
+    static func pointerPosition(on display: CGDirectDisplayID) -> (x: Int, y: Int)? {
+        let bounds = CGDisplayBounds(display)
+        guard bounds.width > 0, bounds.height > 0, let at = CGEvent(source: nil)?.location, bounds.contains(at) else { return nil }
+        return (Int((at.x - bounds.minX) / bounds.width * 1000), Int((at.y - bounds.minY) / bounds.height * 1000))
     }
 
     /// Reads the active non-Anees app's focused/main window title via read-only Accessibility.

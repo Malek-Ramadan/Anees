@@ -40,7 +40,7 @@ Use the actual affected chapter name and reason. The check covers first-party co
 
 ## Review Voice sources and shared build settings
 
-Review `wiki/voice.md` for changes in `voice/`, `voice-service/`, `native/voice/` and `AneesVoice.xcodeproj/`. This includes shared schemes, project settings, entitlements, privacy manifests and supported CMake and package files. Check the generated source map for new paths. Add new file types to the generator and its tests when needed.
+Review `wiki/voice.md` for changes in `voice/`, `voice-service/`, `native/voice/` and `AneesVoice.xcodeproj/`. It also covers the speaking voice files `native/speak.mm`, `native/build-voice.sh` and `download-voice.sh`. This includes shared schemes, project settings, entitlements, privacy manifests and supported CMake and package files. Check the generated source map for new paths. Add new file types to the generator and its tests when needed.
 
 Identify the app and platform in each Voice topic. Document only features available in that build. Keep credentials, personal data, model assets, logs, dependencies and build products outside the source folders. The generator skips personal Xcode state and common build and dependency directories.
 

@@ -64,6 +64,7 @@ else
     echo "Signing with identity: $sign_id"
 fi
 native/build-speech.sh "$bundle"
+native/build-voice.sh "$bundle"
 # Build the small shared Swift UI for the existing AppKit host.
 voice_build="$PWD/build-voice/mac"
 xcodebuild -project AneesVoice.xcodeproj -scheme AneesVoiceKit -configuration Release \

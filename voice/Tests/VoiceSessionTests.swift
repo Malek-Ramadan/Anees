@@ -2493,6 +2493,8 @@ extension VoiceSessionTests {
         cycleSettings.actionSpeed = .fast
         let cycleSession = VoiceSession(provider: cycleProvider, model: "qwen.q4", mode: "Hybrid", settings: cycleSettings, close: {})
         cycleSession.muted = true
+        // Typing with Return asks for approval in a mail or chat app, so do not use the real front app.
+        cycleSession.overrideFrontAppName = "Notes"
         let frameImg = NSImage(size: NSSize(width: 320, height: 200), flipped: false) { r in
             NSColor.white.setFill(); r.fill(); return true
         }
@@ -3683,6 +3685,789 @@ extension VoiceSessionTests {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let info = try XCTUnwrap(NSDictionary(contentsOf: root.appendingPathComponent("native/Info.plist")))
         XCTAssertFalse(try XCTUnwrap(info["NSBluetoothAlwaysUsageDescription"] as? String).isEmpty)
+    }
+
+    func testCloseTabScrollEdgeAndPointerPhrases() throws {
+        let closeTab = AgentAction.hotkey(modifiers: ["command"], key: "w")
+        for phrase in ["Close the current tape.", "Close the current to open the tab in Chrome right now.",
+                       "Close the tab right now", "Close the current tab", "Okay, close this tab please", "close tab"] {
+            XCTAssertEqual(AgentFastPath.parse(phrase)?.action, closeTab, phrase)
+        }
+        for phrase in ["Close all tabs", "Close the other tabs", "Close the tab and open YouTube"] {
+            XCTAssertNil(AgentFastPath.parse(phrase), phrase)
+        }
+        XCTAssertEqual(AgentFastPath.parse("Close Outlook right now")?.action,
+                       .windowAction(operation: "close_window", app: "Outlook"))
+        // Command+W must only reach the browser that was meant.
+        let tape = try XCTUnwrap(CloseTabIntent.parse("Close the current tape."))
+        XCTAssertTrue(tape.applies(activeBrowser: "chrome"))
+        XCTAssertFalse(tape.applies(activeBrowser: nil))
+        let named = try XCTUnwrap(CloseTabIntent.parse("Close this tab in Google Chrome"))
+        XCTAssertTrue(named.applies(activeBrowser: "chrome"))
+        XCTAssertFalse(named.applies(activeBrowser: "safari"))
+        XCTAssertFalse(named.applies(activeBrowser: nil))
+        XCTAssertNil(CloseTabIntent.parse("Close tape"))
+
+        for phrase in ["Scroll up till the beginning of the page.", "Scroll up to the top", "Scroll to the top of the page",
+                       "Scroll all the way up", "Go to the top", "Scroll up until you reach the top"] {
+            XCTAssertEqual(AgentFastPath.parse(phrase)?.action, .hotkey(modifiers: ["command"], key: "up"), phrase)
+        }
+        for phrase in ["Scroll down till the end of the page", "Scroll to the bottom", "Go to the end of the page"] {
+            XCTAssertEqual(AgentFastPath.parse(phrase)?.action, .hotkey(modifiers: ["command"], key: "down"), phrase)
+        }
+        XCTAssertNil(AgentFastPath.pageEdge("go to the start"))
+        XCTAssertNil(AgentFastPath.pageEdge("scroll up till you see the comments"))
+
+        let move = "This is not the first video, you have clicked on the distance between the first two videos. So move the mouse a little bit to the right."
+        XCTAssertEqual(RelativeMoveIntent.parse(move), RelativeMoveIntent(dx: 60, dy: 0))
+        XCTAssertEqual(RelativeMoveIntent.parse("Move the cursor up")?.resolve(from: (500, 40)).action, .move(x: 500, y: 5))
+        XCTAssertNil(RelativeMoveIntent.parse("Don't move the mouse to the right"))
+        XCTAssertNil(RelativeMoveIntent.parse("Move the mouse to the right and click"))
+        XCTAssertNil(RelativeMoveIntent.parse("Move the mouse to the right button"))
+        XCTAssertTrue(AgentPlanGuard.isPointerMoveOnlyGoal("Move the mouse to the search box"))
+        XCTAssertFalse(AgentPlanGuard.isPointerMoveOnlyGoal("Move the mouse to the search box and click it"))
+    }
+
+    func testOrdinalSideAndUnclosedJSONRepair() throws {
+        // A YouTube grid of three columns.
+        let grid = [(270, "Left video about cooking"), (560, "Middle video about cars"), (850, "Right video about planes")].flatMap { x, title in
+            [DesktopLabel(text: title, x: x, y: 420, role: "link"), DesktopLabel(text: title + " part two", x: x, y: 760, role: "link")]
+        }
+        let right = try XCTUnwrap(OrdinalClickIntent.parse("Open the first video on the right."))
+        XCTAssertEqual(right.resolve(in: grid)?.action, .click(x: 850, y: 420, button: .left, clicks: 1))
+        XCTAssertEqual(OrdinalClickIntent.parse("Open the second video on the left side")?.resolve(in: grid)?.action,
+                       .click(x: 270, y: 760, button: .left, clicks: 1))
+        XCTAssertEqual(OrdinalClickIntent.parse("Open the first video on the page")?.resolve(in: grid)?.action,
+                       .click(x: 270, y: 420, button: .left, clicks: 1))
+        XCTAssertNil(right.resolve(in: [DesktopLabel(text: "Only one column here", x: 500, y: 400, role: "link")]))
+
+        // The exact reply from the log.
+        XCTAssertEqual(AgentStep.parsePlan(#"{"action":"hotkey","keys":["command","["#).count, 0, "cut inside a string")
+        XCTAssertEqual(AgentStep.parsePlan(#"{"action":"hotkey","keys":["command","[""#).first?.action,
+                       .hotkey(modifiers: ["command"], key: "["))
+        XCTAssertEqual(AgentStep.parse(#"{"action":"key","key":"escape""#)?.action, .key(name: "escape"))
+        XCTAssertNil(AgentStep.parse(#"{"action":"click","x":300,"y":19"#), "a cut number has an unknown value")
+        XCTAssertNil(AgentStep.parse(#"{"action":"hotkey","keys":["command""#))
+        XCTAssertNil(AgentStep.parse(#"{"action":"type_text","text":"Hello""#), "only simple input is repaired")
+        XCTAssertNil(AgentStep.closeMissingBrackets(#"{"action":"done"}"#))
+    }
+
+    /// Replies with a fixed list, then repeats the last one, and keeps every prompt.
+    private class ScriptProvider: NSObject, AneesVoiceProvider {
+        let replies: [String]
+        var prompts: [String] = []
+        required init(_ replies: [String]) { self.replies = replies }
+        func unavailableReason(_ model: String, mode: String) -> String? { nil }
+        func generate(_ text: String, model: String, mode: String, prior: Data,
+                      update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+            prompts.append(text)
+            update(replies[min(prompts.count, replies.count) - 1])
+            done(Data([1]), nil)
+        }
+        func generateLiveAgent(_ text: String, model: String, mode: String, stamp: String, ocr: String,
+                               update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+            generate(text, model: model, mode: mode, prior: Data(), update: update, done: done)
+        }
+        func cancelGeneration() {}
+    }
+
+    /// Runs one command. `screen` gives the gray level shown after each action, so equal values mean nothing changed.
+    private func replay(_ goal: String, replies: [String], app: String = "Google Chrome",
+                        titles: (() -> String?)? = nil, pointer: (x: Int, y: Int)? = nil, fail: String? = nil,
+                        screen: @escaping (Int) -> CGFloat) async throws
+        -> (actions: [AgentAction], prompts: [String], outcome: DesktopActionOutcome?) {
+        func frame(_ gray: CGFloat) throws -> DesktopFrame {
+            let image = NSImage(size: NSSize(width: 320, height: 200), flipped: false) { r in
+                NSColor(white: gray, alpha: 1).setFill(); r.fill(); return true
+            }
+            return DesktopFrame(display: CGMainDisplayID(), image: try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil)))
+        }
+        let provider = ScriptProvider(replies)
+        let settings = CopilotSettings(defaults: UserDefaults(suiteName: "test-replay-\(UUID().uuidString)")!)
+        settings.actionSpeed = .fast
+        let session = VoiceSession(provider: provider, model: "gemma.q4", mode: "Hybrid", settings: settings, close: {})
+        session.muted = true
+        session.overrideFrontAppName = app
+        session.readWindowTitle = { titles?() }
+        session.readPointer = { _ in pointer }
+        let labels = [DesktopLabel(text: "Sidebar", x: 50, y: 200, role: "text")]
+        let first = try frame(screen(0))
+        session.startLiveStream = { desk in
+            desk.ocrFallbackOverride = { _ in [] }
+            desk.injectTestFrame(first, labels: labels)
+            desk.injectTestFrame(first, labels: labels)
+        }
+        struct Refused: LocalizedError { let errorDescription: String? }
+        var actions: [AgentAction] = []
+        session.executeAgentAction = { action, _, _ in
+            actions.append(action)
+            if let fail, actions.count == 1 { throw Refused(errorDescription: fail) }
+            let next = try frame(screen(actions.count))
+            Task { @MainActor in
+                // One frame during the action and one after it settles, as the live stream does.
+                try? await Task.sleep(for: .milliseconds(20))
+                session.desktop?.injectTestFrame(next, labels: labels)
+                try? await Task.sleep(for: .milliseconds(200))
+                session.desktop?.injectTestFrame(DesktopFrame(display: next.display, image: next.image), labels: labels)
+            }
+            return action.title
+        }
+        session.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        try await Task.sleep(for: .milliseconds(50))
+        session.submitDesktopText(goal)
+        for _ in 0..<500 where session.phase != .idle { try await Task.sleep(for: .milliseconds(25)) }
+        let outcome = session.lastActionOutcome
+        session.end()
+        return (actions, provider.prompts, outcome)
+    }
+
+    /// Also answers questions about the screen and draws.
+    private final class AnsweringProvider: ScriptProvider {
+        var answer = "", questions: [String] = [], pictures: [String] = []
+        func generateAnswer(_ text: String, model: String, mode: String, stamp: String, ocr: String,
+                            update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+            questions.append(text)
+            update(answer)
+            done(Data(), nil)
+        }
+        func generatePicture(_ text: String, model: String, mode: String,
+                             update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+            pictures.append(text)
+            update(#"<svg viewBox="0 0 200 200"><circle cx="50" cy="130" r="30"/><circle cx="150" cy="130" r="30"/><path d="M50 130 L100 60 L150 130"/></svg>"#)
+            done(Data(), nil)
+        }
+    }
+
+    /// A browser that stays open across several commands. `react` returns the page after an action.
+    private struct Page { var title: String, gray: CGFloat, labels: [DesktopLabel] }
+    private func converse(_ goals: [String], provider: ScriptProvider, start: Page, cards: Bool = true, language: String = "en",
+                          react: @escaping (AgentAction, Page) throws -> Page) async throws
+        -> (actions: [[AgentAction]], outcomes: [DesktopActionOutcome?], session: VoiceSession) {
+        func frame(_ gray: CGFloat) throws -> DesktopFrame {
+            let image = NSImage(size: NSSize(width: 320, height: 200), flipped: false) { r in
+                NSColor(white: gray, alpha: 1).setFill(); r.fill(); return true
+            }
+            return DesktopFrame(display: CGMainDisplayID(), image: try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil)))
+        }
+        let settings = CopilotSettings(defaults: UserDefaults(suiteName: "test-converse-\(UUID().uuidString)")!)
+        settings.actionSpeed = .fast
+        settings.showOnScreenCards = cards
+        let session = VoiceSession(provider: provider, model: "gemma.q4", mode: "Hybrid", settings: settings, close: {})
+        session.muted = true
+        session.speechLanguage = language
+        session.skipAdPollMs = 5
+        session.overrideFrontAppName = "Google Chrome"
+        var page = start
+        session.readWindowTitle = { page.title }
+        session.readPointer = { _ in nil }
+        let first = try frame(page.gray)
+        session.startLiveStream = { desk in
+            desk.ocrFallbackOverride = { _ in [] }
+            desk.injectTestFrame(first, labels: page.labels)
+            desk.injectTestFrame(first, labels: page.labels)
+        }
+        var actions: [[AgentAction]] = []
+        session.executeAgentAction = { action, _, _ in
+            actions[actions.count - 1].append(action)
+            page = try react(action, page)
+            let next = try frame(page.gray), labels = page.labels
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(20))
+                session.desktop?.injectTestFrame(next, labels: labels)
+                try? await Task.sleep(for: .milliseconds(200))
+                session.desktop?.injectTestFrame(DesktopFrame(display: next.display, image: next.image), labels: labels)
+            }
+            return action.title
+        }
+        session.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        try await Task.sleep(for: .milliseconds(50))
+        var outcomes: [DesktopActionOutcome?] = []
+        for goal in goals {
+            actions.append([])
+            session.submitDesktopText(goal)
+            for _ in 0..<600 where session.phase != .idle { try await Task.sleep(for: .milliseconds(25)) }
+            XCTAssertEqual(session.phase, .idle, goal)
+            outcomes.append(session.lastActionOutcome)
+        }
+        return (actions, outcomes, session)
+    }
+
+    /// The YouTube home page: an ad tile whose title sits below its thumbnail, then ordinary tiles.
+    private static let home = [
+        DesktopLabel(text: "Acme Tools picture", x: 193, y: 420, role: "link"),
+        DesktopLabel(text: "Acme Tools – Founders Offer", x: 193, y: 578, role: "link"),
+        DesktopLabel(text: "Second tile video", x: 526, y: 420, role: "link"),
+        DesktopLabel(text: "Second tile title", x: 526, y: 578, role: "link"),
+        DesktopLabel(text: "Third tile video", x: 850, y: 420, role: "link"),
+        DesktopLabel(text: "Third tile title", x: 850, y: 578, role: "link")
+    ]
+
+    func testSecondVideoIsTheSecondTile() throws {
+        for command in ["Open the second video", "Open the second video in the center of the screen", "Open the second video in the middle of the page"] {
+            let step = try XCTUnwrap(OrdinalClickIntent.parse(command)?.resolve(in: Self.home), command)
+            guard case .click(let x, _, _, _) = step.action else { return XCTFail(command) }
+            XCTAssertEqual(x, 526, command)
+        }
+        // The videos beside a player are a list and keep counting downwards.
+        let list = (0..<5).map { DesktopLabel(text: "Suggested video \($0)", x: 800, y: 250 + $0 * 95, role: "link") }
+        guard case .click(_, let y, _, _) = try XCTUnwrap(OrdinalClickIntent.parse("Open the second video")?.resolve(in: list)).action else { return XCTFail() }
+        XCTAssertEqual(y, 345)
+        XCTAssertNil(OrdinalClickIntent.gridCards(list))
+    }
+
+    func testPickCorrectionParsing() throws {
+        let intent = try XCTUnwrap(OrdinalClickIntent.parse("Open the second video"))
+        let last = OrdinalPick(intent: intent, index: 1, titleBefore: "YouTube", titleAfter: "Clip")
+        func index(_ text: String) -> Int? { PickCorrection.parse(text, last: last)?.index }
+        XCTAssertEqual(index("This is not the second video"), 2)
+        XCTAssertEqual(index("That's the wrong video"), 2)
+        // What was opened counts as the first one, so the second is one further on.
+        let close = try XCTUnwrap(PickCorrection.parse("This is the first video, so close the current tab and try again to open the second video", last: last))
+        XCTAssertEqual(close.index, 2)
+        XCTAssertTrue(close.closesTab)
+        for other in ["This is not the first video. So move the mouse a little bit to the right.", "Open the third video",
+                      "This is the second video", "Why is this not the second video?", "This is not the second video, scroll down", "Pause the video"] {
+            XCTAssertNil(index(other), other)
+        }
+    }
+
+    func testCorrectionUndoesOnceAndPicksAgain() async throws {
+        let start = Page(title: "YouTube", gray: 1, labels: Self.home)
+        var opened = 0
+        let result = try await converse(["Open the second video", "This is the first video, so close the current tab and try again to open the second video"],
+                                        provider: ScriptProvider([#"{"action":"ask_user","question":"?"}"#]), start: start) { action, _ in
+            if case .click = action { opened += 1; return Page(title: "Clip \(opened)", gray: 0.2, labels: []) }
+            return start
+        }
+        defer { result.session.end() }
+        XCTAssertEqual(result.actions[0].count, 1)
+        XCTAssertEqual(result.outcomes[0], .verified("Opened “Clip 1”."))
+        guard result.actions[1].count == 2, case .click(let x, _, _, _) = result.actions[1][1] else { return XCTFail("\(result.actions[1])") }
+        XCTAssertEqual(result.actions[1][0], .hotkey(modifiers: ["command"], key: "w"), "closes one tab only")
+        XCTAssertEqual(x, 850)
+        XCTAssertEqual(result.outcomes[1], .verified("Opened “Clip 2”."))
+    }
+
+    func testCorrectionClosesAPageThatCannotGoBack() async throws {
+        let start = Page(title: "YouTube", gray: 1, labels: Self.home)
+        let result = try await converse(["Open the second video", "This is not the second video"],
+                                        provider: ScriptProvider([#"{"action":"ask_user","question":"?"}"#]), start: start) { action, page in
+            switch action {
+            case .click: return Page(title: "Clip", gray: 0.2, labels: [])
+            case .hotkey(_, "w"): return start
+            default: return page
+            }
+        }
+        defer { result.session.end() }
+        XCTAssertEqual(result.actions[1].prefix(2), [.hotkey(modifiers: ["command"], key: "["), .hotkey(modifiers: ["command"], key: "w")])
+        XCTAssertEqual(result.actions[1].count, 3)
+        XCTAssertEqual(result.outcomes[1]?.tag, "Verified")
+    }
+
+    func testPickThatOpensNothingIsNotVerified() async throws {
+        let start = Page(title: "YouTube", gray: 1, labels: Self.home)
+        let result = try await converse(["Open the second video", "Go back again"], provider: ScriptProvider(["{}"]), start: start) { _, page in page }
+        defer { result.session.end() }
+        XCTAssertEqual(result.outcomes[0]?.tag, "Sent (unverified)")
+        XCTAssertEqual(result.actions[1], [.hotkey(modifiers: ["command"], key: "[")])
+        XCTAssertEqual(result.outcomes[1]?.tag, "Sent (unverified)")
+    }
+
+    func testSkipAdNeverClicksAnythingElse() async throws {
+        for yes in ["Click on Skip", "Skip the ad.", "Click on Skip, Skip the Advertisement. Learn something new today.", "skip", "تخطي الاعلان"] {
+            XCTAssertTrue(SkipAdIntent.matches(yes), yes)
+        }
+        for no in ["Skip to the next video", "Skip the intro", "Skip this song", "Open the ad", "What does skip mean"] {
+            XCTAssertFalse(SkipAdIntent.matches(no), no)
+        }
+        let provider = ScriptProvider([#"{"action":"click","x":500,"y":500}"#])
+        let none = try await converse(["Click on Skip, Skip the Advertisement. Learn something new today."], provider: provider,
+                                      start: Page(title: "Clip", gray: 1, labels: [DesktopLabel(text: "Learn more", x: 300, y: 700, role: "button"),
+                                                                                  DesktopLabel(text: "Skip navigation", x: 60, y: 120, role: "button")])) { _, p in p }
+        none.session.end()
+        XCTAssertEqual(none.actions, [[]])
+        XCTAssertEqual(none.outcomes[0]?.tag, "Sent (unverified)")
+        XCTAssertEqual(provider.prompts.count, 0)
+        let shown = try await converse(["Skip the ad"], provider: provider,
+                                       start: Page(title: "Clip", gray: 1, labels: [DesktopLabel(text: "Skip", x: 640, y: 720, role: "button")])) { _, p in p }
+        shown.session.end()
+        XCTAssertEqual(shown.actions, [[.click(x: 640, y: 720, button: .left, clicks: 1)]])
+    }
+
+    func testHomeOfASiteOpensIt() {
+        for goal in ["Go to the home of YouTube", "Go to the YouTube home page.", "Go back to YouTube home"] {
+            guard case .openURL(let url, _)? = AgentFastPath.parse(goal, preferredBrowser: "Google Chrome")?.action else { XCTFail(goal); continue }
+            XCTAssertTrue(url.absoluteString.contains("youtube.com"), url.absoluteString)
+        }
+        for site in ["Google", "GitHub", "Gmail", "LinkedIn", "Reddit"] {
+            guard case .openURL? = AgentFastPath.parse("Go to the home of \(site)", preferredBrowser: "Google Chrome")?.action else { XCTFail(site); continue }
+        }
+    }
+
+    func testAskUserKeysAndEchoedRequest() {
+        for key in ["question", "query", "content", "answer"] {
+            XCTAssertEqual(AgentStep.parse("{\"action\":\"ask_user\",\"\(key)\":\"I see a page\"}")?.action, .askUser(question: "I see a page"), key)
+        }
+        XCTAssertEqual(AgentPlanGuard.repeatLimit(.hotkey(modifiers: ["command"], key: "w"), screenChanged: true, goal: "close the current tab"), 1)
+        XCTAssertGreaterThan(AgentPlanGuard.repeatLimit(.hotkey(modifiers: ["command"], key: "w"), screenChanged: true, goal: "close all tabs"), 1)
+        XCTAssertTrue(AgentPromptBuilder.isCorrection("You missed the last part"))
+        XCTAssertFalse(AgentPromptBuilder.isCorrection("Open the last tab"))
+    }
+
+    func testUnfinishedPartOfARequestIsAskedFor() async throws {
+        let close = #"{"action":"hotkey","keys":["command","w"]}"#
+        let result = try await replay("Please shut this page down with the keyboard and then open the video about cooking",
+                                      replies: [close, close, #"{"action":"click","x":500,"y":400}"#, #"{"action":"done","summary":"Opened it."}"#]) {
+            [1, 0.5, 0.1][min($0, 2)]
+        }
+        XCTAssertEqual(result.actions, [.hotkey(modifiers: ["command"], key: "w"), .click(x: 500, y: 400, button: .left, clicks: 1)])
+        // “done” before the click is questioned once.
+        let early = try await replay("Please shut this page down with the keyboard and then open the video about cooking",
+                                     replies: [close, #"{"action":"done","summary":"Closed."}"#, #"{"action":"click","x":500,"y":400}"#, #"{"action":"done","summary":"Opened it."}"#]) {
+            [1, 0.5, 0.1][min($0, 2)]
+        }
+        XCTAssertEqual(early.actions.count, 2)
+        XCTAssertTrue(early.prompts[2].contains("still missing"), early.prompts[2])
+    }
+
+    func testScreenQuestionParsing() {
+        func visual(_ text: String) -> ScreenQuestion.Visual? { ScreenQuestion.parse(text)?.visual }
+        for text in ["Explain what you see", "Explain what you see on the screen.", "What is this page about?", "What do you see?", "اشرح اللي على الشاشة"] {
+            XCTAssertEqual(visual(text), ScreenQuestion.Visual.none, text)
+        }
+        XCTAssertEqual(visual("Explain this with a flowchart"), .flowchart)
+        XCTAssertEqual(visual("Draw a flowchart on the screen to explain this"), .flowchart)
+        XCTAssertEqual(visual("How does photosynthesis work?"), .ifUseful)
+        XCTAssertEqual(ScreenQuestion.parse("Explain how a bicycle works with a drawing"), ScreenQuestion(visual: .drawing, subject: "a bicycle"))
+        for text in ["Open YouTube", "Click on the first video", "Draw a cat", "Scroll down", "Explain this and then open the first link",
+                     "Where is the settings button?", "Draw a flowchart in draw.io to explain login", "Close the tab"] {
+            XCTAssertNil(ScreenQuestion.parse(text), text)
+        }
+        XCTAssertNil(ScreenQuestion.parse("Draw a cat to explain how it looks", inPaintApp: true))
+        XCTAssertTrue(ScreenQuestion.usesLiveData("What is the battery level?", officeActive: false))
+        XCTAssertFalse(ScreenQuestion.usesLiveData("Explain what you see", officeActive: true))
+    }
+
+    func testScreenAnswerParsing() throws {
+        let plain = try XCTUnwrap(ScreenAnswer(reply: #"{"action":"ask_user","query":"I see a video page."}"#))
+        XCTAssertEqual(plain.text, "I see a video page.")
+        let flow = try XCTUnwrap(ScreenAnswer(reply: "You sign in.\n\nFLOW\nOpen page -> Enter password\nEnter password -> Correct?\nCorrect? -> Home | yes\nCorrect? -> Enter password | no"))
+        XCTAssertEqual(flow.text, "You sign in.")
+        XCTAssertEqual(flow.flow?.steps, ["Open page", "Enter password", "Correct?", "Home"])
+        XCTAssertEqual(flow.flow?.edges.last, .init(from: 2, to: 1, label: "no"))
+        XCTAssertEqual(flow.flow?.rows, [[0], [1], [2], [3]])
+        XCTAssertEqual(AnswerFlow(lines: ["A[Start] -->|go| B[End]"])?.steps, ["Start", "End"])
+        XCTAssertEqual(ScreenAnswer(reply: "One. Two is cut…")?.text, "One.")
+        XCTAssertEqual(ScreenAnswer(reply: "It rolls.\nDRAW: a bicycle")?.drawing, "a bicycle")
+        XCTAssertNil(ScreenAnswer(reply: #"{"action":"click","x":1,"y":2}"#))
+        XCTAssertNil(ScreenAnswer(reply: " "))
+    }
+
+    func testExplainingTheScreenAnswersWithoutActing() async throws {
+        let provider = AnsweringProvider([#"{"action":"click","x":500,"y":500}"#])
+        provider.answer = "This is a video page.\nFLOW\nSearch -> Pick a video\nPick a video -> Watch"
+        let result = try await converse(["Explain what you see on the screen", "Explain this with a flowchart"], provider: provider,
+                                        start: Page(title: "YouTube", gray: 1, labels: Self.home)) { _, p in p }
+        defer { result.session.end() }
+        XCTAssertEqual(result.actions, [[], []])
+        XCTAssertEqual(provider.prompts.count, 0, "the clicking agent is not involved")
+        XCTAssertEqual(provider.questions.count, 2)
+        XCTAssertTrue(provider.questions[0].contains("“YouTube”"))
+        XCTAssertFalse(provider.questions[0].contains("FLOW"))
+        XCTAssertTrue(provider.questions[1].contains("always add a flowchart"))
+        XCTAssertTrue(provider.questions[1].contains("Your previous answer: This is a video page."))
+        let said = result.session.messages.map(\.text)
+        XCTAssertTrue(said.contains("This is a video page."), "\(said)")
+        XCTAssertTrue(said.last?.contains("Pick a video → Watch") ?? false, "\(said)")
+
+        let drawing = AnsweringProvider(["{}"])
+        drawing.answer = "Pedals turn the back wheel."
+        let drawn = try await converse(["Explain how a bicycle works with a drawing"], provider: drawing,
+                                       start: Page(title: "YouTube", gray: 1, labels: Self.home)) { _, p in p }
+        drawn.session.end()
+        XCTAssertEqual(drawing.pictures.count, 1)
+        XCTAssertTrue(drawing.pictures[0].contains("a bicycle"))
+    }
+
+    func testExplanationIsFoundAnywhereInTheRequest() {
+        for text in ["اجتبك تشرح لي كيفية موتورة العربية يشتغل.", "بص انا بكلمك بالعربي فكلمني بالعربي. عاوزك تشرح لي ازاي موطور العربية بيشتجل.",
+                     "اعودك تشرح لي محرك الاحتراك الداخلي.", "ممكن توضحلي الصفحة دي", "Look, I speak English. I want you to explain how a motor works"] {
+            XCTAssertNotNil(ScreenQuestion.parse(text), text)
+        }
+        for text in ["افتح يوتيوب وابحث عن فيديو يشرح المحرك", "Write an email to Sam, please explain the delay", "Search for videos, explain engines",
+                     "عاوزك تشرح لي الصفحة وبعدين افتح اول لينك", "افتح الشرح", "Close the tab"] {
+            XCTAssertNil(ScreenQuestion.parse(text), text)
+            XCTAssertNil(ScreenQuestion.fallback(text), text)
+        }
+        XCTAssertNotNil(ScreenQuestion.fallback("محرك الاحتراق الداخلي بتاع العربية"))
+        XCTAssertNil(ScreenQuestion.fallback("Okay now"))
+        let arabic = ScreenQuestion(visual: .none).prompt(question: "اعودك تشرح لي محرك العربية", app: "Finder", window: nil, previousAnswer: nil, instructions: "")
+        XCTAssertTrue(arabic.contains("Answer only in Arabic"))
+        XCTAssertTrue(arabic.contains("This is a general question"))
+        for text in ["Explain what you see", "What is this page about?", "اشرح اللي على الشاشة", "ممكن توضحلي الصفحة دي"] { XCTAssertTrue(ScreenQuestion.aboutScreen(text), text) }
+        for text in ["How does a car engine work?", "بص انا بكلمك بالعربي فكلمني بالعربي. عاوزك تشرح لي ازاي موطور العربية بيشتجل."] { XCTAssertFalse(ScreenQuestion.aboutScreen(text), text) }
+        XCTAssertEqual(AnswerFlow(lines: ["سحب ← ضغط", "ضغط -> اشتعال"])?.steps, ["سحب", "ضغط", "اشتعال"])
+    }
+
+    func testRefusalFromTheAgentBecomesAnAnswer() async throws {
+        let refusal = #"{"action":"ask_user","question":"I cannot help with that."}"#
+        let provider = AnsweringProvider([refusal])
+        provider.answer = "The engine burns fuel."
+        let start = Page(title: "Files", gray: 1, labels: Self.home)
+        let result = try await converse(["The internal combustion engine of my car", "اعودك تشرح لي محرك الاحتراك الداخلي."], provider: provider, start: start) { _, p in p }
+        result.session.end()
+        // The second request goes straight to the answer, whose English reply is then translated.
+        XCTAssertEqual(provider.prompts.filter { !$0.hasPrefix("Translate") }.count, 1)
+        XCTAssertEqual(provider.questions.count, 2)
+        XCTAssertEqual(result.actions, [[], []])
+        // A question about an action is still the agent's to ask.
+        let action = AnsweringProvider([refusal])
+        let asked = try await converse(["Click on the thing over there"], provider: action, start: start) { _, p in p }
+        asked.session.end()
+        XCTAssertEqual(action.questions.count, 0)
+    }
+
+    func testArabicCommandsAreRestated() {
+        for (heard, meaning) in [
+            ("تمام طيب اقولك ايه افتح كده يوتيوب.", "open youtube"), ("تماميش. عاوزك تفتح حتاني فيديو.", "open the second video"),
+            ("افتح تاني فيديو.", "open the second video"), ("عاوزك تفتحتاني فيديو", "open the second video"), ("عاوزك تفتحت تاني فيديو.", "open the second video"), ("اعوزك تحت تاني فيديو.", "open the second video"), ("شغل الفيديو التالت من اليمين", "open the third video from the right"),
+            ("افتح الفيديو اللي في النص واللي هو تاني واحد من ناحية اليمين أو من الشمال.", "open the middle video"),
+            ("اقفل التاب.", "close this tab"), ("اف الكروم تابت.", "close this tab in chrome"), ("اجدك تقفل كروم تاب.", "close this tab in chrome"),
+            ("ارجع تاني", "go back"), ("إرغاتيني.", "go back"), ("تماما. كويس. عاوزك ترجع تاني للصفحة اليوتيوب الرئيسية.", "go to the youtube home page"),
+            ("انزل تحت شوية", "scroll down"), ("اطلع فوق", "scroll up"), ("اطلافوك.", "scroll up"), ("اطلع لأول الصفحة", "scroll to the top"), ("افتح تاب جديد", "open new tab")
+        ] { XCTAssertEqual(ArabicCommand.restate(heard), meaning, heard) }
+        // Searches, drawings, windows and downloads keep their own words.
+        for text in ["افتح يوتيوب وابحث عن تاني فيديو", "ارسم سفينة", "اقفل النافذة", "اقفل الشاشة", "نزل الفيديو", "اقفل كل التابات", "عرفت ازاي؟", "افتح ملف الميزانية", "Open YouTube"] {
+            XCTAssertNil(ArabicCommand.restate(text), text)
+        }
+        // A complaint only leads to a new pick after Anees made one. “Close it” alone closes it.
+        let complaint = "هذا ليس فيديو. فتحت اول فيديو من ناحية الشمال وكان اعلان ليس فيديو. فعاوزك تقفل التاب اللي انت فتحتها ورجعتنا على اليوتيوب"
+        for after in [true, false] { XCTAssertEqual(ArabicCommand.restate(complaint, afterPick: after), "close this tab") }
+        XCTAssertNil(ArabicCommand.restate("ده غلط"))
+        XCTAssertEqual(ArabicCommand.restate("ده غلط", afterPick: true), "This is not the right video")
+        XCTAssertEqual(ArabicCommand.clean("تمام. ابحث عن أغاني عمرو دياب لو سمحت"), "ابحث عن أغاني عمرو دياب")
+        XCTAssertTrue(AgentPromptBuilder.isEmptyFiller("تمام. كويس. شكرا"))
+        XCTAssertNotNil(ArabicCommand.missingTarget("افتح"))
+        XCTAssertNil(ArabicCommand.missingTarget("افتح يوتيوب"))
+        XCTAssertNotNil(ScreenQuestion.parse("تماما. حسنا. حسنا. عرفت ازاي؟"))
+        XCTAssertNil(ScreenQuestion.parse("افتح اللينك ده ليه"))
+    }
+
+    func testCountingFromTheRightAndTheMiddle() throws {
+        func x(_ command: String) throws -> Int? {
+            guard case .click(let x, _, _, _) = try XCTUnwrap(OrdinalClickIntent.parse(command), command).resolve(in: Self.home)?.action else { return nil }
+            return x
+        }
+        XCTAssertEqual(try x("Open the middle video"), 526)
+        XCTAssertEqual(try x("Open the third video from the right"), 193)
+        XCTAssertEqual(try x("Open the third video from the left"), 850)
+        XCTAssertNil(try x("Open the fourth video from the right"))
+        XCTAssertEqual(AgentStep.parse(#"{"action":"window","operation":"close","target":"Google Chrome"}"#)?.action, .windowAction(operation: "close_window", app: "Google Chrome"))
+    }
+
+    func testFixedRepliesHaveArabicWording() {
+        let privacy = ["Allow this Anees app in System Settings → Privacy & Security → Accessibility. If Anees is already turned on after a rebuild, remove it (−), add this copy (+), then quit and reopen Anees.",
+                       "Allow Anees in System Settings → Privacy & Security → Screen & System Audio Recording, then reopen Anees.", "Microphone access was denied."]
+        for text in privacy + [
+            "Click at (195, 578)", "Opened www.youtube.com.", "Opened “Clip 1”.", "Press command+w", "Stopped repeating “Click at (195, 578)” to avoid a loop.",
+            "Click at (195, 578) changed the screen. Stopped before clicking the same spot again.", "No speech detected. Try again.", "Reached the 25-step limit. Say “continue” to keep going.",
+            "Choose a visible point inside the active window, away from the menu bar, Dock and screen edges.", "Qwen returned an unreadable action step. Stopped safely.",
+            "Battery is at 80% (charging).", "System volume set to 40%.", "Added worksheet “Budget” with the + button.", "Couldn’t find worksheet “Budget”.", "I couldn’t find Slack installed on this Mac.",
+            "Step 2/25 · Planning next action…", "Paused (Manual input detected). Take over, type a redirect, or click Resume.", "The speech worker stopped. Try again.",
+            "High-impact delete/removal action detected on Trash."
+        ] {
+            let said = ArabicReply.known(text) ?? ""
+            XCTAssertTrue(!said.isEmpty && ArabicReply.isArabic(said), "\(text) → \(said)")
+            XCTAssertFalse(said.contains("195"), said)
+        }
+        for text in privacy { XCTAssertEqual(DesktopAccess.privacySettingsURL(for: ArabicReply.known(text)!), DesktopAccess.privacySettingsURL(for: text), text) }
+        XCTAssertNil(ArabicReply.known("The page talks about coffee and how to brew it."))
+        XCTAssertFalse(ArabicReply.isArabic("The page is called قهوة and it is about coffee."))
+        XCTAssertTrue(ArabicReply.isArabic("فتحت «How to brew coffee at home»."))
+    }
+
+    /// With Arabic selected, results, questions, errors and even an English reply from the model reach the person in Arabic.
+    func testEveryReplyIsArabicWhenArabicIsSelected() async throws {
+        let start = Page(title: "YouTube", gray: 1, labels: Self.home)
+        final class English: ScriptProvider {
+            override func generate(_ text: String, model: String, mode: String, prior: Data, update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+                if text.hasPrefix("Translate") { prompts.append(text); update("الصفحة عن القهوة."); done(Data([1]), nil) }
+                else { super.generate(text, model: model, mode: mode, prior: prior, update: update, done: done) }
+            }
+        }
+        func run(_ goal: String, _ replies: [String], fail: Bool = false, translates: Bool = true) async throws -> (said: String, prompts: [String], actions: [AgentAction]) {
+            let provider = translates ? English(replies) : ScriptProvider(replies)
+            let result = try await converse([goal], provider: provider, start: start, language: "ar") { action, page in
+                if fail { throw ScreenFailure(message: "An error nobody translated") }
+                if case .click = action { return Page(title: "Clip", gray: 0.2, labels: []) }
+                return page
+            }
+            defer { result.session.end() }
+            return (result.session.messages.last?.text ?? "", provider.prompts, result.actions[0])
+        }
+        let opened = try await run("افتح تاني فيديو", [])
+        XCTAssertEqual(opened.said, "فتحت «Clip».")
+        guard case .click(526, _, _, _)? = opened.actions.first else { return XCTFail("\(opened.actions)") }
+        let ask = try await run("افتح", [])
+        XCTAssertTrue(ask.said.hasPrefix("أفتح إيه؟"), ask.said)
+        XCTAssertTrue(ask.actions.isEmpty && ask.prompts.isEmpty)
+        let english = try await run("Click on the thing over there", [#"{"action":"ask_user","question":"Which thing do you mean?"}"#])
+        XCTAssertEqual(english.said, "الصفحة عن القهوة.")
+        XCTAssertTrue(english.prompts[0].contains("Egyptian Arabic"))
+        // The model may answer the translation request in English too.
+        for (goal, reply, fail) in [("Click on the thing over there", #"{"action":"ask_user","question":"Which thing do you mean?"}"#, false), ("افتح تاني فيديو", "Still English", true)] {
+            let said = try await run(goal, [reply], fail: fail, translates: false).said
+            XCTAssertTrue(ArabicReply.isArabic(said) && !said.isEmpty, said)
+        }
+    }
+
+    func testSpeechPrefersNaturalVoices() {
+        let voices = [
+            SpeechVoice(id: "com.apple.voice.super-compact.en-US.Samantha", name: "Samantha", language: "en-US", quality: 1),
+            SpeechVoice(id: "com.apple.voice.compact.en-US.Samantha", name: "Samantha", language: "en-US", quality: 1),
+            SpeechVoice(id: "com.apple.voice.premium.en-US.Ava", name: "Ava", language: "en-US", quality: 3),
+            SpeechVoice(id: "joke", name: "Joke", language: "en-US", quality: 3, isNovelty: true),
+            SpeechVoice(id: "ar.basic", name: "Majed", language: "ar-001", quality: 1)
+        ]
+        XCTAssertEqual(SpeechVoice.pick("en", preferred: "", from: voices)?.id, "com.apple.voice.premium.en-US.Ava")
+        XCTAssertEqual(SpeechVoice.pick("en", preferred: "com.apple.voice.compact.en-US.Samantha", from: voices)?.name, "Samantha")
+        XCTAssertEqual(SpeechVoice.pick("en", preferred: "removed", from: voices)?.id, "com.apple.voice.premium.en-US.Ava")
+        XCTAssertNil(SpeechVoice.pick("ar", preferred: "", from: voices), "the system default is as good")
+        XCTAssertEqual(SpeechVoice.choices("en", from: voices).map(\.id), ["com.apple.voice.premium.en-US.Ava", "com.apple.voice.compact.en-US.Samantha"])
+        XCTAssertEqual(SpeechVoice.language(of: "Opened “Clip”."), "en")
+        XCTAssertEqual(SpeechVoice.language(of: "محرك العربية في Finder بيشتغل"), "ar")
+    }
+
+    /// Plays at zero volume with the voices on this Mac. A turn must not end before its speech does.
+    func testSpeechEndsAfterItIsHeard() async throws {
+        let output = SpeechOutput()
+        output.volume = 0
+        var finished = 0
+        output.onFinish = { finished += 1 }
+        let voices = SpeechVoice.installed()
+        for (language, text) in [("en", "A car engine burns fuel inside cylinders, and that pushes the pistons down."),
+                                 ("ar", "محرك العربية بيحرق البنزين جوه السلندرات وده بيزق البستم.")] {
+            finished = 0
+            let started = Date()
+            guard output.speak(text, language: language, voice: SpeechVoice.pick(language, preferred: "", from: voices)) else { continue }
+            for _ in 0..<400 where finished == 0 { try await Task.sleep(for: .milliseconds(50)) }
+            XCTAssertEqual(finished, 1, language)
+            XCTAssertGreaterThan(-started.timeIntervalSinceNow, 2.5, language)
+            XCTAssertFalse(output.isSpeaking)
+        }
+        finished = 0
+        _ = output.speak("This is stopped early.", language: "en", voice: SpeechVoice.pick("en", preferred: "", from: voices))
+        output.stop()
+        try await Task.sleep(for: .milliseconds(1500))
+        XCTAssertEqual(finished, 0)
+    }
+
+    func testNumbersAreWrittenOutForSpeech() {
+        for (text, spoken) in [
+            ("عندك 3 فيديوهات و 25 رسالة.", "عندك تلات فيديوهات و خمسة وعشرين رسالة."),
+            ("عندك ٣ فيديوهات و٢٥ رسالة.", "عندك تلات فيديوهات وخمسة وعشرين رسالة."),
+            ("ملف MP4", "ملف MP أربعة"),
+            ("الساعة 7:45", "الساعة سبعة وخمسة وأربعين"),
+            ("الساعة 3 و 10 دقايق", "الساعة تلاتة و عشر دقايق"),
+            ("بـ $1,250 يعني 85%", "بـ ألف وميتين وخمسين دولار يعني خمسة وتمانين في المية"),
+            ("سنة 2026", "سنة ألفين وستة وعشرين"),
+            ("3.5 جيجا", "تلاتة نقطة خمسة جيجا"),
+            ("0100200300", "صفر واحد صفر صفر اتنين صفر صفر تلاتة صفر صفر"),
+            ("من غير أرقام", "من غير أرقام")
+        ] { XCTAssertEqual(SpokenText.prepare(text, language: "ar"), spoken) }
+        XCTAssertEqual(SpokenText.arabicNumber(1_111_000), "مليون ومية وحداشر ألف")
+        XCTAssertEqual(SpokenText.arabicNumber(10_000), "عشر آلاف")
+        for (text, spoken) in [
+            ("It costs $12.50 at 7:45 PM in 2026.", "It costs 12 dollars and 50 cents at 7:45 PM in 2026."),
+            ("There are 1,234 videos.", "There are one thousand two hundred thirty-four videos."),
+            ("Version 2.5 has 3 parts.", "Version 2 point 5 has 3 parts."),
+            ("Use 10.0.0.1 or MP4.", "Use 10.0.0.1 or MP4."),
+            ("It is $1.", "It is 1 dollar.")
+        ] { XCTAssertEqual(SpokenText.prepare(text, language: "en"), spoken) }
+        XCTAssertEqual(SpokenText.prepare("Il y a 25 vidéos", language: "fr"), "Il y a 25 vidéos")
+        XCTAssertEqual(SpokenText.sentences("One is 2.5. Two? تلاتة؟ 👍"), ["One is 2.5.", "Two?", "تلاتة؟"])
+        let long = SpokenText.sentences(String(repeating: "a long clause, and more words ", count: 40))
+        XCTAssertTrue(long.allSatisfy { $0.count <= 280 } && long.count > 3)
+        XCTAssertEqual(long.joined(separator: " ").filter { $0 == "," }.count, 40)
+    }
+
+    /// Stands in for the helper program: answers each request after `reply` runs.
+    private func fakeVoice(_ reply: String, idle: Duration = .seconds(60), patience: Duration = .seconds(20)) throws -> NaturalVoice {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("anees-voice-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        for sub in ["onnx", "voice_styles"] { try FileManager.default.createDirectory(at: folder.appendingPathComponent(sub), withIntermediateDirectories: true) }
+        for file in ["duration_predictor.onnx", "text_encoder.onnx", "vector_estimator.onnx", "vocoder.onnx", "tts.json", "unicode_indexer.json"].map({ "onnx/" + $0 })
+            + NaturalVoice.names.map({ "voice_styles/\($0).json" }) { try Data().write(to: folder.appendingPathComponent(file)) }
+        let script = folder.appendingPathComponent("speak")
+        // The rate is 8000. Each reply has 800 silent samples, which is a tenth of a second.
+        try Data("""
+        #!/bin/bash
+        printf '\\0\\0\\0\\0\\100\\037\\0\\0'
+        n=0
+        while IFS= read -r line; do
+            n=$((n + 1)); id=$(printf '%s' "$line" | /usr/bin/sed -E 's/.*"id":([0-9]+).*/\\1/')
+            head() { printf "\\\\$(printf %03o "$id")\\0\\0\\0"; }
+            \(reply)
+        done
+        """.utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        return NaturalVoice(executable: script, folder: folder, idle: idle, patience: patience)
+    }
+    private static let silence = "head; printf '\\040\\003\\0\\0'; /usr/bin/head -c 1600 /dev/zero"
+
+    private func hear(_ output: SpeechOutput, _ text: String, _ voice: SpeechVoice) async throws -> Int {
+        var finished = 0
+        output.volume = 0
+        output.onFinish = { finished += 1 }
+        XCTAssertTrue(output.speak(text, language: "en", voice: voice))
+        for _ in 0..<300 where output.isSpeaking { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertFalse(output.isSpeaking)
+        return finished
+    }
+
+    func testSupertonicSpeaksInOrderAndUnloads() async throws {
+        let natural = try fakeVoice(Self.silence, idle: .milliseconds(2500))
+        let voices = natural.voices + [SpeechVoice(id: "ava", name: "Ava", language: "en-US", quality: 3)]
+        XCTAssertEqual(natural.voices.count, 310)
+        XCTAssertEqual(SpeechVoice.pick("en", preferred: "", from: voices)?.id, "supertonic.M1")
+        XCTAssertEqual(SpeechVoice.pick("ar", preferred: "supertonic.F2", from: voices)?.name, "F2")
+        XCTAssertEqual(SpeechVoice.pick("en", preferred: "ava", from: voices)?.name, "Ava")
+        XCTAssertNil(SpeechVoice.pick("he", preferred: "supertonic.F2", from: voices), "Hebrew uses a Mac voice")
+        let voice = try XCTUnwrap(SpeechVoice.pick("en", preferred: "", from: voices))
+        let output = SpeechOutput(natural: natural)
+        let heard = try await hear(output, "One. Two. Three.", voice)
+        XCTAssertEqual(heard, 1)
+        XCTAssertEqual(output.fallbacks, 0)
+        XCTAssertTrue(natural.isRunning)
+        for _ in 0..<100 where natural.isRunning { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertFalse(natural.isRunning, "an idle helper gives its memory back")
+        let again = try await hear(output, "Again.", voice)
+        XCTAssertEqual(again, 1)
+        XCTAssertEqual(output.fallbacks, 0)
+
+        var finished = 0
+        output.onFinish = { finished += 1 }
+        _ = output.speak("One. Two. Three.", language: "en", voice: voice)
+        output.stop()
+        XCTAssertFalse(output.isSpeaking)
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(finished, 0)
+    }
+
+    func testSupertonicFailureUsesAMacVoice() async throws {
+        // A reported failure, a crash and a helper that never answers.
+        for (reply, patience) in [("head; printf '\\377\\377\\377\\377'", 20.0), ("exit 1", 20), ("/bin/sleep 5", 0.4)] {
+            let natural = try fakeVoice(reply, patience: .seconds(patience))
+            let voice = try XCTUnwrap(natural.voices.first { $0.language == "en" })
+            let output = SpeechOutput(natural: natural)
+            let heard = try await hear(output, "One. Two.", voice)
+            XCTAssertEqual(heard, 1, reply)
+            XCTAssertEqual(output.fallbacks, 2, reply)
+            natural.quit()
+        }
+    }
+
+    /// Uses the packaged helper and the downloaded voice when both are present.
+    func testInstalledSupertonicVoice() async throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let natural = NaturalVoice(executable: root.appendingPathComponent("Anees.app/Contents/Helpers/AneesSpeak"),
+                                   folder: root.appendingPathComponent("models/supertonic-3"))
+        guard natural.isInstalled else { throw XCTSkip("Build Anees and run ./download-voice.sh first.") }
+        defer { natural.quit() }
+        let sound: NaturalVoice.Sound? = await withCheckedContinuation { done in
+            natural.request("أهلا! دي صفحة يوتيوب.", language: "ar", voice: "M1") { done.resume(returning: $0) }
+        }
+        let speech = try XCTUnwrap(sound)
+        XCTAssertEqual(speech.rate, 44100)
+        XCTAssertGreaterThan(speech.pcm.count, 44100 * 2)
+        let peak = speech.pcm.withUnsafeBytes { $0.bindMemory(to: Int16.self).map { abs(Int($0)) }.max() ?? 0 }
+        XCTAssertGreaterThan(peak, 3000)
+    }
+
+    func testAnswerCardFitsItsScreen() throws {
+        let flow = try XCTUnwrap(AnswerFlow(lines: ["Open the page -> Enter your password", "Enter your password -> Is it correct?",
+                                                    "Is it correct? -> Home page | yes", "Is it correct? -> Try again | no", "Try again -> Enter your password"]))
+        let drawing = try XCTUnwrap(PaintDrawing(svg: #"<svg viewBox="0 0 200 200"><circle cx="50" cy="130" r="30"/><circle cx="150" cy="130" r="30"/><path d="M50 130 L100 60 L150 130"/></svg>"#))
+        let text = "This is a sign-in page. Enter your password, and the site checks it before it shows your home page."
+        let samples: [(String, AnswerCard)] = [("text", AnswerCard(text: text, visual: nil)), ("flow", AnswerCard(text: text, visual: .flow(flow))),
+                                               ("drawing", AnswerCard(text: text, visual: .drawing(drawing))),
+                                               ("arabic", AnswerCard(text: "دي صفحة تسجيل الدخول. اكتب كلمة السر وبعدها هتظهر الصفحة الرئيسية.", visual: nil)),
+                                               ("long", AnswerCard(text: String(repeating: text + " ", count: 14), visual: .flow(flow)))]
+        for (name, card) in samples {
+            let screen = CGRect(x: 0, y: 0, width: 900, height: 640)
+            let rep = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 900, pixelsHigh: 640, bitsPerSample: 8, samplesPerPixel: 4,
+                                                     hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            NSColor.gray.setFill(); screen.fill()
+            let rect = card.draw(in: screen, background: .black, foreground: .white, accent: .systemTeal)
+            NSGraphicsContext.restoreGraphicsState()
+            XCTAssertTrue(screen.contains(rect), "\(name): \(rect)")
+            let picture = XCTAttachment(data: try XCTUnwrap(rep.representation(using: .png, properties: [:])), uniformTypeIdentifier: "public.png")
+            picture.name = "card-\(name).png"
+            picture.lifetime = .keepAlways
+            add(picture)
+        }
+    }
+
+    func testAgentReadsWhatEachStepChanged() async throws {
+        let click = #"{"action":"click","x":511,"y":54}"#
+        // A click that worked is reported, never repeated, and the model may then finish.
+        let worked = try await replay("You have to close the tab, then YouTube is there", replies: [click, click, #"{"action":"done","summary":"Closed the tab."}"#]) {
+            $0 == 0 ? 1 : 0.2
+        }
+        XCTAssertEqual(worked.actions.count, 1)
+        XCTAssertTrue(worked.prompts[1].contains("the screen changed"), worked.prompts[1])
+        XCTAssertTrue(worked.prompts[2].contains("already changed the screen"), worked.prompts[2])
+        XCTAssertTrue(worked.prompts[0].contains(#"["command","w"]"#))
+        XCTAssertEqual(worked.outcome, .verified("Closed the tab."))
+
+        // A click that did nothing is reported too, and done right after it is not trusted.
+        let missed = try await replay("Okay, go back again to YouTube.", replies: [#"{"action":"click","x":13,"y":98}"#, #"{"action":"done","summary":"Back."}"#]) { _ in 1 }
+        XCTAssertTrue(missed.prompts[1].contains("no visible screen change"), missed.prompts[1])
+        XCTAssertTrue(missed.prompts[0].contains("the page opened in its own tab"))
+        XCTAssertEqual(missed.outcome?.tag, "Sent (unverified)")
+
+        // Scrolling continues while the page moves and ends when it stops.
+        let scroll = #"{"action":"scroll","direction":"up"}"#
+        let scrolled = try await replay("Keep scrolling and scroll up slowly", replies: [scroll]) { CGFloat(min($0, 5)) * 0.18 }
+        XCTAssertGreaterThanOrEqual(scrolled.actions.count, 6)
+        XCTAssertLessThanOrEqual(scrolled.actions.count, 7)
+        XCTAssertEqual(scrolled.outcome, .verified("Scrolled until the page stopped moving."))
+    }
+
+    func testVerifiedNeedsAnOpenedPageAndMovesFinish() async throws {
+        // The screen changes (a hover effect), but the same page stays in front.
+        let click = #"{"action":"click","x":800,"y":300}"#
+        let done = #"{"action":"done","summary":"Opened."}"#
+        let goal = "Click on the video which have a boy raising his hand."
+        let same = try await replay(goal, replies: [click, done], titles: { "YouTube" }) { $0 == 0 ? 1 : 0.2 }
+        XCTAssertEqual(same.outcome?.tag, "Sent (unverified)")
+        XCTAssertTrue(same.prompts[1].contains("opened nothing"), same.prompts[1])
+        var reads = 0
+        let opened = try await replay(goal, replies: [click], titles: { reads += 1; return reads == 1 ? "YouTube" : "Raise your hand - YouTube" }) { $0 == 0 ? 1 : 0.2 }
+        XCTAssertEqual(opened.outcome, .verified("Opened “Raise your hand - YouTube”."))
+
+        // The relative move needs no model. A model move finishes the turn and gets the pointer position.
+        let nudge = try await replay("This is not the first video. So move the mouse a little bit to the right.", replies: [done], pointer: (800, 300)) { _ in 1 }
+        XCTAssertEqual(nudge.actions, [.move(x: 860, y: 300)])
+        XCTAssertEqual(nudge.prompts.count, 0)
+        let placed = try await replay("Move the mouse over the first two thumbnails", replies: [#"{"action":"mouse_move","x":380,"y":300}"#], pointer: (800, 300)) { _ in 1 }
+        XCTAssertEqual(placed.actions.count, 1)
+        XCTAssertTrue(placed.prompts[0].contains("Pointer now: x=800 y=300"))
+        XCTAssertEqual(placed.outcome?.tag, "Verified")
+    }
+
+    func testMisheardCloseReachesTheModel() async throws {
+        let ask = #"{"action":"ask_user","question":"Which one?"}"#
+        let unknown = try await replay("Close zzqqxx vvkkjj", replies: [ask], fail: "zzqqxx vvkkjj is not currently running.") { _ in 1 }
+        XCTAssertEqual(unknown.prompts.count, 1)
+        XCTAssertTrue(unknown.prompts[0].contains("no app is called"))
+        // The word “tape” means a tab only in a browser.
+        let tab = try await replay("Close the current tape.", replies: [ask]) { _ in 1 }
+        XCTAssertEqual(tab.actions, [.hotkey(modifiers: ["command"], key: "w")])
+        XCTAssertEqual(tab.prompts.count, 0)
+        XCTAssertEqual(tab.outcome?.tag, "Verified")
     }
 
     func testTelemetryLogsFailedAndInterruptedSteps() async throws {

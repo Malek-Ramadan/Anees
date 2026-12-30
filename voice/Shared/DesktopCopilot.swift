@@ -316,6 +316,7 @@ public final class CopilotSettings: ObservableObject {
         static let voiceMode = "anees.copilot.voiceMode"
         static let safetyInterceptor = "anees.copilot.safetyInterceptor"
         static let showOnScreenCards = "anees.copilot.showOnScreenCards"
+        static let speechVoices = "anees.copilot.speechVoices"
     }
 
     private let defaults: UserDefaults
@@ -347,6 +348,11 @@ public final class CopilotSettings: ObservableObject {
     @Published public var safetyInterceptorEnabled: Bool {
         didSet { defaults.set(safetyInterceptorEnabled, forKey: Keys.safetyInterceptor) }
     }
+    /// Chosen voice identifiers by language code. A missing entry means the best installed voice.
+    @Published var speechVoices: [String: String] {
+        didSet { defaults.set(speechVoices, forKey: Keys.speechVoices) }
+    }
+    func preferredVoice(_ language: String) -> String { speechVoices[String(language.prefix(2))] ?? "" }
     @Published public var showOnScreenCards: Bool {
         didSet { defaults.set(showOnScreenCards, forKey: Keys.showOnScreenCards) }
     }
@@ -361,6 +367,7 @@ public final class CopilotSettings: ObservableObject {
         } else {
             self.actionSpeed = .balanced
         }
+        self.speechVoices = defaults.dictionary(forKey: Keys.speechVoices) as? [String: String] ?? [:]
         self.customInstructions = defaults.string(forKey: Keys.customInstructions) ?? ""
         if let data = defaults.data(forKey: Keys.hotkey),
            let parsed = try? JSONDecoder().decode(CopilotHotkey.self, from: data) {

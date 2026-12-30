@@ -60,12 +60,13 @@ struct DesktopBarControls {
 }
 
 /// Vector primitives rendered on the transparent click-through full-screen overlay.
-enum OverlayGraphic: Equatable {
+enum OverlayGraphic {
     case circle(center: CGPoint, radius: CGFloat, colorHex: String, label: String)
     case box(rect: CGRect, colorHex: String, label: String)
     case arrow(from: CGPoint, to: CGPoint, colorHex: String, label: String)
     case spotlight(rect: CGRect, label: String)
     case textCard(text: String, anchor: CGPoint, backgroundHex: String, textHex: String, opacity: CGFloat)
+    case answerCard(AnswerCard, backgroundHex: String, textHex: String, accentHex: String, opacity: CGFloat)
 }
 
 private final class CommandPanel: NSPanel {
@@ -89,6 +90,15 @@ final class DesktopOverlay: NSObject, NSTextFieldDelegate {
     var voiceMode: CopilotVoiceMode = .continuous { didSet { refreshControls() } }
     var pillState: CopilotPillState = .idle { didSet { refreshStatusAppearance() } }
     var allowAnyFrontApp = false
+    /// Whether the person reads Arabic. Set by the session.
+    var inArabic: () -> Bool = { false }
+
+    /// A label next to the pointer. Names chosen by the person or read from the screen stay as they are.
+    private func shown(_ label: String) -> String {
+        guard inArabic(), !ArabicReply.isArabic(label) else { return label }
+        if label.hasPrefix("Anees · ") { return ArabicReply.known(label) ?? "أنيس" }
+        return ArabicReply.known(label) ?? label
+    }
     var settings: CopilotSettings = .shared
 
     private var submit: ((String) -> Void)?
@@ -540,7 +550,7 @@ final class DesktopOverlay: NSObject, NSTextFieldDelegate {
     func showTextCard(display: CGDirectDisplayID, text: String, at normalizedPoint: CGPoint = CGPoint(x: 0.5, y: 0.14),
                       backgroundHex: String? = nil, textHex: String? = nil, durationSeconds: Double = 10) {
         let span = VoiceTelemetry.shared.begin("overlay.render")
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = shown(text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let (panel, canvas, scr) = ensureAnnotationCanvas(display: display),
               let screenPt = DesktopOverlayLayout.anchor(normalizedPoint, in: scr.frame) else { return }
         let localPt = panel.convertPoint(fromScreen: screenPt)
@@ -557,6 +567,25 @@ final class DesktopOverlay: NSObject, NSTextFieldDelegate {
         VoiceTelemetry.shared.end(span, meta: ["kind": "text_card", "chars": "\(trimmed.count)"])
     }
 
+    /// Shows an answer, with its flowchart or drawing, in the top right corner until it has been read
+    /// or the next request starts. Clicks pass through it.
+    func showAnswerCard(display: CGDirectDisplayID, card: AnswerCard, durationSeconds: Double) {
+        guard let (_, canvas, _) = ensureAnnotationCanvas(display: display) else { return }
+        let style = settings.overlayStyle
+        graphics = [.answerCard(card, backgroundHex: style.cardBackgroundHex, textHex: style.cardTextHex,
+                                accentHex: style.accentHex, opacity: CGFloat(max(0.85, min(1.0, style.cardOpacity))))]
+        canvas.graphics = graphics
+        canvas.needsDisplay = true
+        scheduleAnnotationExpiry(display: display, seconds: durationSeconds, invalidateOnAppSwitch: false)
+        let kind: String
+        switch card.visual {
+        case .flow: kind = "answer_flowchart"
+        case .drawing: kind = "answer_drawing"
+        case nil: kind = "answer_text"
+        }
+        VoiceTelemetry.shared.record(stage: "overlay.render", meta: ["kind": kind, "chars": "\(card.text.count)"])
+    }
+
     func highlight(display: CGDirectDisplayID, point: CGPoint, bounds: CGRect? = nil,
                    style: AnnotationStyle = .highlight, label: String,
                    shouldInvalidate: (() -> Bool)? = nil) throws {
@@ -570,7 +599,7 @@ final class DesktopOverlay: NSObject, NSTextFieldDelegate {
         let localAnchor = panel.convertPoint(fromScreen: anchor)
         let localTarget = bounds.flatMap { DesktopOverlayLayout.rect($0, in: scr.frame) }.map { panel.convertFromScreen($0) }
         let accent = settings.overlayStyle.accentHex
-        let safeLabel = String(label.prefix(80))
+        let safeLabel = String(shown(label).prefix(80))
 
         switch style {
         case .highlight:
@@ -595,7 +624,7 @@ final class DesktopOverlay: NSObject, NSTextFieldDelegate {
     }
 
     func showDragPath(display: CGDirectDisplayID, from: CGPoint, to: CGPoint, label: String) {
-        try? drawArrow(display: display, from: from, to: to, colorHex: "#22D3EE", label: label, append: false)
+        try? drawArrow(display: display, from: from, to: to, colorHex: "#22D3EE", label: shown(label), append: false)
         scheduleAnnotationExpiry(display: display, seconds: 4, invalidateOnAppSwitch: false)
     }
 
@@ -635,7 +664,7 @@ final class DesktopOverlay: NSObject, NSTextFieldDelegate {
             panel.orderFrontRegardless()
         }
         view.clicking = clicking
-        view.label = String((label ?? "").prefix(36))
+        view.label = String(shown(label ?? "").prefix(36))
         view.needsDisplay = true
         cursorExpiry?.cancel()
         cursorExpiry = Task { [weak self] in
@@ -712,6 +741,9 @@ private final class DesktopAnnotationCanvas: NSView {
             case .textCard(let text, let anchor, let bgHex, let fgHex, let opacity):
                 drawTextCard(text: text, anchor: anchor, bg: NSColor.fromHex(bgHex, alpha: opacity),
                              fg: NSColor.fromHex(fgHex))
+            case .answerCard(let card, let bgHex, let fgHex, let accentHex, let opacity):
+                card.draw(in: visible, background: NSColor.fromHex(bgHex, alpha: opacity),
+                          foreground: NSColor.fromHex(fgHex), accent: NSColor.fromHex(accentHex))
             }
         }
     }
@@ -902,6 +934,30 @@ private final class LiveCursorView: NSView {
 
 @MainActor
 struct CopilotPillSettingsView: View {
+    @State private var voices = SpeechVoice.installed()
+    @State private var preview = SpeechOutput()
+    private var hasSupertonic: Bool { voices.contains(where: \.isSupertonic) }
+
+    private func voicePicker(_ title: String, _ language: String, sample: String) -> some View {
+        HStack {
+            Picker(title, selection: Binding(
+                get: { settings.speechVoices[language] ?? "" },
+                set: { settings.speechVoices[language] = $0.isEmpty ? nil : $0 }
+            )) {
+                Text("Automatic").tag("")
+                ForEach(SpeechVoice.choices(language, from: voices)) { Text($0.label).tag($0.id) }
+            }
+            .font(.caption)
+            Button("Play") {
+                preview.stop()
+                _ = preview.speak(sample, language: language, voice: SpeechVoice.pick(
+                    language, preferred: settings.preferredVoice(language), from: voices, region: AVSpeechSynthesisVoice.currentLanguageCode()))
+            }
+            .controlSize(.mini)
+            .accessibilityLabel("Play \(title) voice")
+        }
+    }
+
     @ObservedObject var settings: CopilotSettings
     @State private var permissions = CopilotPermissionState.current()
     @State private var showTelemetry = false
@@ -942,6 +998,21 @@ struct CopilotPillSettingsView: View {
                     Text("Also double-tap Esc within 500ms for instant emergency stop.")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Speaking voice").font(.caption.bold()).foregroundStyle(.secondary)
+                    voicePicker("English", "en", sample: "Hi, I’m Anees. This is how I sound when I explain something.")
+                    voicePicker("Arabic", "ar", sample: "أهلا، أنا أنيس. ده صوتي وأنا بشرح لك حاجة.")
+                    Text(hasSupertonic
+                         ? "Supertonic runs on this Mac’s processor and speaks 31 languages. Other languages use a Mac voice."
+                         : "Replies use a Mac voice, which can sound robotic. For natural speech in 31 languages, run ./download-voice.sh in the Anees project folder, then click Refresh.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !hasSupertonic {
+                        Button("Refresh") { voices = SpeechVoice.installed() }.controlSize(.mini)
+                    }
+                }
+                .onAppear { voices = SpeechVoice.installed() }
 
                 VStack(alignment: .leading, spacing: 6) {
                     Toggle("Show on-screen response cards", isOn: $settings.showOnScreenCards)

@@ -176,7 +176,7 @@ final class ExcelUIDriver {
             try Task.checkCancellation()
             GlobalSafetyMonitor.shared.markSyntheticMouse(at: p)
             CGWarpMouseCursorPosition(p)
-            CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?
+            CGEvent.plainMouse(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?
                 .post(tap: .cghidEventTap)
             overlay.showLiveCursor(display: display, quartzPoint: p, clicking: false, label: label)
             if path.count > 1 {
@@ -191,8 +191,8 @@ final class ExcelUIDriver {
         try ensureFront()
         overlay.showLiveCursor(display: display, quartzPoint: point, clicking: true, label: label)
         for n in 1...max(1, count) {
-            guard let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
-                  let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) else {
+            guard let down = CGEvent.plainMouse(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
+                  let up = CGEvent.plainMouse(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) else {
                 throw ExcelUIError("Couldn’t create a click.")
             }
             down.setIntegerValueField(.mouseEventClickState, value: Int64(n))

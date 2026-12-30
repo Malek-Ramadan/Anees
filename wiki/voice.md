@@ -6,7 +6,7 @@ In either Mac app, open Voice and select an installed local model. Click Start c
 
 ## Record and speak on the Mac
 
-Speech defaults to English for conversation. Arabic is also available. Both use Whisper’s full 30-second encoder window with utterance-bounded token limits, entropy fallback and repetition collapse to prevent garbled or duplicated phrases, and show provisional captions only during live preview decodes on longer turns (never right before final emission). Auto detects the language and can take longer. The Mac streams microphone samples to a local worker every 25 ms. Silero detects about 0.38 seconds of quiet. Only a final transcript can start a turn. Keep questions under 29 seconds. Silent windows restart automatically. Anees pre-warms the selected local model when a session starts, disables thinking completely for instant responses, and speaks complete sentences or long opening clauses during generation. Use Interrupt and listen or Mute. Listening pauses during replies. Talking over the system voice does not interrupt it automatically.
+Speech defaults to English for conversation. Arabic is also available. Both use Whisper’s full 30-second encoder window with utterance-bounded token limits, entropy fallback and repetition collapse to prevent garbled or duplicated phrases, and show provisional captions only during live preview decodes on longer turns (never right before final emission). Auto detects the language and can take longer. The Mac streams microphone samples to a local worker every 25 ms. Silero detects about 0.38 seconds of quiet. Only a final transcript can start a turn. Keep questions under 29 seconds. Silent windows restart automatically. Anees pre-warms the selected local model when a session starts, disables thinking completely for instant responses, and speaks complete sentences or long opening clauses during generation. Use Interrupt and listen or Mute. Listening pauses during replies. Talking over the spoken reply does not interrupt it automatically.
 
 For editable text, use Dictate, Finish recording, correct the words and click Send. Dictate uses automatic language detection. A stalled final transcription resets the worker after 15 seconds.
 
@@ -55,6 +55,95 @@ Enable **Live desktop**, **Cursor and keyboard** and **Qwen desktop agent** in M
 Common English and Arabic (including Egyptian dialect) commands run locally without model latency: active-browser and active-site web search (preserving Safari or another frontmost browser unless overridden, searching inside an open site like YouTube, and matching compound phrases like “Open YouTube again and search for … inside YouTube”), site/app launches (indexing `/Applications`, `/System/Applications`, `~/Applications` and their first-level subfolders with CamelCase-split, punctuation/space-insensitive and post-AX phonetic/typo fallback matching so speech splits or mishearings like “its paint” or “its bent” resolve to installed apps such as `ItsPaint` while literal on-screen labels win first and blocked apps stay rejected; verifying an on-screen window appears and automatically unhiding, unminimizing Dock windows, triggering LaunchServices reopen, or opening `File → New` / `⌘N` for windowless document apps, plus post-open visibility follow-ups like “I can’t see it on the screen”), standard Finder folders, instant Finder file categorization (grouping regular files by type and aliases/symlinks as `Shortcuts` without creating empty folders) and filtered file moves (e.g. “Move all screenshots into Images”, normalizing macOS Unicode spaces like `U+202F`), Accessibility window controls (with compact and phonetic running-app matching), Outlook/Mail compose, direct mouse/drag/scroll/keys/typing, visible Accessibility/OCR item and ordinal result/Shorts clicks (skipping literal lookups for visual-attribute descriptions), named-field writing with leading/trailing spoken email normalization (e.g. `ramadan.a@adapt.ai`), field-to-field copy/paste, dimensioned tables, blank Excel workbooks, native Office suite commands and retry follow-ups (Excel, Word, PowerPoint, Numbers, Pages and Keynote), editor clear plans, and paint-canvas clear plans (`⌘A` + `⌫` with live ink-pixel verification, one fallback retry, and automatic drawing-tool restoration in auto-run mode so apps like `ItsPaint` do not remain on the Select tool) plus deterministic layouts for counted shape requests (e.g. “Draw 3 pyramids from the left”).
 
 Multi-step and visual tasks run the selected Qwen or Gemma model with thinking disabled over projected live frames (up to 49,152 px, or 98,304 px for visual-attribute queries and paint/canvas drawing or erasing tasks) and compact Accessibility UI lists (up to 25 steps), keeping weights, expert cache and system-prompt KV/GDN snapshots warm. Structured one-turn actions cover custom semantic `organize_folder` (e.g. grouping by project without deleting, overwriting, creating empty folders, or touching hidden files or `.app` bundles), `draw_diagram` (offline draw.io or browser), `create_spreadsheet` (styled `.xlsx` with live formulas), `clear_spreadsheet`, `office_action`, `office_query`, `system_control`, `system_query`, `tile_windows`, `open_system_setting`, and paint-app `canvas_shapes` (rendering arbitrary SVG `paths` with `M/L/H/V/Q/T/C/S/A/Z` curves and inline `<svg>` auto-scaling alongside geometric and organic primitives—pyramids, polygons, arcs, curves, petals, leaves, hearts, clouds, crescents, stars, radial repeats and rotations—in canvas-relative 0–1000 coordinates via continuous Pencil/Brush polyline strokes or Line-tool segments clamped inside the paint app’s actual window bounds, with live pixel-change verification, optional pre-clear, and word-boundary Accessibility `select_tool` switching that always activates a valid drawing tool before stroking instead of trusting stale in-memory or pre-clear tool state). Paint turns also carry compact canvas memory (bounds, blank status, active tool and drawn shapes across a 6-step history window), auto-clear before compound erase-and-draw goals, and request a new standalone picture as one `<svg>` element through a separate illustrator prompt without a screenshot (up to 1,024 tokens), on blank and used canvases alike. Action batching with truncated-JSON step/shape/path salvage, repair of object keys missing their opening quote, a question instead of an Office write that only repeats the spoken request (such as “Okay now please”), post-scroll/wait/drag and selection-only (`click`/`⌘A`) plan guards (stripping pre-bundled `done` when a mutating or delete goal has not actually edited or deleted anything yet), zero-change click and drag-corridor pixel checks, chrome-click guards, generalized multi-step A→B→A→B / A→B→C→A→B→C action cycle and wait loop guards, and downgrading `done` emitted immediately after a loop-guard block to **Sent (unverified)** prevent stalls and false **Verified** reports while recording blocked steps in telemetry. Password fields, Terminal, Passwords, Keychain, SecurityAgent authentication dialogs, OS erase/reset, Anees itself and quit shortcuts remain blocked.
+
+## How the desktop agent checks each step
+
+After each model step, Anees compares the live screen before and after it. It tells the model whether the screen changed, a small part changed or nothing changed. Scrolling and list keys may repeat while the screen keeps changing, up to 12 times in a row. A click is never repeated on the same spot straight after it worked, because that spot can now hold something else, such as the next tab’s close button. A menu or dialog that swallowed the click is the exception.
+
+When you ask to open a video, result or article and the model chooses where to click, Anees reports **Verified** only after the window title changes, and names the page that opened. Check that name, because Anees cannot tell whether it is the item you meant. If the title stays the same, the model tries again. When Accessibility gives no window title, Anees can only check that the screen changed. A video playing on the page also counts as a change.
+
+A shortcut that closes a tab, opens one or moves between pages runs once, unless you ask for several. When the model is about to repeat an action, Anees asks it once to do the rest of your request instead. If the model says it is done but never opened, typed or scrolled as you asked, Anees asks it once to finish that part.
+
+## Ask Anees to explain the screen with text, flowcharts or drawings
+
+With Live desktop and the desktop agent on, ask “Explain what you see on the screen”, “What is this page about?” or “اشرح اللي على الشاشة”. The selected Qwen or Gemma model looks at the current screen and answers in a few sentences. Anees speaks the answer and shows it on a card at the top right. It does not click or type while answering. The card fades by itself, and “Clear overlay” removes it sooner.
+
+- “Explain this with a flowchart” adds a flowchart of up to 12 steps. It shows the process being explained, not the layout of the page. Questions about how something works can get one without asking.
+- “Explain how a bicycle works with a drawing” adds a simple line drawing. If the drawing fails, the text answer stays.
+- Turning off on-screen cards hides the text card. A flowchart or drawing you ask for still appears.
+- A follow-up question can refer to the previous answer.
+
+The request to explain can come later in the sentence, as in “I speak Arabic, so عاوزك تشرح لي ازاي الموتور بيشتغل”. A question that does not mention the screen, a page or something on it gets a general answer. Anees answers an Arabic question in Arabic and allows for words that speech recognition got wrong. If the desktop agent has no action for a request and asks a question back, Anees tries a plain answer instead.
+
+A request that also asks for an action, such as “explain this and then open the first link”, goes to the desktop agent. In a paint app, “draw” means drawing on the canvas. The model can misread small text or describe something wrongly, so check details that matter.
+
+## Choose a natural speaking voice on the Mac
+
+Anees speaks replies on the Mac with Supertonic 3 when it is installed. It is a small speech model that runs on the processor, so it leaves the graphics memory to the language model. Speech is created on the Mac and nothing is sent anywhere.
+
+To install it, run `./download-voice.sh` in the Anees project folder. It downloads about 400 MB. Then start a new conversation.
+
+To change the voice, open the pill’s **Settings (⚙)** and use **Speaking voice**. There are five male and five female voices, set separately for English and Arabic. **Play** gives a sample. **Automatic** uses Supertonic M1. Without Supertonic, Anees uses the best Mac voice installed, which can sound robotic.
+
+## Which languages can Anees speak aloud?
+
+Supertonic speaks 31 languages: Arabic, Bulgarian, Croatian, Czech, Danish, Dutch, English, Estonian, Finnish, French, German, Greek, Hindi, Hungarian, Indonesian, Italian, Japanese, Korean, Latvian, Lithuanian, Polish, Portuguese, Romanian, Russian, Slovak, Slovenian, Spanish, Swedish, Turkish, Ukrainian and Vietnamese. Replies in other languages, such as Hebrew, Urdu, Persian or Chinese, use a Mac voice if one is installed.
+
+With **Speech** set to Arabic, every reply is spoken in Arabic, as described in “Get every reply in Arabic”. Otherwise Anees picks the language from the text of each reply. Numbers in Arabic replies are read with the words used in Egypt, for example “خمسة وعشرين” for 25.
+
+## Get every reply in Arabic
+
+Before **Start conversation**, set **Speech** to Arabic. Results, questions, errors, permission messages, progress, on-screen cards and approval cards then appear in Egyptian Arabic, and spoken replies use the Arabic voice. An Arabic request gets an Arabic reply with the other settings too. Names and titles from the screen keep their own script, for example “فتحت «How to brew coffee»”. Button labels, menus, settings and the diagnostic log stay in English.
+
+Fixed messages have Arabic wording built in. If the model still writes English, or a long result has no built-in wording, the selected local model translates it, which takes a moment. If that fails, Anees says in Arabic whether the step worked. An error without its own wording gets a general Arabic message, and the log keeps the original. In a normal chat, Anees asks the model to answer in Egyptian Arabic but does not translate the reply afterwards.
+
+## Common Arabic voice commands
+
+These run without waiting for the model. Words such as “تمام”, “طيب” or “عاوزك” before a command are ignored, and so are some common mishearings.
+
+- “افتح يوتيوب”, or “ارجع للصفحة الرئيسية بتاعة يوتيوب”
+- “افتح تاني فيديو”, “شغل الفيديو التالت من اليمين” or “افتح الفيديو اللي في النص”
+- “اقفل التاب”, “افتح تاب جديد”, “ارجع تاني” or “حدث الصفحة”
+- “انزل تحت”, “اطلع فوق”, “نزل لآخر الصفحة” or “حرك الماوس شوية لليمين”
+- “ده مش الفيديو التاني” after a wrong pick. Ads count as items on the page.
+
+With **Speech** set to Arabic, hands-free recognition is primed with short commands like these, including “افتح إكسل” and “اطلع فوق”, so it hears them more reliably. Names and unusual words can still be misheard.
+
+“افتح” with nothing after it gets a question instead of a guess. A question such as “عرفت إزاي؟” gets an answer and no click.
+
+## How much memory does the speaking voice use?
+
+The voice runs in a helper program called AneesSpeak, which uses roughly 520 MB while it is working. It starts when a reply is on its way and quits after a minute without speech, which returns all of that memory. If the helper fails or takes longer than 20 seconds, a Mac voice reads the sentence instead.
+
+The helper opens no network connection. It uses ONNX Runtime 1.28.3 because newer Mac builds, such as 1.32, send usage data to Microsoft. Supertonic’s OpenRAIL-M license allows commercial use but forbids some harmful uses. The full text is in `models/supertonic-3/LICENSE`.
+
+## Correct a wrong video or search result by voice
+
+“Open the second video” counts tiles on a page of thumbnails from left to right, then row by row. A promoted tile counts unless its link is labelled as sponsored. Anees then names the page that opened. If the window title stays the same, it reports **Sent (unverified)**.
+
+If the wrong item opened, say so in your next request, with **Auto-run steps** on and a browser in front.
+
+- “This is not the second video” goes back and opens the next item. If the page has nothing to go back to because it opened in its own tab, Anees closes that tab.
+- “This is the first video, so close the current tab and open the second video” closes one tab, then counts from the item you named.
+
+For other corrections, such as “you missed the last part”, the model gets your previous request and its result, and compares them with the screen.
+
+## Skip an ad by voice
+
+Say “Skip the ad”, “Click on Skip” or “تخطي الإعلان” while a browser is in front. Anees looks for a button named Skip for about eight seconds, because it often appears late. It clicks only that button. If there is none, it says so and clicks nothing. Words after the request are ignored, since the microphone can hear the ad. Headphones avoid this.
+
+## Close tabs, reach the page top and nudge the pointer by voice
+
+These requests run on the Mac without the model.
+
+- “Close the current tab” presses Command+W in the front app. Anees also accepts the mishearing “close the current tape” while a browser is in front. If you name a browser that is not in front, the model handles the request instead.
+- “Scroll up till the beginning of the page” and “scroll to the bottom” jump to that end of the page.
+- “Open the first video on the right” picks from the outermost column on that side.
+- “Go to the home of YouTube” opens the site’s home page. This also works for Google, Gmail, GitHub, LinkedIn and Reddit.
+- “Go back” reports **Sent (unverified)** if nothing on the screen changed, because the page may have opened in its own tab.
+- “Move the mouse a little to the right” moves the pointer from its current position. “A little” is 6% of the screen width or height, no amount is 12% and “a lot” is 25%.
+
+If “close” is followed by a name that matches no app, the model reads the request in case it was misheard. If the app is installed but not running, Anees says so.
 
 ## Draw anything in a paint app
 
@@ -172,13 +261,17 @@ Voice conversations stay in memory and are cleared at session end. The app ends 
 
 ## Measure Voice and Co-Pilot latency
 
-Anees instruments every stage of the Voice and Co-Pilot pipeline with monotonic millisecond timings, including the exact spoken or typed command (`turn.start`), per-step action/thought/result timelines with total step duration (`step.summary`), microphone startup and VAD endpointing (`audio.*`), ScreenCaptureKit capture and adaptive FPS switches (`stream.*`), Accessibility UI extraction and Metal frame projection (`evidence.ax`, `evidence.pixel_resize`, `evidence.vision_project`, `native.vision_project`), fast-path routing (`fast_path.parse`, `ax_resolve`, `route.dispatch`), native model warm-up, TTFT and tokens/sec (`native.model_warm`, `native.ttft`, `native.inference`, `model.ttft`, `model.generate`), safety checks and human review waits (`safety.check`, `review.wait`), action execution (`action.execute`), overlay rendering (`overlay.render`), TTS playback (`tts.*`), and end-to-end turn breakdowns (`turn.summary`).
+Anees instruments every stage of the Voice and Co-Pilot pipeline with monotonic millisecond timings, including the exact spoken or typed command (`turn.start`), per-step action/thought/result timelines with total step duration (`step.summary`), how much of the screen each step changed (`step.change`), microphone startup and VAD endpointing (`audio.*`), ScreenCaptureKit capture and adaptive FPS switches (`stream.*`), Accessibility UI extraction and Metal frame projection (`evidence.ax`, `evidence.pixel_resize`, `evidence.vision_project`, `native.vision_project`), fast-path routing (`fast_path.parse`, `ax_resolve`, `route.dispatch`), native model warm-up, TTFT and tokens/sec (`native.model_warm`, `native.ttft`, `native.inference`, `model.ttft`, `model.generate`), safety checks and human review waits (`safety.check`, `review.wait`), action execution (`action.execute`), overlay rendering (`overlay.render`), TTS playback (`tts.*`), and end-to-end turn breakdowns (`turn.summary`).
 
-On Mac, click the gauge icon in the Voice header or **Pipeline Timing & Debug Log** inside the floating pill Settings popover to view the last 40 commands, their ordered steps and per-step durations, live per-stage `p50`/`p95`/`last` latencies, copy a formatted diagnostic report, or toggle rotating owner-only JSONL logging at `~/Library/Logs/Anees/voice-pipeline.jsonl` (5 MiB max, `0600` permissions). After a crash or restart, the inspector reloads recent commands and events from that file, and marks a command that never finished as **Interrupted**. A command you replace with a new one is marked the same way. A failed action is listed as a step with its error, and an action cut short by a pause, stop or new command is listed as a cancelled step. Latency statistics cover only the current run. Events are also streamed to Apple Unified Logging under subsystem `local.anees.voice`. No raw screenshots, desktop frames or microphone PCM audio are ever written to logs.
+On Mac, click the gauge icon in the Voice header or **Pipeline Timing & Debug Log** inside the floating pill Settings popover to view the last 40 commands, their ordered steps and per-step durations, live per-stage `p50`/`p95`/`last` latencies, copy a formatted diagnostic report, or toggle rotating owner-only JSONL logging at `~/Library/Logs/Anees/voice-pipeline.jsonl` (5 MiB max, `0600` permissions). After a crash or restart, the inspector reloads recent commands and events from that file, and marks a command that never finished as **Interrupted**. A command you replace with a new one is marked the same way. A failed action is listed as a step with its error, and an action cut short by a pause, stop or new command is listed as a cancelled step. Latency statistics cover only the current run. Events are also streamed to Apple Unified Logging under subsystem `local.anees.voice`. No raw screenshots, desktop frames or microphone PCM audio are ever written to logs. For an answer about the screen, the log keeps your question, the timing and the answer’s word count, without the answer text.
 
 ## Voice speech worker test
 
 Run `python3 native/voice/test-stream-speech.py` after building the Mac app and installing speech assets. Specify an alternate executable path as an argument if testing a staged build. The test uses silence, cancellation and a public JFK sample. It needs FFmpeg and does not access the microphone.
+
+## Test the speaking voice helper
+
+Run `python3 native/voice/test-speak.py` after `./download-voice.sh` and a Mac build. Pass an app path to test another build. It creates speech in six languages without playing it, sends invalid requests, and checks that the helper keeps working, stays under 900 MB and opens no network connection.
 
 ## Test the Mac speech transport
 

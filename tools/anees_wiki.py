@@ -17,7 +17,7 @@ CHAPTERS = ("overview", "guide", "engine", "memory", "inputs", "voice", "develop
 # Each first-party file has one primary review chapter. The generated index lists
 # the actual assignments, including newly created files.
 OWNERS = (
-    ("voice", r"(?:voice|voice-service|native/voice|AneesVoice\.xcodeproj)/"),
+    ("voice", r"(?:voice|voice-service|native/voice|AneesVoice\.xcodeproj)/|native/(speak|build-voice)\.|download-voice\."),
     ("maintenance", r"(native/.*wiki|tools/.*wiki)"),
     ("engine", r"native/test-memory\.py$"),
     ("overview", r"native/mac\.mm$"),

@@ -102,6 +102,31 @@ enum DesktopChange {
         return zip(a, b).filter { abs(Int($0) - Int($1)) > 20 }.count < 70
     }
 
+    enum Extent: Equatable { case none, small, large }
+
+    /// How much of the screen differs after a step. The pointer itself and a menu-bar clock stay
+    /// below the threshold. A video that is playing counts as a change.
+    static func extent(_ old: DesktopFrame, _ new: DesktopFrame) -> Extent {
+        guard old.display == new.display, old.image.width == new.image.width,
+              old.image.height == new.image.height else { return .large }
+        if old.stamp == new.stamp { return .none }
+        let w = 160, h = 100
+        func sample(_ image: CGImage) -> [UInt8]? {
+            var bytes = [UInt8](repeating: 0, count: w * h)
+            let ok = bytes.withUnsafeMutableBytes { buffer -> Bool in
+                guard let context = CGContext(data: buffer.baseAddress, width: w, height: h, bitsPerComponent: 8,
+                                              bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(),
+                                              bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+                context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+                return true
+            }
+            return ok ? bytes : nil
+        }
+        guard let a = sample(old.image), let b = sample(new.image) else { return .large }
+        let changed = zip(a, b).filter { abs(Int($0) - Int($1)) > 14 }.count
+        return changed < 24 ? .none : changed < 640 ? .small : .large
+    }
+
     /// Checks whether a drag stroke between normalized 0–1000 points produced almost no
     /// visible pixel change inside its padded bounding box (e.g. an eraser drag missing
     /// a drawn shape or a drag performed with an inactive tool).
@@ -354,6 +379,7 @@ private struct InputReviewView: View {
     let app: String
     let request: String
     let safetyWarning: String?
+    let arabic: Bool
     let choose: (Bool) -> Void
 
     var body: some View {
@@ -387,9 +413,9 @@ private struct InputReviewView: View {
             }
             Text(title).font(.body.bold()).lineLimit(5)
             HStack {
-                Button("Cancel") { choose(false) }
+                Button(arabic ? "إلغاء" : "Cancel") { choose(false) }
                 Spacer()
-                Button("Approve once") { choose(true) }.buttonStyle(.borderedProminent)
+                Button(arabic ? "موافق مرة واحدة" : "Approve once") { choose(true) }.buttonStyle(.borderedProminent)
             }
         }.padding(16).frame(width: 408).background(.regularMaterial)
     }
@@ -401,6 +427,8 @@ final class DesktopReview {
     private var panel: NSPanel?
     private var expiry: Task<Void, Never>?
     private var callback: ((Bool) -> Void)?
+    /// Whether the person reads Arabic. Set by the session.
+    var inArabic: () -> Bool = { false }
 
     func present(_ action: DesktopInput, target: DesktopTarget, frame: DesktopFrame,
                  request: String, completion: @escaping (Bool) -> Void) {
@@ -426,6 +454,9 @@ final class DesktopReview {
                       image: CGImage?, point: CGPoint?, safetyWarning: String? = nil,
                       completion: @escaping (Bool) -> Void) {
         cancel()
+        let arabic = inArabic()
+        // A request in the person's own words stays as it is.
+        func shown(_ text: String) -> String { arabic && !ArabicReply.isArabic(text) ? ArabicReply.known(text) ?? text : text }
         let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
         panel.level = .floating
@@ -435,8 +466,9 @@ final class DesktopReview {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isReleasedWhenClosed = false
         panel.hasShadow = true
-        let view = NSHostingView(rootView: InputReviewView(image: image, point: point, title: title, app: app,
-                                                           request: request, safetyWarning: safetyWarning) { [weak self] choice in self?.finish(choice) })
+        let view = NSHostingView(rootView: InputReviewView(image: image, point: point, title: shown(title), app: shown(app),
+                                                           request: shown(request), safetyWarning: safetyWarning.map { arabic ? ArabicReply.known($0) ?? "الخطوة دي محتاجة موافقتك." : $0 },
+                                                           arabic: arabic) { [weak self] choice in self?.finish(choice) })
         panel.contentView = view
         panel.setContentSize(view.fittingSize)
         guard let bounds = NSScreen.screens.first(where: {
