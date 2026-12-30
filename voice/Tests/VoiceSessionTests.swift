@@ -1418,6 +1418,7 @@ extension VoiceSessionTests {
         XCTAssertTrue(telemetry.diagnosticReport().contains("evidence.ocr"))
 
         // 2. End-to-end VoiceSession run emits correlated fast-path & turn.summary events
+        XCTAssertNotEqual(VoiceTelemetry.shared.logFileURL, VoiceTelemetry.defaultLogFileURL)
         VoiceTelemetry.shared.clear()
         let image = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
             NSColor.white.setFill(); rect.fill(); return true

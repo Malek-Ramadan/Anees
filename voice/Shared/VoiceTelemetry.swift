@@ -263,10 +263,13 @@ public final class VoiceTelemetry: ObservableObject {
     private var restoredPrevious = false
 
     public init(logFileURL: URL? = nil, fileLoggingEnabled: Bool? = nil) {
-        let url = logFileURL ?? Self.defaultLogFileURL
+        let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        // Tests clear the shared log, which must never be the one from real sessions.
+        let url = logFileURL ?? (isTesting
+            ? FileManager.default.temporaryDirectory.appendingPathComponent("anees-test-voice-pipeline.jsonl")
+            : Self.defaultLogFileURL)
         self.logFileURL = url
         self.writer = TelemetryFileWriter(fileURL: url)
-        let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
         self.fileLoggingEnabled = fileLoggingEnabled ?? !isTesting
     }
 
