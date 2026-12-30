@@ -3582,7 +3582,7 @@ extension VoiceSessionTests {
         XCTAssertEqual(misheard.subject, "a ship")
         XCTAssertTrue(misheard.summary.contains("I heard “shape”"))
         XCTAssertEqual(parse("Draw a shape.")?.subject, "a shape") // typed text is taken literally
-        XCTAssertFalse(misheard.prompt.lowercased().contains("flower"))
+        XCTAssertFalse(misheard.prompt().lowercased().contains("flower"))
 
         // Positions relative to earlier drawings, but scenes stay whole.
         let beside = try XCTUnwrap(parse("Please draw a flower beside it.", drawn: ["a butterfly"]))
@@ -3599,6 +3599,44 @@ extension VoiceSessionTests {
         XCTAssertNil(parse("Draw a door on the house", drawn: ["a house"]))
     }
 
+    /// Gemma once drew "a butterfly and don't forget the head and the tail" as a heart, a circle and a V.
+    func testPaintRemindersAndGemmaPrompt() throws {
+        func parse(_ goal: String) -> PaintDrawingRequest? { PaintDrawingRequest.parse(goal, fromSpeech: true) }
+        for goal in ["Okay, now draw a butterfly and don't forget the head and the tail.",
+                     "Draw a butterfly. Don’t forget the head and the tail.",
+                     "Draw a butterfly, make sure it has the head and the tail"] {
+            let request = try XCTUnwrap(parse(goal), goal)
+            XCTAssertEqual(request.subject, "a butterfly", goal)
+            XCTAssertEqual(request.details, "the head and the tail", goal)
+            for model in ["gemma.q4", "qwen.q4"] {
+                XCTAssertTrue(request.prompt(for: model).contains("It must show: the head and the tail."), model)
+            }
+        }
+        for goal in ["ارسم فراشة وما تنساش الراس والديل", "ارسم فراشة ومتنساش الراس والديل", "ارسم فراشة ولا تنسى الراس والديل"] {
+            XCTAssertEqual(parse(goal)?.subject, "فراشة", goal)
+            XCTAssertEqual(parse(goal)?.details, "الراس والديل", goal)
+        }
+        XCTAssertEqual(parse("ارسم مضرب تنس كبير")?.subject, "مضرب تنس كبير")
+        let left = try XCTUnwrap(parse("Draw a cat on the left and don't forget the tail"))
+        XCTAssertEqual(left.placement, .region(horizontal: -1, vertical: nil))
+        XCTAssertEqual(left.subject, "a cat")
+        // "On the left of this" once left "a boy on the" as the subject.
+        for drawn in [[], ["a girl"]] {
+            let boy = try XCTUnwrap(PaintDrawingRequest.parse("Okay, draw a boy on the left of this.", drawn: drawn))
+            XCTAssertEqual(boy.subject, "a boy")
+            XCTAssertEqual(boy.placement, drawn.isEmpty ? .region(horizontal: -1, vertical: nil) : .relative(.left, to: "a girl"))
+        }
+        XCTAssertNil(parse("Draw a ship and don't forget to save it"))
+        XCTAssertNil(try XCTUnwrap(parse("Draw a ship")).details)
+
+        let butterfly = try XCTUnwrap(parse("Draw a butterfly"))
+        XCTAssertTrue(butterfly.prompt(for: "gemma.q4").contains("upper wings"))
+        XCTAssertFalse(butterfly.prompt(for: "gemma.q4").contains("simple black outline"))
+        XCTAssertTrue(butterfly.prompt(for: "qwen.q4").contains("simple black outline"))
+        XCTAssertFalse(butterfly.prompt(for: "qwen.q4").contains("upper wings"))
+        XCTAssertFalse(try XCTUnwrap(parse("Draw a cat under a big tree")).prompt(for: "gemma.q4").contains("trunk"))
+    }
+
     /// Requests from a real Arabic session that drew a compass instead of a boy and then crashed.
     func testArabicPaintRequests() throws {
         func parse(_ goal: String) -> PaintDrawingRequest? { PaintDrawingRequest.parse(goal, fromSpeech: true) }
@@ -3609,8 +3647,8 @@ extension VoiceSessionTests {
             XCTAssertEqual(request.subject, "ولد", goal)
             XCTAssertEqual(request.placement, right, goal)
         }
-        XCTAssertTrue(try XCTUnwrap(parse("ارسم ولد")).prompt.contains("front view"))
-        XCTAssertFalse(try XCTUnwrap(parse("Draw a boy on a red bike")).prompt.contains("front view"))
+        XCTAssertTrue(try XCTUnwrap(parse("ارسم ولد")).prompt().contains("front view"))
+        XCTAssertFalse(try XCTUnwrap(parse("Draw a boy on a red bike")).prompt().contains("front view"))
         XCTAssertEqual(parse("ارسم بيت في أعلى يمين الشاشة")?.placement, .region(horizontal: 1, vertical: -1))
         XCTAssertEqual(parse("ارسم قطة تحت على الشمال")?.placement, .region(horizontal: -1, vertical: 1))
         XCTAssertEqual(parse("إرسيم ولد.")?.subject, "ولد")

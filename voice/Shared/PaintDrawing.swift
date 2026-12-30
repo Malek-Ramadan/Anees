@@ -44,6 +44,8 @@ struct PaintDrawingRequest: Equatable {
     let small: Bool
     /// The transcribed word, when speech recognition heard a similar-sounding one.
     let heardAs: String?
+    /// Parts the person asked for by name, as in "and don't forget the head and the tail".
+    var details: String? = nil
 
     /// Returns nil for anything other than one new standalone picture: edits to an existing
     /// drawing, tool changes and requests with a further step stay with the agent loop.
@@ -54,6 +56,18 @@ struct PaintDrawingRequest: Equatable {
         let verb = #"(?i)(?:\b(?:draw|drawing|sketch|illustrate)\b(?:\s+me\b)?|^(?:(?:please|okay|ok|now|so|and|can you|could you)[,\s]+)*paint\b(?:\s+me\b)?|"# + PaintWords.draw + #")\s+"#
         guard let found = text.range(of: verb, options: .regularExpression) else { return nil }
         text = String(text[found.upperBound...])
+
+        let furtherSteps = #"(?i)\b(?:then|save|export|click|select|erase|delete|remove|undo|tool|pencil|brush|eraser)\b|(?<!\p{L})(?:ثم|احفظ|امسح|احذف)(?!\p{L})"#
+        // "Don't forget the head" names parts of this picture. It is not part of the subject.
+        var details: String?
+        let reminder = #"(?i)[,،.!;\s]+(?:(?:and|but|also|please)[,\s]+)*(?:(?:don['’]?t|do\s+not|never)\s+forget|make\s+sure\s+(?:that\s+)?(?:it\s+has|you\s+(?:draw|add|include)|to\s+(?:draw|add|include)))(?:\s+(?:to\s+(?:draw|add|include)|about))?\s+|[,،.!\s]+[وف]?(?:لا\s+ت|ما\s*ت|مت)نس(?:اش|[ىي]ش?)\s+"#
+        if let found = text.range(of: reminder, options: .regularExpression) {
+            let named = String(text[found.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: " \t,،;.!?؟"))
+            // "Don't forget to save it" is a further step.
+            guard !matches(named, #"(?i)^to\b|[.!?؟]"#), !matches(named, furtherSteps) else { return nil }
+            if named.contains(where: \.isLetter) { details = String(named.prefix(120)) }
+            text = String(text[..<found.lowerBound])
+        }
 
         // Only the drawing sentence matters. A second instruction belongs to the agent loop.
         let sentences = text.components(separatedBy: CharacterSet(charactersIn: ".!?؟"))
@@ -66,7 +80,6 @@ struct PaintDrawingRequest: Equatable {
         let fillers = #"(?i)[,،\s]+(?:please|now|again|too|as well|also|for me|thanks|thank you|(?:in|on|using|with)\s+(?:the\s+|this\s+)?(?:its\s*paint|paint|canvas|screen|page)|من فضلك|لو سمحت|كمان|دلوقتي|بس|(?:مر[ةه]\s+)?(?:تاني[ةه]?|[أا]خرى)|من\s+(?:ال)?[أا]ول(?:\s+و\s*جديد)?|من\s+جديد|(?:على|في)\s+(?:الشاش[ةه]|اللوح[ةه]|الصفح[ةه]))$"#
         strip(fillers, from: &text)
 
-        let furtherSteps = #"(?i)\b(?:then|save|export|click|select|erase|delete|remove|undo|tool|pencil|brush|eraser)\b|(?<!\p{L})(?:ثم|احفظ|امسح|احذف)(?!\p{L})"#
         let refersToExisting = #"(?i)^(?:it|that|this|them|these|those|on|in|inside|over|around|under|from|to|with|a line|lines?|an edge|another one|the same|the rest|the missing|again)\b"#
         guard !matches(text, furtherSteps), !matches(text, refersToExisting) else { return nil }
 
@@ -100,12 +113,12 @@ struct PaintDrawingRequest: Equatable {
         let subject = String(text.trimmingCharacters(in: CharacterSet(charactersIn: " \t,،;:\"“”")).prefix(160))
         guard subject.contains(where: \.isLetter) else { return nil }
         return PaintDrawingRequest(subject: subject, placement: placement,
-                                   small: matches(subject, #"(?i)\b(?:small|tiny|little|mini)\b|صغير"#), heardAs: heardAs)
+                                   small: matches(subject, #"(?i)\b(?:small|tiny|little|mini)\b|صغير"#), heardAs: heardAs, details: details)
     }
 
     /// The model sees only the subject, never the position or earlier drawings, and no example
     /// picture: a small quant copies an example whenever the request is unclear.
-    var prompt: String {
+    func prompt(for model: String = "") -> String {
         // Only for animals: a fixed hint leaks into other subjects (a dog once grew wheels).
         let animal = matches(subject, #"(?i)\b(?:dog|puppy|cat|kitten|horse|pony|donkey|cow|bull|sheep|goat|lion|tiger|elephant|camel|deer|wolf|fox|bear|pig|zebra|giraffe)s?\b|كلب|قطة|قطه|حصان|حمار|بقرة|خروف|أسد|اسد|نمر|فيل|جمل"#)
         // Only for a person alone, so "a boy on a bike" keeps its own pose.
@@ -113,11 +126,50 @@ struct PaintDrawingRequest: Equatable {
             && matches(subject, #"(?i)\b(?:boy|girl|man|woman|child|kid|person)$|(?<!\p{L})(?:ولد|بنت|طفل[ةه]?|راجل|رجل|شخص|صبي|فتا[ةه])(?!\p{L})"#)
         let hint = animal ? " Side view: an ellipse for the body, a circle for the head overlapping one end of it, ears, an eye, four straight legs under the body and a tail at the other end."
             : person ? " Standing, front view: a round head with hair, two eyes and a smile, a neck, a clothed body, two arms, two legs and shoes." : ""
+        let named = details.map { " It must show: \($0)." } ?? ""
+        if model.hasPrefix("gemma") { return gemmaPrompt(hint: hint, named: named) }
         return """
         Draw this as a simple black outline picture: \(subject)
-        Use viewBox="0 0 200 200" and 5-14 elements from path, circle, ellipse, rect, line, polygon. Show exactly this subject in its most typical view with correct proportions, and make the parts touch where they should.\(hint)
-        Write geometry attributes only, such as d, cx, cy, r, rx, ry, x, y, width, height or points. No fill, stroke, style, id, text or transform. Integer coordinates.
+        Use viewBox="0 0 200 200" and 5-14 elements from path, circle, ellipse, rect, line, polygon. Show exactly this subject in its most typical view with correct proportions, and make the parts touch where they should.\(hint)\(named)
+        \(Self.geometryOnly)
         """
+    }
+
+    private static let geometryOnly = "Write geometry attributes only, such as d, cx, cy, r, rx, ry, x, y, width, height or points. No fill, stroke, style, id, text or transform. Integer coordinates."
+
+    /// Gemma 4 E4B takes "simple outline" literally and closes the picture after one shape: a car
+    /// was a trapezoid and a butterfly a heart. Naming each part in a comment keeps it going, and
+    /// plain shapes suit it better than freehand curves.
+    private func gemmaPrompt(hint: String, named: String) -> String {
+        """
+        Draw this as a black outline picture: \(subject)
+        Use viewBox="0 0 200 200" and fill most of it. Use 7-12 separate elements, one for each visible part, in its most typical view with correct proportions. Before each element, name the part in a comment, like <!-- part -->. Start with the largest part, then the parts that make the subject recognizable, then a few small details. Use circle or ellipse for round parts and rect or polygon for straight parts. Use path only for a simple curve. Each part must touch the part it belongs to.\(hint.isEmpty ? gemmaLayout : hint)\(named)
+        \(Self.geometryOnly)
+        """
+    }
+
+    /// Where the parts of a common subject go. Only for the subject alone, so that "a bird in a
+    /// tree" keeps its own composition.
+    private var gemmaLayout: String {
+        let alone = subject.lowercased().components(separatedBy: " with ").first ?? subject
+        guard alone.split(whereSeparator: \.isWhitespace).count <= 4 else { return "" }
+        let layouts: [(String, String)] = [
+            (#"\b(?:butterfly|moth)$|(?<!\p{L})فراش[ةه](?!\p{L})"#,
+             "Seen from above, mirrored around x=100: a slim upright ellipse for the body at the center, a round head on top of it, two antennae from the head, two large ellipses for the upper wings and two smaller ones for the lower wings, each touching the body."),
+            (#"\b(?:flower|rose|daisy|sunflower)$|(?<!\p{L})(?:ورد[ةه]|زهر[ةه])(?!\p{L})"#,
+             "A small circle for the center, six round petals of the same size evenly around it and touching it, a long straight stem below the petals and a leaf on each side of the stem."),
+            (#"\b(?:car|taxi)$|(?<!\p{L})(?:سيار[ةه]|عربي[ةه])(?!\p{L})"#,
+             "Side view: a long low rect for the body, a polygon for the cabin on the middle of the body, narrower at its top, two windows inside the cabin, two equal wheels at the bottom edge of the body, a door line and a small headlight."),
+            (#"\b(?:ship|boat|sailboat)$|(?<!\p{L})(?:سفين[ةه]|مركب|قارب)(?!\p{L})"#,
+             "Side view: a wide hull as a polygon that is wider at the top than at the bottom, a tall straight mast standing on the hull, a large triangular sail on each side of the mast, a small flag on top, two round portholes in the hull and a water line under it."),
+            (#"\btree$|(?<!\p{L})شجر[ةه](?!\p{L})"#,
+             "A straight trunk at the bottom center, one large circle for the crown on top of it, a smaller overlapping circle on each side of the crown, two short branches and a ground line."),
+            (#"\bfish$|(?<!\p{L})سمك[ةه](?!\p{L})"#,
+             "Side view: one large ellipse for the body, a triangle for the tail fin touching one end of it, a small eye near the other end, a mouth, a fin on top, a fin below and a curved gill line."),
+            (#"\bbird$|(?<!\p{L})(?:عصفور[ةه]?|طائر|طير)(?!\p{L})"#,
+             "Side view facing right: an ellipse for the body, a smaller round head overlapping its upper right, a pointed triangle beak on the head, an eye, a wing ellipse inside the body, a tail polygon touching the left end of the body and two thin legs.")
+        ]
+        return layouts.first { matches(alone, $0.0) }.map { " " + $0.1 } ?? ""
     }
 
     var summary: String {
@@ -133,7 +185,7 @@ struct PaintDrawingRequest: Equatable {
 
     private static func region(in text: String) -> (horizontal: Int?, vertical: Int?, rest: String)? {
         let place = #"(?:top|bottom|upper|lower|left|right|middle|center|centre)"#
-        let pattern = #"(?i)[,\s]+(?:on|in|at|to|near|from)\s+(?:the\s+)?((?:"# + place + #")(?:[\s-]+(?:"# + place + #"))?)(?:\s+(?:hand\s+)?(?:corner|side|part|half|area|edge))?(?:\s+of\s+(?:the\s+)?(?:screen|canvas|page|window|drawing))?$"#
+        let pattern = #"(?i)[,\s]+(?:on|in|at|to|near|from)\s+(?:the\s+)?((?:"# + place + #")(?:[\s-]+(?:"# + place + #"))?)(?:\s+(?:hand\s+)?(?:corner|side|part|half|area|edge))?(?:\s+of\s+(?:(?:the\s+)?(?:screen|canvas|page|window|drawing)|this|that|it))?$"#
         guard let hit = capture(pattern, in: text) ?? capture(#"[،,\s]+"# + arabicPlace + "$", in: text) else { return nil }
         let axes = axes(hit.group.lowercased())
         return (axes.horizontal, axes.vertical, hit.rest)
@@ -166,7 +218,7 @@ struct PaintDrawingRequest: Equatable {
     private static func relation(in text: String, drawn: [String]) -> (side: Side, target: String, rest: String)? {
         guard let last = drawn.last else { return nil }
         let words: [(String, Side)] = [
-            (#"to\s+the\s+left\s+of|left\s+of"#, .left), (#"to\s+the\s+right\s+of|right\s+of"#, .right),
+            (#"(?:(?:to|on|at)\s+)?(?:the\s+)?left\s+(?:side\s+)?of"#, .left), (#"(?:(?:to|on|at)\s+)?(?:the\s+)?right\s+(?:side\s+)?of"#, .right),
             (#"beside|besides|next\s+to|near|by|close\s+to"#, .beside),
             (#"above|over|on\s+top\s+of"#, .above), (#"under|below|beneath|underneath"#, .below),
             (#"جنب|بجانب|جمب"#, .beside), (#"فوق"#, .above), (#"تحت"#, .below)

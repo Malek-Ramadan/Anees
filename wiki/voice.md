@@ -58,13 +58,15 @@ Multi-step and visual tasks run the selected Qwen or Gemma model with thinking d
 
 ## Draw anything in a paint app
 
-Open a paint app such as ItsPaint, then say or type what you want: “Draw a ship”, “Draw a cat on the left”, “Draw a house with a tree and a sun” or “ارسم ولد على اليمين”. Anees asks the selected Qwen4 or Gemma model for one small outline picture of that subject. It then scales the picture without distortion and draws it with the Pencil in free space on the canvas. One picture usually takes about 7 to 20 seconds.
+Open a paint app such as ItsPaint, then say or type what you want: “Draw a ship”, “Draw a cat on the left”, “Draw a house with a tree and a sun” or “ارسم ولد على اليمين”. Anees asks the selected Qwen4 or Gemma model for one small outline picture of that subject. It then scales the picture without distortion and draws it with the Pencil in free space on the canvas. One picture usually takes about 7 to 20 seconds with Qwen4 and less with Gemma.
+
+Name parts that matter with “and don’t forget the head and the tail”, “make sure it has a flag” or “وما تنساش الديل”. Anees passes them to the model as required parts of the same picture. Gemma gets its own drawing instructions, which ask for separate named parts and describe the layout of common subjects such as a butterfly, car, ship, flower, tree, fish or bird.
 
 Add a place at the end of the request, such as “on the top”, “in the bottom right corner” or “in the middle”. “Beside it” or “to the left of the car” refers to pictures Anees drew earlier on this canvas. “Small” makes the picture smaller. If the requested spot is full, Anees overlaps as little as possible. Counted basic shapes such as “Draw 3 circles” use a fixed layout without the model.
 
 Arabic requests accept Egyptian phrasing and places before or after the subject, such as “ارسم بيت في أعلى يمين الشاشة” or “ارسم على الشمال شجرة”. “امسح الشاشة” clears the canvas, and “امسح الشاشة وارسم ولد من جديد” clears it before drawing when Auto-run steps is on. Anees also recognizes some common mishearings of these words.
 
-Pictures are simple outlines in the current color, and an unusual subject may look rough. Undo in the paint app removes strokes. Speech recognition can write “ship” as “shape”, so a spoken “Draw a shape” draws a ship and the reply says so. Typed text is taken literally. Requests that change an existing drawing, choose a tool or contain a further step use the step-by-step desktop agent instead.
+Pictures are simple outlines in the current color, and an unusual subject may look rough. Gemma is quicker, while Qwen4 usually gives better proportions, for example for a bicycle or an airplane. Undo in the paint app removes strokes. Speech recognition can write “ship” as “shape”, so a spoken “Draw a shape” draws a ship and the reply says so. Typed text is taken literally. Requests that change an existing drawing, choose a tool or contain a further step use the step-by-step desktop agent instead.
 
 ## Recover when a menu or dialog is in the way
 

@@ -1717,7 +1717,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                             } else {
                                 resolvedOfficeSnap = nil
                             }
-                            let prompt = picture?.prompt ?? AgentPromptBuilder.prompt(goal: effectiveGoal, frontApp: frontApp,
+                            let prompt = picture?.prompt(for: self.selection) ?? AgentPromptBuilder.prompt(goal: effectiveGoal, frontApp: frontApp,
                                                                    visibleApp: visibleApp, openApps: openApps,
                                                                    recentContext: self.recentAgentContext,
                                                                    customInstructions: settings.promptContextBlock,
