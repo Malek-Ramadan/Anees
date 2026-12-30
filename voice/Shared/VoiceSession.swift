@@ -699,6 +699,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
         }
         if phase == .paused || phase == .executing || phase == .proposing || phase == .readingScreen {
             // Seamlessly interrupt/redirect into push-to-talk speech
+            finishTurnTelemetry(outcome: "Interrupted")
             epoch &+= 1
             desktopTask?.cancel()
             desktopTask = nil
@@ -745,6 +746,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
         } else if phase == .paused || phase == .executing || phase == .proposing || phase == .readingScreen || phase == .speaking {
             // Seamless mid-task voice/text switching & redirection
             VoiceTelemetry.shared.record(stage: "hitl.redirect", meta: ["from_phase": "\(phase)"])
+            finishTurnTelemetry(outcome: "Interrupted")
             epoch &+= 1
             desktopTask?.cancel()
             desktopTask = nil
@@ -835,11 +837,12 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
     private func finishTurnTelemetry(outcome: String) {
         guard let metrics = activeTurn else { return }
         let total = metrics.totalElapsedMs
+        VoiceTelemetry.shared.closeOpenStep(turnId: metrics.turnId, outcome: outcome)
         VoiceTelemetry.shared.finishCommand(turnId: metrics.turnId, route: metrics.route, outcome: outcome, totalMs: total)
         VoiceTelemetry.shared.record(
             stage: "turn.summary",
             durationMs: total,
-            status: outcome.lowercased().contains("fail") ? "error" : (outcome.lowercased().contains("cancel") ? "cancelled" : "ok"),
+            status: outcome.lowercased().contains("fail") ? "error" : (outcome == "Interrupted" || outcome.lowercased().contains("cancel") ? "cancelled" : "ok"),
             turnId: metrics.turnId,
             step: nil,
             meta: metrics.summaryMeta(outcome: outcome)
@@ -855,6 +858,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
         let turn = epoch
         let maxSteps = 25
         let metrics = VoiceTurnMetrics(source: source)
+        finishTurnTelemetry(outcome: "Interrupted")
         activeTurn = metrics
         VoiceTelemetry.shared.activeTurnId = metrics.turnId
         VoiceTelemetry.shared.activeStep = nil
@@ -1273,7 +1277,27 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                         }
                         self.phase = .executing
                         let execStart = ContinuousClock.now
-                        let result = try await executor(instant.action, displayID, self.overlay)
+                        VoiceTelemetry.shared.beginStep(turnId: metrics.turnId, step: stepIndex,
+                                                        action: instant.action.title, thought: instant.thought)
+                        let result: String
+                        do {
+                            result = try await executor(instant.action, displayID, self.overlay)
+                        } catch where !(error is CancellationError) {
+                            // An interrupted command has already logged this step.
+                            guard self.epoch == turn else { throw CancellationError() }
+                            let execDur = execStart.duration(to: .now)
+                            let stepActionMs = Double(execDur.components.seconds) * 1000.0 + Double(execDur.components.attoseconds) / 1e15
+                            metrics.actionMs += stepActionMs
+                            let stepDur = instantStepStart.duration(to: .now)
+                            let stepMs = Double(stepDur.components.seconds) * 1000.0 + Double(stepDur.components.attoseconds) / 1e15
+                            VoiceTelemetry.shared.recordStepSummary(
+                                turnId: metrics.turnId, step: stepIndex, action: instant.action.title,
+                                thought: instant.thought, result: "Error: \(error.localizedDescription)", status: "error",
+                                durationMs: stepMs, meta: ["action_ms": VoiceTelemetry.formatMs(stepActionMs)]
+                            )
+                            throw error
+                        }
+                        guard self.epoch == turn else { return }
                         lastResult = result
                         let execDur = execStart.duration(to: .now)
                         let stepActionMs = Double(execDur.components.seconds) * 1000.0 + Double(execDur.components.attoseconds) / 1e15
@@ -2323,11 +2347,16 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
                     let priorStamp = desk.newest?.stamp
                     let execStart = ContinuousClock.now
                     let result: String
+                    VoiceTelemetry.shared.beginStep(turnId: metrics.turnId, step: stepNum,
+                                                    action: step.action.title, thought: step.thought)
                     do {
                         result = try await executor(step.action, displayID, self.overlay)
+                        VoiceTelemetry.shared.stepReturned(turnId: metrics.turnId, step: stepNum, result: result)
                     } catch is CancellationError {
                         throw CancellationError()
                     } catch {
+                        // An interrupted command has already logged this step.
+                        guard self.epoch == turn else { throw CancellationError() }
                         executionErrorCount += 1
                         plannedQueue.removeAll()
                         let execDur = execStart.duration(to: .now)

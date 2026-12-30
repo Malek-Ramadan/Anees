@@ -3685,6 +3685,71 @@ extension VoiceSessionTests {
         XCTAssertFalse(try XCTUnwrap(info["NSBluetoothAlwaysUsageDescription"] as? String).isEmpty)
     }
 
+    func testTelemetryLogsFailedAndInterruptedSteps() async throws {
+        VoiceTelemetry.shared.clear()
+        let image = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
+            NSColor.white.setFill(); rect.fill(); return true
+        }
+        let cg = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let session = VoiceSession(provider: MockActionProvider(), model: "qwen.q4", mode: "Hybrid", close: {})
+        session.muted = true
+        session.startLiveStream = { desk in
+            desk.injectTestFrame(DesktopFrame(display: CGMainDisplayID(), image: cg))
+        }
+        struct NotRunning: LocalizedError { var errorDescription: String? { "It is not running." } }
+        session.executeAgentAction = { _, _, _ in throw NotRunning() }
+        session.toggleHandsFree(shareDesktop: true, controls: true, typedOnly: true, agentMode: true, agentAutoRun: true)
+        try await Task.sleep(for: .milliseconds(50))
+
+        // An instant command that fails keeps its action and the reason.
+        session.submitDesktopText("Open Safari")
+        for _ in 0..<50 where VoiceTelemetry.shared.commandHistory.last?.totalMs == nil {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        let failed = try XCTUnwrap(VoiceTelemetry.shared.commandHistory.last)
+        XCTAssertEqual(failed.route, "fast_path")
+        XCTAssertEqual(failed.outcome, "Failed")
+        XCTAssertEqual(failed.steps.map(\.result), ["Error: It is not running."])
+        XCTAssertEqual(failed.steps.map(\.status), ["error"])
+
+        // A new command closes the running one, even when its action ignores cancellation and fails late.
+        var release: CheckedContinuation<Void, Never>?
+        session.executeAgentAction = { _, _, _ in
+            await withCheckedContinuation { release = $0 }
+            throw NotRunning()
+        }
+        session.submitDesktopText("Open Safari")
+        for _ in 0..<50 where release == nil { try await Task.sleep(for: .milliseconds(40)) }
+        let late = try XCTUnwrap(release)
+        session.executeAgentAction = { action, _, _ in action.title }
+        session.submitDesktopText("Open Safari")
+        late.resume()
+        for _ in 0..<50 where VoiceTelemetry.shared.commandHistory.last?.totalMs == nil {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        let history = VoiceTelemetry.shared.commandHistory
+        XCTAssertEqual(history.map(\.outcome), ["Failed", "Interrupted", "Verified"])
+        XCTAssertEqual(history.map(\.steps.count), [1, 1, 1])
+        XCTAssertEqual(history[1].steps.map(\.result), ["Interrupted"])
+        XCTAssertEqual(history[1].steps.map(\.status), ["cancelled"])
+        session.end()
+
+        // A step paused after its action returned keeps the result, and the report lists every kept command.
+        let telemetry = VoiceTelemetry(fileLoggingEnabled: false)
+        for index in 1...45 {
+            telemetry.beginCommand(turnId: "t\(index)", command: "command \(index).", source: "typed", model: "qwen.q4", mode: "Hybrid")
+        }
+        telemetry.beginStep(turnId: "t45", step: 1, action: "Click", thought: "")
+        telemetry.stepReturned(turnId: "t45", step: 1, result: "Clicked")
+        telemetry.closeOpenStep(turnId: "t45", outcome: "Paused")
+        telemetry.closeOpenStep(turnId: "t45", outcome: "Paused")
+        XCTAssertEqual(telemetry.commandHistory.last?.steps.map(\.result), ["Paused after: Clicked"])
+        let report = telemetry.diagnosticReport()
+        XCTAssertFalse(report.contains("\"command 5.\""))
+        XCTAssertTrue(report.contains("\"command 6.\""))
+        XCTAssertTrue(report.contains("\"command 45.\""))
+    }
+
     func testTelemetryRestoresCommandsAfterACrash() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("anees-restore-\(UUID().uuidString)")
         let file = folder.appendingPathComponent("voice-pipeline.jsonl")

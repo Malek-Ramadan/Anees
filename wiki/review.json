@@ -169,7 +169,7 @@
     }
   },
   "voice": {
-    "chapter": "ecfde990c5e757833886859641a2fa6a22bbdc7824a20a6fb31326638127d3d1",
+    "chapter": "3e78601cae1fad6f10b258c897cddbc58e21e55c66dc26ef07474e0ce34da319",
     "sources": {
       "AneesVoice.xcodeproj/project.pbxproj": "c6ef92fad805539c885967d8e7c5b428d48f17628faa0ba4923894717da40346",
       "AneesVoice.xcodeproj/xcshareddata/xcschemes/AneesVoiceKit.xcscheme": "68f97bf5b6ef54a5b0ba8b09d9b2aee6faa985a7b7c84b3b7b2ec832a53b3dc1",
@@ -205,11 +205,11 @@
       "voice/Shared/VoiceAudio.swift": "7853a1d12802fb009b4a87ac417f94f80dd5b43d5cfbe61942850836077090e5",
       "voice/Shared/VoiceCloud.swift": "9d6165f0ed76f85805190528900ab6f02b808e33cd94f12932a766972ef060ae",
       "voice/Shared/VoiceScreen.swift": "93d444184c304981088299bdb5de0cd11aa67b65e014fe57772ede117b80ca3a",
-      "voice/Shared/VoiceSession.swift": "cb29c27a04344917dba81bd49df96b09d7a93c74f541535a80fffdf4ee412371",
-      "voice/Shared/VoiceTelemetry.swift": "64afb18da4808496e5bfa286687316c561e0e4696617075dbf2a9e9a463cddc9",
+      "voice/Shared/VoiceSession.swift": "09ab0eff8cd476cb553e02981679b9b2b35e42e04cf791ab4c11b513e40b0876",
+      "voice/Shared/VoiceTelemetry.swift": "c686035134fa72a8578113692219d38fd30d4956bffe2b4d2a4843008e45946e",
       "voice/Shared/VoiceView.swift": "f025aed4033cb487b6bba2aab7d451ed640b88e3f6a49a758992d764a99763d8",
       "voice/Tests/VoicePadUITests.swift": "ddf5b65417918f0824cfd18bd6d7127c1f826f8744ae58f66d74a9fc61ce77df",
-      "voice/Tests/VoiceSessionTests.swift": "0dfc3816b270012d76288a66ab6a3ffcf207f1420f807215f6add7886dc6bbcc",
+      "voice/Tests/VoiceSessionTests.swift": "770cba18b4fc349804d766738594f60c8ad49f0b85820237dfbc63734b42ff51",
       "voice/iPad/ActionCanvas.swift": "a3cbfda772626eac9c9648ed4e00e5fea88600aaaca068a30f2c56632efc6825",
       "voice/iPad/ActionIntents.swift": "2bc035f8b63b3890fe89f2793bafc5098619e96810128a1e8e3e0431d8f8513c",
       "voice/iPad/AneesVoicePadApp.swift": "0dbfc679e57f94b9c08095d54e03ace04ece1cbdb559a92fecf2e3359b1ad407",

@@ -238,6 +238,7 @@ public final class VoiceTelemetry: ObservableObject {
     private let logger = Logger(subsystem: "local.anees.voice", category: "pipeline")
     private let writer: TelemetryFileWriter
     private let maxRingCount = 400
+    private let maxCommandCount = 40
     private let maxSamplesPerStage = 200
     private var samplesByStage: [String: [Double]] = [:]
     private let isoFormatter: ISO8601DateFormatter = {
@@ -259,6 +260,15 @@ public final class VoiceTelemetry: ObservableObject {
     @Published public private(set) var recentEvents: [VoiceMetricEvent] = []
     @Published public private(set) var stageStats: [VoiceStageStats] = []
     @Published public private(set) var commandHistory: [VoiceCommandLog] = []
+
+    /// The step being carried out now. It stays here until its summary is logged, so a command
+    /// that ends early still records what it was doing.
+    private struct OpenStep {
+        let turnId: String, step: Int, action: String, thought: String
+        let span: VoiceSpan
+        var result: String?
+    }
+    private var openStep: OpenStep?
 
     private var restoredPrevious = false
 
@@ -342,7 +352,7 @@ public final class VoiceTelemetry: ObservableObject {
         }.value
         let liveEvents = Set(recentEvents.map(\.id)), liveCommands = Set(commandHistory.map(\.id))
         recentEvents = Array((saved.filter { !liveEvents.contains($0.id) } + recentEvents).suffix(maxRingCount))
-        commandHistory = Array((Self.commands(from: saved).filter { !liveCommands.contains($0.id) } + commandHistory).suffix(40))
+        commandHistory = Array((Self.commands(from: saved).filter { !liveCommands.contains($0.id) } + commandHistory).suffix(maxCommandCount))
     }
 
     /// The last 1 MiB of the log. A partial first line and any damaged line are skipped.
@@ -393,6 +403,7 @@ public final class VoiceTelemetry: ObservableObject {
     }
 
     public func clear() {
+        openStep = nil
         recentEvents.removeAll()
         samplesByStage.removeAll()
         stageStats.removeAll()
@@ -415,8 +426,8 @@ public final class VoiceTelemetry: ObservableObject {
             steps: []
         )
         commandHistory.append(entry)
-        if commandHistory.count > 40 {
-            commandHistory.removeFirst(commandHistory.count - 40)
+        if commandHistory.count > maxCommandCount {
+            commandHistory.removeFirst(commandHistory.count - maxCommandCount)
         }
         record(stage: "turn.start", turnId: turnId, step: nil, meta: [
             "command": trimmed,
@@ -431,9 +442,29 @@ public final class VoiceTelemetry: ObservableObject {
         commandHistory[idx].route = route
     }
 
+    public func beginStep(turnId: String, step: Int, action: String, thought: String) {
+        openStep = OpenStep(turnId: turnId, step: step, action: action, thought: thought,
+                            span: VoiceSpan(stage: "step.summary", turnId: turnId, step: step))
+    }
+
+    /// The action returned, but its on-screen check and summary are still to come.
+    public func stepReturned(turnId: String, step: Int, result: String) {
+        guard openStep?.turnId == turnId, openStep?.step == step else { return }
+        openStep?.result = result
+    }
+
+    /// Logs a step the command left without a summary because it was paused, stopped or replaced.
+    public func closeOpenStep(turnId: String, outcome: String) {
+        guard let open = openStep, open.turnId == turnId else { return }
+        recordStepSummary(turnId: turnId, step: open.step, action: open.action, thought: open.thought,
+                          result: open.result.map { "\(outcome) after: \($0)" } ?? outcome,
+                          status: "cancelled", durationMs: open.span.elapsedMs)
+    }
+
     public func recordStepSummary(turnId: String, step: Int, action: String, thought: String,
                                   result: String, status: String, durationMs: Double,
                                   meta: [String: String] = [:]) {
+        if openStep?.turnId == turnId, openStep?.step == step { openStep = nil }
         let rounded = ((durationMs * 10.0).rounded()) / 10.0
         var fullMeta = meta
         fullMeta["action"] = String(action.prefix(100))
@@ -476,7 +507,7 @@ public final class VoiceTelemetry: ObservableObject {
         ]
         if !commandHistory.isEmpty {
             lines.append("Commands & Step Breakdown:")
-            for cmd in commandHistory.suffix(10) {
+            for cmd in commandHistory {
                 let total = cmd.totalMs.map { String(format: "%.1fms", $0) } ?? "running"
                 lines.append("  [\(cmd.id)] \"\(cmd.command)\" (\(cmd.source) · route=\(cmd.route) · \(cmd.model)/\(cmd.mode) · \(cmd.steps.count) steps · \(total) · \(cmd.outcome))")
                 for s in cmd.steps {
@@ -599,10 +630,10 @@ struct VoiceTelemetryInspectorView: View {
 
             if !telemetry.commandHistory.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Commands & Steps").font(.caption.bold()).foregroundStyle(.secondary)
+                    Text("Commands & Steps (\(telemetry.commandHistory.count))").font(.caption.bold()).foregroundStyle(.secondary)
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(telemetry.commandHistory.suffix(8).reversed()) { cmd in
+                        LazyVStack(alignment: .leading, spacing: 6) {
+                            ForEach(telemetry.commandHistory.reversed()) { cmd in
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 4) {
                                         Text("“\(cmd.command)”")
@@ -640,7 +671,7 @@ struct VoiceTelemetryInspectorView: View {
                             }
                         }
                     }
-                    .frame(maxHeight: 150)
+                    .frame(minHeight: 120, maxHeight: 220)
                 }
             }
 
