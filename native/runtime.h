@@ -30,7 +30,7 @@ struct FileInfo { const char *path; size_t size, header; const char *sha; };
 struct TensorInfo { const char *key; size_t offset; unsigned type, width, rows; };
 #include "layout.inc"
 enum class Quant { IQ3, Q4, IQ2 };
-enum class ModelFamily { Qwen, Muse };
+enum class ModelFamily { Qwen, Muse, Gemma };
 enum class LoadMode { Hybrid, Core, Full };
 constexpr const char *quantName(Quant q){return q==Quant::Q4?"Q4_K_M":q==Quant::IQ3?"IQ3":"IQ2";}
 constexpr const char *modeName(LoadMode m){
@@ -58,6 +58,15 @@ constexpr MuseFile museIQ3={"iq3","IQ3_S",{"models/Muse-Glimmer-1.5-30B-IQ3_S.gg
     12524101920,13138208,"754411dedd65f0ab06f98229a6459445e56a65a7b2f79f2ad21250ae98980516"},1681065984};
 constexpr MuseFile museIQ2={"iq2","IQ2_XS",{"models/Muse-Glimmer-1.5-30B-IQ2_XS.gguf",
     8713868064,13138208,"592216b5217819212ea806658af9982ce70875983075fcfb81bee82bb679e23d"},1365871104};
+// Gemma 4 E4B has one format. The QAT weights were trained for 4-bit use. The
+// projector and draft head come from the same release.
+constexpr FileInfo gemmaModel={"models/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf",
+    4215695776,15822944,"50416df3c5b78c6d98dc9996cf87b30f64cdb13cdfc01ad7e89f95a25a8c9c44"};
+constexpr FileInfo gemmaVision={"models/mmproj-gemma-4-E4B-it-qat-BF16.gguf",
+    991552320,84672,"b85e1b5d8d4c30b3f1b91b0595c0a871a30bb78247bb45878a32207f6eb89287"};
+constexpr FileInfo gemmaDraft={"models/mtp-gemma-4-E4B-it-qat-Q4_0.gguf",
+    59678016,15786176,"fbeae645445f6bcd912c9d23c2c0288ab51dbdf7407f7a3e2250ee4556d096a5"};
+constexpr size_t gemmaTableBytes=1585446912; // Per-layer embeddings, one row per token.
 struct ResourcePause : runtime_error {using runtime_error::runtime_error;};
 using LoadProgress=std::function<void(size_t)>;
 
@@ -177,13 +186,17 @@ struct ModelConfig {
     LoadMode mode=LoadMode::Hybrid;
     ModelFamily family=ModelFamily::Qwen;
     static constexpr size_t GiB=1ULL<<30;
+    bool qwen() const {return family==ModelFamily::Qwen;}
     bool muse() const {return family==ModelFamily::Muse;}
+    bool gemma() const {return family==ModelFamily::Gemma;}
+    static constexpr const char *gemmaFormat="QAT Q4_K_XL";
     const MuseFile &museFile() const {return quant==Quant::Q4?museQ4:quant==Quant::IQ3?museIQ3:museIQ2;}
-    const char *name() const {return muse()?"Muse Glimmer 1.5 30B":"Qwen4-35B-A3B";}
-    const char *formatName() const {return muse()?museFile().format:quantName(quant);}
+    const char *name() const {return gemma()?"Gemma 4 E4B":muse()?"Muse Glimmer 1.5 30B":"Qwen4-35B-A3B";}
+    const char *formatName() const {return gemma()?gemmaFormat:muse()?museFile().format:quantName(quant);}
     bool streamed() const {return mode==LoadMode::Hybrid;}
     size_t preloadBytes(bool draft=true) const {
         if(streamed()) return 0;
+        if(gemma()) return gemmaModel.size-gemmaModel.header-(mode==LoadMode::Core?gemmaTableBytes:0);
         if(muse()){
             const auto &model=museFile();
             return model.file.size-model.file.header-(mode==LoadMode::Core?model.firstBlock:0);
@@ -200,13 +213,21 @@ struct ModelConfig {
         return streamed() || physical>=preloadBytes(draft)+4*GiB;
     }
     void requireLayout() const {
-        if(muse()) throw runtime_error("Muse Glimmer requires the Muse engine.");
+        if(!qwen()) throw runtime_error(string(name())+" requires the llama.cpp engine.");
         if(quant==Quant::IQ2 && !hasIQ2Layout)
             throw runtime_error("IQ2 is unavailable. Run ./make-iq2.sh with the original shards and importance matrix, then rebuild the app.");
         if((quant==Quant::Q4 && !hasQ4Layout) || (quant==Quant::IQ3 && !hasIQ3Layout))
             throw runtime_error(string("Install the ")+quantName(quant)+" files and rebuild to enable this format.");
     }
     void verifyFiles(bool draft=true) const {
+        if(gemma()){
+            for(const FileInfo *file:{&gemmaModel,&gemmaVision,&gemmaDraft}){
+                if(access(file->path,F_OK) && errno==ENOENT)
+                    throw runtime_error("Download Gemma 4 E4B here or run ./download-gemma.sh.");
+                Mapping().openVerified(*file);
+            }
+            return;
+        }
         if(muse()){
             const auto &model=museFile();
             if(access(model.file.path,F_OK) && errno==ENOENT)

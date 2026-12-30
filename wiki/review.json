@@ -1,11 +1,12 @@
 {
   "development": {
-    "chapter": "b35aa6087ec1f2d3bb272521791a08a98a373258542bf08ff7d42da051ac38f0",
+    "chapter": "3cb2ba2b35a006c04292c18d6bcd5df08e233b0d640327cb5f562622845348c5",
     "sources": {
       "bench-cache.sh": "55b2819b0dfe682502243bb533d7d5343e32b5196121d84357d7974dc863a28d",
       "bench-server.sh": "5b1168c5fb9296f194e1595a3a6ed0fb2a7eb2dae1ff4d137682efb9f398959f",
       "build-m4.sh": "d11bb78213ebfbcaa39784ebfb4aee5fc27c062a2553f6f27d0033616e5de585",
-      "build-native.sh": "b236c7917c4168fd7c22e5863f04403523f8852c2c3062e138b934dc2f0ce93d",
+      "build-native.sh": "3c475e1dfcb7c9ec3bb3ef77c32ea76ec402adf9895914383e99a07dc57f1a75",
+      "download-gemma.sh": "cac892812b6cb0a0809cf7d6b754a2e15fb7f9e73304ae72768d75b7c163d937",
       "download-model.sh": "35977e2988cd8cd365d89ae3ed262561b21e84173fd50a023da92ce07ce7303e",
       "download-muse.sh": "ca7a9cffffb25beeb484ecbeb25947907c19ad32d64258e3257726e774695283",
       "mac-check.sh": "7a857aaef1ef6282c8c2de332bc97b4a007f7db4ba65fbe03fe7dc011ebc64a1",
@@ -35,24 +36,25 @@
     }
   },
   "engine": {
-    "chapter": "3c7227bcfead6da31b9a34bb60c5d8e7b9513ec844608fe60fde0a59e09ecce3",
+    "chapter": "2752792d4db5922aa8229ece576518f578c8cced48b681196a556a5cb10fb7f0",
     "sources": {
       "native/attention.metal": "56cbdd9c5f856cd2bb17a8b855d21f427e690432c1ccb8767f31685de73c37e3",
       "native/chat.h": "1a91e1367583b8a8b24201d09f0eb45475f05c43ee631ed00e5e8df199d74174",
       "native/engine.h": "450e5f07b76afcf4c77a5fc527fbd5fcecb281eff4d3701aac7c7fcede82db8d",
       "native/eval.h": "546cc196bf460e161e01795260fafa69cd4e929ca19a47dec2757ac759cb9b37",
       "native/experts.h": "11729c5c5b17b3d70bb9e673252418eb4c408f0126b264be64821fbaaa800111",
+      "native/gemma.h": "3fc1dbd7356a33218dd76d294cacc796fa8fdd83a12b276c872b366e01b9ea91",
       "native/iq-tables.metal": "fe478dc995298e995b26c8021ebd52bed4d2cc52eb904001e71a9c2ad463fc30",
       "native/layout.py": "2ada287bcc4ea3b54ff1aa0c53ef05ba2649d7c9ddedc0da4dfcc7bf7d110c94",
       "native/moe-iq2.metal": "06c7725cd4cff44fa3ace10093b1629738a8f0e93de761d35f34da69e59e26e2",
       "native/moe-q4.metal": "762f330fe8127473804e35e1c9fc9e31c3fb0ed154491962703ca24e91ce8d22",
       "native/moe.metal": "33f13da51fc13367efe544b183a2ae73bad6a83489cc87ae2285e80c5b7f25b3",
-      "native/muse.h": "f9b5c2eb9316c142d718e4a945b07b40f06b0673719f494bc779f22b48c0905d",
+      "native/muse.h": "c684dd2e343f928c55968bb6bca21e9771a7d08ada6be43b34eaa83d122bc026",
       "native/ops.metal": "2209ca13132cba9518da9f317da16ff9830e64129bd441056ab3bc3bc5c6e95f",
       "native/pack-q4.py": "8e9d884502d3417c908d613714cf931336db6f68aff7366c6f93958017aae636",
       "native/qsa.metal": "6639198d3409b144aaa5a16c80c7a37787923bac76a6c3b4e4f30f2276616d74",
       "native/reclaim.h": "cac1937912ad1cff917014d0d74dc01711083a173ddff8169abbea17328af55f",
-      "native/runtime.h": "1b1017ec800f186e5a6a9ddd13f78a858e2bfa7060399c3dd7326441224d5936",
+      "native/runtime.h": "eb08cb72cd7dfdcc0f628b4f75496e313713fd37e39eecaf8201f81229bb2ad9",
       "native/test-context.mm": "19c7e30da2d6570229a8b96306385e53555cc95c1c1b094e30cca2806aa11a18",
       "native/test-experts.mm": "ff359cd85c6a2dc829577153f4fda3be012baa5bdfa2a4698526b7cb2b35c706",
       "native/test-gdn.mm": "a5f52e9d4cc42eda67f94be791f5e5fc2e9cd72a140e634f0ed2f472f8796af0",
@@ -68,27 +70,26 @@
     }
   },
   "guide": {
-    "chapter": "cd745469904d6080dd1d2e328f3fb7c464b533736ec017fe26c66f1d536cc47b",
+    "chapter": "b3472d50dfaaf2ced08426770460a1bdc5db8e3dc6264bf08dfb9d0570860618",
     "sources": {
       "native/markdown.h": "db1a6f70c1cccd4b3426651fdf48936f7ce89f5c5889557c4120534c0a9ce82f",
-      "native/model-panel.h": "b8f35cc2fe8eda6d0bf7ddf215508f47464c483c40717d07d51ce3d76719420e",
+      "native/model-panel.h": "9685a4bd0f4df261b9746c26efa2ab783764297cd5ee8eb7df7fd0b1e4bc7a2d",
       "native/reply.h": "908f1e45fa449af8e82850773db4f0fff38cacd2e408a3f1014a9976821b5e71",
       "native/test-markdown.h": "35e399d2c6ba89cee5f300dc6c35abf3d688ab56b02f502ebe1f04f6d7d8afe2",
-      "native/test-models.h": "3211ff99ea3ec5ceb2e8b74a07687a05fb1e2e2bb89299ed7d356363c707d25a",
+      "native/test-models.h": "7043f7933e95f46936704b9aa2f70c9857e9e441c99d851b5f60ca4992be564f",
       "native/test-reply.mm": "ef61735ed5fa0c39d5eb8f873d51c75071b0b0403fd61c593540fa88b6331833",
       "native/transcript.h": "7bdf4b5e1896e445f95140c3a0190e0bea1d873f1799a573bae988e39cef7167"
     }
   },
   "inputs": {
-    "chapter": "de50c3576d16809617c8c950f93037f97c6d9776aafa79014e33bacc4e9c6a59",
-    "review": "Switched PDF export to direct CoreGraphics multi-page layout with 54pt margins and page footers",
+    "chapter": "269c47ed6ca96877a269dda00fb1b42b2ce1d4d44ab6936eaf59f98b38b0bd92",
     "sources": {
       "download-speech.sh": "e4668b5ef0d1e48f3496f493f3b374ac51967c42e3bd20f70f4ee5fc3060a487",
       "download-vision.sh": "756db7876ac430ac516d2fc1f449585ffe8befdde2bd0b70add198ba96bb8474",
       "native/attachment-audio.h": "d99562fcc1209314b5c76c00a2b903c330c3e2645cf97d97f18dda0e93e0666d",
       "native/attachment-docs.h": "b2bbbb06cc72e6cb26ff1b7f50d1c03152c4917f8e49fa7d9d836a0a1ccf6726",
       "native/attachment-media.h": "278a686180d5d8e36f657a0f8b48011e72918f51bb33d9ef07332b985caa5c73",
-      "native/attachment-ui.h": "4915e991d50143b72a509a9c5662c3667c6d823aab6648b17acc421a445bb704",
+      "native/attachment-ui.h": "f8a63a9206509b7c08b0452ba028f5b09835373fee27f82cc139804da43a27c8",
       "native/attachments.h": "01abaa152ce5f0effe103a43face7573deaa41be3d34b56fa2ef991b74603b5e",
       "native/build-speech.sh": "b39356d2832f34f4de698bc524b7fdb10e34a3e9c8bd5240a8081b0fe8829344",
       "native/file-export.h": "5f3dca2850b956ba943bd9ab0cc4ec0d1e815dd798acb47b92f6201a285117a5",
@@ -111,8 +112,7 @@
     }
   },
   "integrations": {
-    "chapter": "f5384378301efe7709a6627b2df85912721aba84a87d381fa6a17792ec5a2ff8",
-    "review": "Fixed macOS Bash 3.2 empty-array expansion in server-native.sh.",
+    "chapter": "7159155ae506d12666d93ebe0777d34d2db1db5c8d3ef835e33a50b3983d8b0b",
     "sources": {
       "chat-fast.sh": "e4c9e9ab0fe6ace3e165eac778b14b251f9e0365e4d2ddfde6bf77d873e172eb",
       "chat.sh": "d2b64bb1a8acd0d373ed7efc47a7e8c2f1289c8959f25189c9839c8862a16526",
@@ -137,46 +137,44 @@
     }
   },
   "maintenance": {
-    "chapter": "0cfde7deac09e347d1ce0dbe5efa9ae13da727dad19a10ea8c5f9491b57373b8",
-    "review": "Mapped native OpenAI server sources to the integrations chapter.",
+    "chapter": "47e9d0cfe31df031a5cc1b92543ea6b7ec8b5debc0dcf8b99d477f202a317c57",
     "sources": {
-      "native/anees-wiki.h": "15494a282ffc2ddecaebb9c73406c5479ccf7242b85422a03f97ba56239b42b0",
-      "native/test-wiki.h": "fe4e177e57b7c9a111be5ea3f47096bd53e2838ae3df9abf47e5551cc21193b0",
+      "native/anees-wiki.h": "f76d3112e852d92e0c27205d57949433fac70882af089896e2b965ee3f57601d",
+      "native/test-wiki.h": "9e323205d31eae225ac46f910d593c3f4651e4f0d9a15151f1bea0791aac7c1d",
       "native/wiki-panel.h": "0b89e674be2563d3cad850cfb4f996565fb4f57bbfd808b0627a4d8ed913b9e9",
-      "tools/anees_wiki.py": "e71ec6411c9f78f8d7afcf2bb6f73fa6c44fd41a3a7a7a0870112774761f9509",
-      "tools/test_anees_wiki.py": "c3b32d5d275f588a5a79872c8d29aaceed9909fd6195a33cb98d3580f4c3ec56"
+      "tools/anees_wiki.py": "c9c318ab44e5b28a314d983246679f1eda0270b3f176554dfc82f83d08951221",
+      "tools/test_anees_wiki.py": "b1d0a617f577c6cc7cf8651560ebc8bae941c39cf301d5f91a1b8a2b302ac29c"
     }
   },
   "memory": {
-    "chapter": "1e9c620e1b99b245457ef0d9fd12021c3ea86532b9108c901b3b83f03c322dc2",
+    "chapter": "a114c657cfee5fbb61d308a38315eeebdfd4dbeb434cf1d458e7ecf8123122ad",
     "sources": {
-      "native/chat-history.h": "d22745ca70a79f9a8c84a40c02f5ffe2958727062cdff6b34823519f1a1cf4f6",
+      "native/chat-history.h": "20bda8872e09c3b08dd6073e7ae72f26ee17f4aed776142cafe94a51c16957f3",
       "native/chat-memory.h": "d453614b1de0244592fae42c97b772f143545cc66fe7a5149266556ed689d5ea",
       "native/history-panel.h": "ce4674b2b8ac32d8964472060602a8d52a2a2eecebd9ac4202349c1183a97883",
-      "native/history.h": "3cd532ea1c1fe91698a535de86f3b0ca2e14be4d8f391b1f34c614c3af2b2aaa",
+      "native/history.h": "863fc4afbb918f9143cac1cf88d7aa513af44f6d0a8e2f7d28d73595a03e2dcd",
       "native/memory-request.h": "3fb706c5ec4f3122e72f3a7233443508102c8b84c0776d50ff447588d0ecb15d",
       "native/memory-store.h": "a1bdf92ee22610b1dd5e5e2fe1ffef0f08ce952fedc67ebeb0b9341ce7dac5f6",
       "native/private-db.h": "0d1d6c4a79da6d0d686058833f60eb6e3cea84aef92eb1f7ac379bcd5f8f0e3f",
       "native/test-chat-history.h": "524ffe8fc0bf66f66230efaede6b0ae4a02529d5a3a0887b6f42fc48fbe62019",
-      "native/test-history.mm": "b91b8a1d11f766798dffd6c693de960f5d84eb30022a09c38a0e7c42b2dd87ac",
+      "native/test-history.mm": "54d91d6648513d3db9dbfc097d241ea99f3d3c235f9f29b3a900c43d294b1999",
       "native/test-memory-request.mm": "570ec98de5ea8530dd6d86c97073a6cf661648309950bc9d7f7a0b77a72b55df",
       "native/test-memory-store.mm": "883a522f6ec6ee7f63923cb778b1e6299bfcd29b211362f8f322554e8d2af611"
     }
   },
   "overview": {
-    "chapter": "15852e54ede69a6d72094fdd19b05ae69a066a336818aa004f51dc7118c25ea0",
+    "chapter": "1435edbc465312e1fd08232c90cec793f07e0238e5ca4e370b6fc6d2e0a53c8e",
     "sources": {
-      "native/mac.mm": "bdea9a5bf0714b16f3f2155770dd6b09b424f0aefbe6bf47f33fca2e2633ae5d"
+      "native/mac.mm": "710514693356c4e82db47df3f899d070f0b33fe18b584b03dbd95eac9f16d164"
     }
   },
   "voice": {
-    "chapter": "64160f45fe89929442843c9d45239b1305b4261ed3deb6159a6347718273f981",
-    "review": "Test only: the Bluetooth snapshot test now always runs instead of skipping. The Bluetooth and Arabic drawing text added to this chapter still matches the code.",
+    "chapter": "ca37f783042c611f9960dde15d2cd1db862969819561542e81255ac6ccd659f9",
     "sources": {
       "AneesVoice.xcodeproj/project.pbxproj": "c6ef92fad805539c885967d8e7c5b428d48f17628faa0ba4923894717da40346",
       "AneesVoice.xcodeproj/xcshareddata/xcschemes/AneesVoiceKit.xcscheme": "68f97bf5b6ef54a5b0ba8b09d9b2aee6faa985a7b7c84b3b7b2ec832a53b3dc1",
       "AneesVoice.xcodeproj/xcshareddata/xcschemes/AneesVoicePad.xcscheme": "d2760554f03f083c1f09b59c04420de5726afd46566be90ff1b85f6e8ad40877",
-      "native/voice/mac-voice.h": "d3505b10195ebeeb95df95c432aa272a12efedce6faddc530aae9412b7f34a90",
+      "native/voice/mac-voice.h": "1b9dec6672318f976fe0fd60565186ad41266b7c0aed77ecca350e6acabb7353",
       "native/voice/outlook.swift": "914d15b8c3a9881d79abaffb81e7ccad61fdc838073e2f17b0fd25dbfd06908f",
       "native/voice/stream-speech.h": "c55ed87bba548696ca21454f60b76555efa2911587c879ffc2c00dd23cb22783",
       "native/voice/test-stream-speech.py": "1b224aab3a3610600f72ded53f234edb9864e0ecc3fa6507d6217b4adf564af5",
@@ -184,13 +182,13 @@
       "native/voice/test-voice-pipe.swift": "5ae66486a7dc65dcf328a96d899ceac7a303354f610cf9d9bec28a8ec859c94d",
       "voice-service/server.py": "7d3470269bbb67bbbf92a8bf1cc3acccd87d518cccac774a93da21de5e403658",
       "voice-service/test_server.py": "d2e9a843906369c32869bdd5ffe4e8eafb054db517a2a6cbe8a604215a44bf10",
-      "voice/Shared/DesktopAgent.swift": "54ae008613dfe3cca5a656df95123f09417f7441840a0f97217286892c85095b",
+      "voice/Shared/DesktopAgent.swift": "f0ca4de3c5dcd3efbf2564c0a625f1e64785f6ac968049b25bb319ef2391ec95",
       "voice/Shared/DesktopCopilot.swift": "5a8c1343c97963a05f23b6348b738a13a3668be65f322302ddd078cff5c4b66a",
       "voice/Shared/DesktopInput.swift": "c1ca9c9533ceb031e95171024106fa862d77cfc8b5965ee0317ca3e29a010f56",
       "voice/Shared/DesktopOverlay.swift": "96398e9bd558bf2875768e879f9befb3b54e1342174d3db0a8c45b982a2220d6",
       "voice/Shared/DesktopReview.swift": "fce253bcf2c3901cda1703e0c4a2bc7f170ba0fe18542e40ff936f7fb7e278d5",
       "voice/Shared/DesktopStream.swift": "97644e82bafb573e6a9bfd8ea24b771dd2fce857976016758e3dd1c369326aca",
-      "voice/Shared/LiveDesktop.swift": "c1920a6f56bb71756112bd0b356fa7ca22f919758be31d57d386f062d9781c2c",
+      "voice/Shared/LiveDesktop.swift": "671c9c15ec18089f434cb6054b9e18f13225d8cebd35a73cd52a79c279f91b98",
       "voice/Shared/MacExcelUI.swift": "6ea3479d388b6399a2da95dae2c810a5b49b856d9ad4a8cb6ae6536c9bc14817",
       "voice/Shared/MacOfficeBridge.swift": "f3326b6df08b69e3a3ae706735ba92256455834f5be2c4553af76cdac200e03a",
       "voice/Shared/MacOfficeExcel.swift": "3140be900d5f9b95c54f73dc52e07297fbdee4d6bc069d147975773f3ec29f49",
@@ -206,12 +204,12 @@
       "voice/Shared/VoiceAction.swift": "99ec52aad63910f2398e033183e653e17a50e08462768c7ec202bbef73ad4eec",
       "voice/Shared/VoiceAudio.swift": "7853a1d12802fb009b4a87ac417f94f80dd5b43d5cfbe61942850836077090e5",
       "voice/Shared/VoiceCloud.swift": "9d6165f0ed76f85805190528900ab6f02b808e33cd94f12932a766972ef060ae",
-      "voice/Shared/VoiceScreen.swift": "200357ec8ea2c90dbfa1a64c4e59774b06fae6ac0561da102361f7160868416c",
-      "voice/Shared/VoiceSession.swift": "c516c6bb6989a621b9855281716c38d3ae9f2969bb94772aaaf5bf39b919272f",
+      "voice/Shared/VoiceScreen.swift": "93d444184c304981088299bdb5de0cd11aa67b65e014fe57772ede117b80ca3a",
+      "voice/Shared/VoiceSession.swift": "918d1de013783ee7c507d0e0ac0a8edb9dfd11144811608e15d505cb8c1e5fad",
       "voice/Shared/VoiceTelemetry.swift": "d01b86ea4301b8bf552ba7cde8a9305132d5c504ed67630794caa884007f6450",
       "voice/Shared/VoiceView.swift": "f025aed4033cb487b6bba2aab7d451ed640b88e3f6a49a758992d764a99763d8",
       "voice/Tests/VoicePadUITests.swift": "ddf5b65417918f0824cfd18bd6d7127c1f826f8744ae58f66d74a9fc61ce77df",
-      "voice/Tests/VoiceSessionTests.swift": "5720e6d480b3329579b95439028ff1b83fb69d05c1fddf98074465e5532bf051",
+      "voice/Tests/VoiceSessionTests.swift": "5ef6bb3e4361a3896ee67fc153db06995b8d8b9505a5aff1ef9770e795249817",
       "voice/iPad/ActionCanvas.swift": "a3cbfda772626eac9c9648ed4e00e5fea88600aaaca068a30f2c56632efc6825",
       "voice/iPad/ActionIntents.swift": "2bc035f8b63b3890fe89f2793bafc5098619e96810128a1e8e3e0431d8f8513c",
       "voice/iPad/AneesVoicePadApp.swift": "0dbfc679e57f94b9c08095d54e03ace04ece1cbdb559a92fecf2e3359b1ad407",

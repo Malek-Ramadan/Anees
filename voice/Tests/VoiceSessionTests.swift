@@ -28,10 +28,13 @@ final class VoiceSessionTests: XCTestCase {
         XCTAssertEqual(session.messages.count, 2)
         #if os(macOS)
         // Muse is excluded from Mac Voice so live vision projection is always available.
-        XCTAssertTrue(VoiceModel.choices.allSatisfy { $0.family == "qwen" })
+        XCTAssertTrue(VoiceModel.choices.allSatisfy { $0.readsImages })
         session.select("muse.iq2")
         XCTAssertEqual(session.selection, "qwen.iq2")
         XCTAssertEqual(session.messages.count, 2)
+        session.select("gemma.q4")
+        XCTAssertEqual(session.selection, "gemma.q4")
+        XCTAssertTrue(session.messages.isEmpty)
         #else
         session.select("muse.iq2")
         XCTAssertTrue(session.messages.isEmpty)
@@ -1555,8 +1558,23 @@ extension VoiceSessionTests {
         // 1. Passing a Muse ID when opening Mac Voice maps to the matching Qwen format.
         let session = VoiceSession(provider: MockActionProvider(), model: "muse.iq3", mode: "Hybrid", close: {})
         XCTAssertEqual(session.selection, "qwen.iq3")
-        XCTAssertTrue(VoiceModel.choices.allSatisfy { $0.family == "qwen" })
+        XCTAssertTrue(VoiceModel.choices.allSatisfy { $0.readsImages })
         session.end()
+
+        // Gemma opens directly and receives larger frames within its 560-token limit.
+        let gemma = VoiceSession(provider: MockActionProvider(), model: "gemma.q4", mode: "Core in RAM", close: {})
+        XCTAssertEqual(gemma.selection, "gemma.q4")
+        let canvas = try XCTUnwrap(CGContext(data: nil, width: 1920, height: 1080, bitsPerComponent: 8, bytesPerRow: 0,
+                                             space: CGColorSpaceCreateDeviceRGB(),
+                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.makeImage())
+        let area = gemma.model.imageArea.largest
+        let large = try VoiceScreen.pixels(canvas, maxArea: area, limit: area)
+        XCTAssertGreaterThan(large.width * large.height, Int(VoiceScreen.imageArea))
+        XCTAssertLessThanOrEqual(large.width * large.height, 560 * 48 * 48)
+        XCTAssertLessThanOrEqual(gemma.model.imageArea.step, 280 * 48 * 48)
+        let standard = try VoiceScreen.pixels(canvas)
+        XCTAssertLessThanOrEqual(standard.width * standard.height, Int(VoiceScreen.imageArea))
+        gemma.end()
 
         // 2. Coordinate normalization handles display origin, clipping, and rejects full-screen containers.
         let display = CGRect(x: 100, y: 50, width: 1000, height: 500)
@@ -1788,6 +1806,12 @@ extension VoiceSessionTests {
             .key(name: "backspace")
         )
         XCTAssertNil(AgentStep.parse(#"{"action":"key","key":"command"}"#))
+        XCTAssertEqual(AgentStep.parse(#"{"action":"hotkey","keys":["escape"]}"#)?.action, .key(name: "escape"))
+        XCTAssertEqual(AgentStep.parse(#"{"action":"key","keys":["escape"]}"#)?.action, .key(name: "escape"))
+        XCTAssertEqual(AgentStep.parse(#"{"action":"key","keys":["command","a"]}"#)?.action,
+                       AgentStep.parse(#"{"action":"hotkey","keys":["command","a"]}"#)?.action)
+        XCTAssertNil(AgentStep.parse(#"{"action":"hotkey","keys":["command"]}"#))
+        XCTAssertNil(AgentStep.parse(#"{"action":"key","keys":["command","q"]}"#))
         XCTAssertTrue(AgentStep.parseFailureHint(#"{"action":"key","key":"command"}"#).contains("hotkey"))
 
         // 2. Duplicate Whisper sentence collapse ("Open Excel. Open Excel.") hits fast-path

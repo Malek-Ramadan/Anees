@@ -56,7 +56,7 @@
     fileBar.hidden=!pendingFiles.count;
     barHeight.constant=pendingFiles.count?34:0;
     attach.enabled=!running && pendingFiles.count<qfiles::maxFiles;
-    attach.toolTip=modelConfig.muse()?@"Attach a local text document, PDF or Office file (⌘O).":
+    attach.toolTip=!modelConfig.qwen()?@"Attach a local text document, PDF or Office file (⌘O).":
         @"Attach files (⌘O), drag them into the editor or paste a screenshot. Processing stays on this Mac.";
     attach.hidden=running;
     webMenu.hidden=running || pendingFiles.count;
@@ -64,9 +64,9 @@
     [self previewWeb];
 }
 - (BOOL)checkFileTypes:(NSArray<QwenAttachment *> *)files {
-    if(modelConfig.muse()) for(QwenAttachment *file in files){
+    if(!modelConfig.qwen()) for(QwenAttachment *file in files){
         if(file.image || !qfiles::isDocument(file.url.pathExtension.lowercaseString)){
-            [self fileError:@"Muse accepts text documents. Choose Qwen4 for images and videos."];
+            [self fileError:[NSString stringWithFormat:@"%s chats accept text documents. Choose Qwen4 for images and videos.",modelConfig.name()]];
             return NO;
         }
     }
@@ -112,7 +112,7 @@
     panel.canChooseDirectories=NO;
     panel.resolvesAliases=NO;
     panel.prompt=@"Attach";
-    panel.message=modelConfig.muse()?@"Choose up to four local PDFs, Office documents, text or code files.":
+    panel.message=!modelConfig.qwen()?@"Choose up to four local PDFs, Office documents, text or code files.":
         @"Choose up to four local files. Images, videos with speech, PDFs, Office documents, text and code are supported.";
     [panel beginSheetModalForWindow:window completionHandler:^(NSModalResponse result){
         if(result==NSModalResponseOK) [self addURLs:panel.URLs];

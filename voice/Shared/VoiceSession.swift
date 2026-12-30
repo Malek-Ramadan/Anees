@@ -47,16 +47,29 @@ public struct VoiceMessage: Identifiable {
     public internal(set) var interrupted = false
 }
 
+/// The most pixels a model receives for each kind of picture.
+struct VoiceImageArea {
+    let question, step, detail: Double
+    var largest: Double { max(question, step, detail) }
+    static let qwen = VoiceImageArea(question: VoiceScreen.imageArea, step: 49_152, detail: 98_304)
+    /// Gemma 4 has one visual token per 48 x 48 pixels and was trained on
+    /// pictures of 280 or 560 tokens. It misplaces controls in smaller ones.
+    static let gemma = VoiceImageArea(question: 645_120, step: 645_120, detail: 1_290_240)
+}
+
 struct VoiceModel: Identifiable {
     let id: String
     let name: String
     let format: String
     var family: Substring { id.prefix { $0 != "." } }
+    var readsImages: Bool { family == "qwen" || family == "gemma" }
+    var imageArea: VoiceImageArea { family == "gemma" ? .gemma : .qwen }
     #if os(macOS)
     static let choices = [
         VoiceModel(id: "qwen.q4", name: "Qwen4-35B-A3B", format: "Q4_K_M"),
         VoiceModel(id: "qwen.iq3", name: "Qwen4-35B-A3B", format: "IQ3"),
-        VoiceModel(id: "qwen.iq2", name: "Qwen4-35B-A3B", format: "IQ2")
+        VoiceModel(id: "qwen.iq2", name: "Qwen4-35B-A3B", format: "IQ2"),
+        VoiceModel(id: "gemma.q4", name: "Gemma 4 E4B", format: "QAT Q4_K_XL")
     ]
     #else
     static let choices = [
@@ -508,7 +521,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
     #if os(macOS)
     private func beginDesktop(_ source: AneesVoiceProvider, includeAudio: Bool, controls: Bool,
                               agentMode: Bool = false, agentAutoRun: Bool = false) {
-        let desk = LiveDesktop(provider: source, visual: model.family == "qwen",
+        let desk = LiveDesktop(provider: source, visual: model.readsImages, imageArea: model.imageArea,
                                systemAudio: includeAudio, controls: controls,
                                agentMode: agentMode, agentAutoRun: agentAutoRun)
         desktop = desk
@@ -2982,12 +2995,12 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
         phase = .generating
         let evidence = String(screenText.prefix(2000))
         let image = screenImage
-        let visual = image != nil && model.family == "qwen" && provider?.generateImage != nil && cloud == nil
+        let visual = image != nil && model.readsImages && provider?.generateImage != nil && cloud == nil
         screenTurn = image != nil || !evidence.isEmpty
         if screenTurn && !visual && evidence.isEmpty {
             phase = .idle
             draft = prompt
-            status = "No readable text. Choose a Mac Qwen model with vision support, or import a readable screenshot."
+            status = "No readable text. Choose Qwen or Gemma on a Mac for vision support, or import a readable screenshot."
             return
         }
         clearScreen()
@@ -3016,7 +3029,7 @@ public final class VoiceSession: NSObject, ObservableObject, AVSpeechSynthesizer
         if let provider {
             if visual, let image {
                 do {
-                    let pixels = try VoiceScreen.pixels(image)
+                    let pixels = try VoiceScreen.pixels(image, maxArea: model.imageArea.largest, limit: model.imageArea.largest)
                     provider.generateImage?(prompt, model: selection, mode: mode, rgb: pixels.rgb,
                         width: pixels.width, height: pixels.height, ocr: evidence, update: { [weak self] piece in
                             self?.append(piece, turn: turn)

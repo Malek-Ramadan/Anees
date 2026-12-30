@@ -25,15 +25,17 @@ clang++ -std=c++17 -O3 -Wall -Wextra -fobjc-arc -I"$out" -framework Metal \
     -framework Foundation native/main.mm -o "$out/qwen"
 "./$out/qwen" --check
 
-# Both Mac editions use the same in-process Muse runtime. Build it separately
-# from the quantizer and the speech helper, which have their own ggml builds.
+# Both Mac editions run Muse and Gemma in the same in-process runtime. Gemma's
+# vision projector uses mtmd. Build them separately from the quantizer and the
+# speech helper, which have their own ggml builds.
 muse=build-native/llama
 cmake -S llama.cpp -B "$muse" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
     -DCMAKE_PROJECT_INCLUDE="$PWD/native/muse.cmake" \
     -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF \
     -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_APP=OFF \
+    -DLLAMA_BUILD_MTMD=ON -DLLAMA_SUBPROCESS=OFF -DMTMD_VIDEO=OFF \
     -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_ACCELERATE=ON -DGGML_OPENMP=OFF
-cmake --build "$muse" --target llama --parallel 6
+cmake --build "$muse" --target llama mtmd --parallel 6
 ggml="$muse/ggml/src"
 
 app="${QWEN_APP_PATH:-$app_name.app}"
@@ -72,15 +74,15 @@ mkdir -p "$bundle/Frameworks"
 ditto "$voice_framework" "$bundle/Frameworks/AneesVoiceKit.framework"
 codesign --force --sign "$sign_id" "$bundle/Frameworks/AneesVoiceKit.framework"
 
-cp native/LICENSE-ggml "$out/qwen.metal" "$out/AneesWiki.json" download-muse.sh "$bundle/Resources/"
+cp native/LICENSE-ggml "$out/qwen.metal" "$out/AneesWiki.json" download-muse.sh download-gemma.sh "$bundle/Resources/"
 cp llama.cpp/LICENSE "$bundle/Resources/LICENSE-llama.cpp"
 clang++ -std=c++17 -O3 -Wall -Wextra -fobjc-arc -I"$out" -framework Metal \
-    -Illama.cpp/include -Illama.cpp/ggml/include -framework MetalKit \
+    -Illama.cpp/include -Illama.cpp/ggml/include -Illama.cpp/tools/mtmd -framework MetalKit \
     -framework Cocoa -F"$voice_build/Build/Products/Release" -framework AneesVoiceKit \
     -Wl,-rpath,@executable_path/../Frameworks -DACCELERATE_NEW_LAPACK -framework Accelerate -framework AVFoundation \
     -framework CoreMedia -framework ImageIO -framework CoreGraphics -framework Vision \
     -framework PDFKit -larchive -lsqlite3 -I"$(xcrun --show-sdk-path)/usr/include/libxml2" \
-    -lcurl -lxml2 native/mac.mm "$muse/src/libllama.a" "$ggml/libggml.a" \
+    -lcurl -lxml2 native/mac.mm "$muse/tools/mtmd/libmtmd.a" "$muse/src/libllama.a" "$ggml/libggml.a" \
     "$ggml/libggml-cpu.a" "$ggml/ggml-metal/libggml-metal.a" "$ggml/ggml-blas/libggml-blas.a" \
     "$ggml/libggml-base.a" -o "$bundle/MacOS/Anees"
 codesign --force --sign "$sign_id" "$app"

@@ -158,6 +158,27 @@ static void test(NSURL *dir) {
     check(!qwen_history::payload(muse),"Accepted invalid Muse token");
     muse[@"tokens"]=tokens;
     check(!qwen_history::payload(muse),"Accepted Qwen tokens for Muse");
+    NSMutableDictionary *gemma=[empty mutableCopy];
+    gemma[@"id"]=NSUUID.UUID.UUIDString;
+    gemma[@"gemmaFormat"]=@"QAT Q4_K_XL";
+    int gemmaIDs[]={2,105,106,262143};
+    gemma[@"tokens"]=[NSData dataWithBytes:gemmaIDs length:sizeof(gemmaIDs)];
+    expectSave(first,gemma);
+    auto resumed=[second load:gemma[@"id"] error:nil];
+    check([resumed[@"gemmaFormat"] isEqual:gemma[@"gemmaFormat"]] && !resumed[@"museFormat"] &&
+          [resumed[@"tokens"] isEqual:gemma[@"tokens"]],"Lost Gemma model or tokens");
+    check([first remove:gemma[@"id"] revision:1 error:nil],"Removing test Gemma record");
+    gemma[@"museFormat"]=@"IQ2_XS";
+    check(!qwen_history::payload(gemma),"Accepted two model families");
+    [gemma removeObjectForKey:@"museFormat"];
+    gemma[@"visuals"]=@[];
+    check(!qwen_history::payload(gemma),"Accepted Gemma visual features");
+    [gemma removeObjectForKey:@"visuals"];
+    gemmaIDs[3]=262144;
+    gemma[@"tokens"]=[NSData dataWithBytes:gemmaIDs length:sizeof(gemmaIDs)];
+    check(!qwen_history::payload(gemma),"Accepted invalid Gemma token");
+    gemma[@"tokens"]=tokens;
+    check(!qwen_history::payload(gemma),"Accepted Qwen tokens for Gemma");
 
     // Bypass save to exercise defensive validation on reads as well as writes.
     int negative=-1,invalid=248320;

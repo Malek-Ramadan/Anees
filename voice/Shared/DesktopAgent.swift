@@ -2038,7 +2038,7 @@ struct AgentStep: Equatable {
             if object["y"] == nil { object["y"] = xArr[1] }
         }
 
-        let rawKind: String
+        var rawKind: String
         switch rawAction {
         case "finish", "complete", "completed": rawKind = "done"
         case "left_click", "tap": rawKind = "click"
@@ -2065,6 +2065,15 @@ struct AgentStep: Equatable {
             rawKind = "office_query"
         case "open": rawKind = object["url"] != nil ? "open_url" : "open_app"
         default: rawKind = rawAction
+        }
+        // Models mix up {"action":"key","key":"escape"} and
+        // {"action":"hotkey","keys":["escape"]}. Both still get validated below.
+        if rawKind == "key" || rawKind == "hotkey", object["key"] == nil {
+            let keys = (object["keys"] as? [String]) ?? (object["keys"] as? String)?.split(separator: "+").map(String.init) ?? []
+            if keys.count == 1 {
+                rawKind = "key"
+                object["key"] = keys[0]
+            } else if keys.count > 1 { rawKind = "hotkey" }
         }
         let thought = ((object["thought"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let boundedThought = String(thought.prefix(200))

@@ -2,19 +2,20 @@
 
 ## Versions and model limits
 
-The default model in both apps is Qwen4-35B-A3B. Anees.app 2.9 defaults to `Q4_K_M`. Anees IQ3.app 2.7 defaults to `IQ3`. Qwen4 also supports `IQ2` (2-bit). In Model Settings, either app can switch to Muse Glimmer 1.5 30B with `Q4_K_M`, `IQ3_S` or `IQ2_XS`. Both models offer Hybrid, Core in RAM and Full model in RAM, subject to available files and memory. Both apps require macOS 15.0 or later.
+The default model in both apps is Qwen4-35B-A3B. Anees.app 2.9 defaults to `Q4_K_M`. Anees IQ3.app 2.7 defaults to `IQ3`. Qwen4 also supports `IQ2` (2-bit). In Model Settings, either app can switch to Muse Glimmer 1.5 30B with `Q4_K_M`, `IQ3_S` or `IQ2_XS`, or to Gemma 4 E4B with `QAT Q4_K_XL`. All three models offer Hybrid, Core in RAM and Full model in RAM, subject to available files and memory. Both apps require macOS 15.0 or later.
 
 - The native session defaults to 32,768 tokens. Think defaults to 2,048 reasoning tokens.
 - Qwen4 has 40 layers, 8 routed experts per token per layer, 248,320 vocabulary entries and a maximum batch of 8 tokens.
 - Qwen4’s 4-bit Hybrid adaptive buffer budget targets 5 GB and has a ceiling of 7.6 GB. This only covers model buffers.
 - Muse Glimmer runs its dense network in llama.cpp without an expert cache.
+- Gemma 4 E4B also runs in llama.cpp, with a draft head and a vision projector for Voice.
 - A message accepts up to 4 files.
 
 ## App diagnostics
 
 Invoke one flag at a time on the executable inside the app bundle. The live web test makes network requests. Some checks require the local models or extra fixtures.
 
-`--check-chat`, `--check-export`, `--check-export-live`, `--check-files`, `--check-history`, `--check-markdown`, `--check-memory`, `--check-models`, `--check-muse`, `--check-speech`, `--check-ui`, `--check-voice`, `--check-voice-live`, `--check-voice-vision`, `--check-web`, `--check-web-live`, `--check-wiki`, `--check-wiki-live`.
+`--check-chat`, `--check-export`, `--check-export-live`, `--check-files`, `--check-gemma`, `--check-history`, `--check-markdown`, `--check-memory`, `--check-models`, `--check-muse`, `--check-speech`, `--check-ui`, `--check-voice`, `--check-voice-live`, `--check-voice-vision`, `--check-web`, `--check-web-live`, `--check-wiki`, `--check-wiki-live`.
 
 ## Command line flags
 
@@ -49,6 +50,7 @@ Review `wiki/engine.md` when these files change.
 - `native/engine.h`
 - `native/eval.h`
 - `native/experts.h`
+- `native/gemma.h`
 - `native/iq-tables.metal`
 - `native/layout.py`
 - `native/moe-iq2.metal`
@@ -178,6 +180,7 @@ Review `wiki/development.md` when these files change.
 - `bench-server.sh`
 - `build-m4.sh`
 - `build-native.sh`
+- `download-gemma.sh`
 - `download-model.sh`
 - `download-muse.sh`
 - `mac-check.sh`

@@ -4,10 +4,17 @@
 // Each bundle remembers its own choice. Settings saved before the model
 // picker used the same quantization keys and always referred to Qwen4.
 static constexpr Quant panelFormats[]={Quant::Q4,Quant::IQ3,Quant::IQ2};
+// Gemma is small enough to stay loaded, which avoids replaying the chat.
+static ModelConfig gemmaChoice(){
+    ModelConfig value{defaultQuant,LoadMode::Core,ModelFamily::Gemma};
+    if(!value.fits(NSProcessInfo.processInfo.physicalMemory)) value.mode=LoadMode::Hybrid;
+    return value;
+}
 static ModelConfig savedModel(NSUserDefaults *defaults){
     NSDictionary *saved=[defaults dictionaryForKey:@"AneesModel"];
     ModelConfig config;
     if([saved[@"family"] isEqual:@"muse"]) config.family=ModelFamily::Muse;
+    if([saved[@"family"] isEqual:@"gemma"]) config.family=ModelFamily::Gemma;
     for(auto q:panelFormats) if([saved[@"quant"] isEqual:@(quantName(q))]) config.quant=q;
     if([saved[@"load"] isEqual:@"core"]) config.mode=LoadMode::Core;
     if([saved[@"load"] isEqual:@"full"]) config.mode=LoadMode::Full;
@@ -15,34 +22,41 @@ static ModelConfig savedModel(NSUserDefaults *defaults){
 }
 static void saveModel(NSUserDefaults *defaults,ModelConfig config){
     NSString *mode=config.streamed()?@"hybrid":config.mode==LoadMode::Core?@"core":@"full";
-    [defaults setObject:@{@"family":config.muse()?@"muse":@"qwen",
+    [defaults setObject:@{@"family":config.gemma()?@"gemma":config.muse()?@"muse":@"qwen",
                           @"quant":@(quantName(config.quant)),@"load":mode} forKey:@"AneesModel"];
 }
 
 // Transfers belong to the app, not to a settings sheet. Only the main
 // thread accesses this state, including after the original sheet closes.
-struct MuseDownload {
+struct ModelDownload {
     NSTask *task=nil;
     NSString *error=nil;
 };
-static MuseDownload &museDownload(Quant quant){
-    static std::unordered_map<Quant,MuseDownload> downloads;
-    return downloads[quant];
+static ModelDownload &modelDownload(ModelConfig value){
+    static std::unordered_map<int,ModelDownload> downloads;
+    return downloads[value.gemma()?-1:int(value.quant)];
 }
-static bool missingMuseFile(ModelConfig value){
+// Files that the installers can fetch. The language model comes last.
+static vector<q4::FileInfo> downloadFiles(ModelConfig value){
+    if(value.gemma()) return {gemmaDraft,gemmaVision,gemmaModel};
+    if(value.muse()) return {value.museFile().file};
+    return {};
+}
+static bool missingModelFile(ModelConfig value){
     struct stat st;
-    return value.muse() && lstat(value.museFile().file.path,&st)<0 && errno==ENOENT;
+    for(const auto &file:downloadFiles(value)) if(lstat(file.path,&st)<0 && errno==ENOENT) return true;
+    return false;
 }
-static bool museDownloading(ModelConfig value){
-    if(museDownload(value.quant).task) return true;
+static bool modelDownloading(ModelConfig value){
+    if(modelDownload(value).task) return true;
     // Another Anees edition or a terminal may own the installer's lock.
-    auto lock=[@(value.museFile().file.path) stringByAppendingString:@".lock"];
+    auto lock=[@(downloadFiles(value).back().path) stringByAppendingString:@".lock"];
     struct stat st;
     if(lstat(lock.fileSystemRepresentation,&st) || !S_ISREG(st.st_mode) || st.st_size>32) return false;
     NSInteger pid=[NSString stringWithContentsOfFile:lock encoding:NSASCIIStringEncoding error:nil].integerValue;
     return pid>1 && pid<=INT_MAX && (!kill(pid_t(pid),0) || errno==EPERM);
 }
-static NSString *museDownloadError(int code){
+static NSString *modelDownloadError(int code){
     switch(code){
         case 0: case 3: return nil; // Installed or another process owns the transfer.
         case 4: return @"Free space for the download plus 5 GiB, then try again.";
@@ -51,12 +65,12 @@ static NSString *museDownloadError(int code){
         default: return @"Download interrupted. Check your connection and folder permissions.";
     }
 }
-static NSTask *museInstaller(ModelConfig value){
-    auto script=[NSBundle.mainBundle pathForResource:@"download-muse" ofType:@"sh"];
-    if(!script || !value.muse()) return nil;
+static NSTask *modelInstaller(ModelConfig value){
+    auto script=[NSBundle.mainBundle pathForResource:value.gemma()?@"download-gemma":@"download-muse" ofType:@"sh"];
+    if(!script || value.qwen()) return nil;
     auto task=[NSTask new];
     task.executableURL=[NSURL fileURLWithPath:@"/bin/bash"];
-    task.arguments=@[script,@(value.museFile().key)];
+    task.arguments=value.gemma()?@[script]:@[script,@(value.museFile().key)];
     task.environment=@{@"PATH":@"/usr/bin:/bin:/usr/sbin:/sbin"};
     task.standardInput=task.standardOutput=task.standardError=NSFileHandle.fileHandleWithNullDevice;
     return task;
@@ -75,13 +89,14 @@ static NSTask *museInstaller(ModelConfig value){
     NSTextField *estimates[3],*details[3],*note,*modelDetail,*formatDetail;
     NSString *problem;
     ModelConfig initial;
+    Quant quant;
     BOOL alreadyLoaded;
 }
 - (instancetype)initWithConfig:(ModelConfig)config loaded:(BOOL)loaded {
     constexpr CGFloat width=506,height=500;
     if(!(self=[super initWithContentRect:NSMakeRect(0,0,width,height) styleMask:NSWindowStyleMaskTitled
                                 backing:NSBackingStoreBuffered defer:NO])) return nil;
-    initial=config; alreadyLoaded=loaded;
+    initial=config; alreadyLoaded=loaded; quant=config.quant;
     self.releasedWhenClosed=NO;
     self.title=@"Model Settings";
     auto place=[&](NSView *view,CGFloat x,CGFloat y,CGFloat w,CGFloat h){
@@ -98,30 +113,29 @@ static NSTask *museInstaller(ModelConfig value){
     auto ramLabel=label(ram,12,NSFontWeightRegular,secondary);
     ramLabel.alignment=NSTextAlignmentRight;
     place(ramLabel,108,17,width-132,18);
-    ModelConfig qwen,muse;
+    ModelConfig qwen,muse,gemma;
     muse.family=ModelFamily::Muse;
-    model=[NSSegmentedControl segmentedControlWithLabels:@[@(qwen.name()),@(muse.name())]
+    gemma.family=ModelFamily::Gemma;
+    model=[NSSegmentedControl segmentedControlWithLabels:@[@(qwen.name()),@(muse.name()),@(gemma.name())]
         trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(changeModel:)];
     model.segmentDistribution=NSSegmentDistributionFillEqually;
     model.controlSize=NSControlSizeLarge;
     model.accessibilityLabel=@"Model";
     [model setTag:NSInteger(ModelFamily::Qwen) forSegment:0];
     [model setTag:NSInteger(ModelFamily::Muse) forSegment:1];
+    [model setTag:NSInteger(ModelFamily::Gemma) forSegment:2];
     [model selectSegmentWithTag:NSInteger(config.family)];
     place(model,21,37,width-42,34);
     modelDetail=label(@"",12,NSFontWeightRegular,secondary);
     place(modelDetail,24,74,width-48,18);
     heading(@"Quantization",104);
     format=[NSSegmentedControl new];
-    format.segmentCount=std::size(panelFormats);
     format.trackingMode=NSSegmentSwitchTrackingSelectOne;
     format.target=self;
     format.action=@selector(changeFormat:);
     format.segmentDistribution=NSSegmentDistributionFillEqually;
     format.controlSize=NSControlSizeLarge;
     format.accessibilityLabel=@"Quantization";
-    for(NSInteger i=0;i<format.segmentCount;++i) [format setTag:NSInteger(panelFormats[i]) forSegment:i];
-    [format selectSegmentWithTag:NSInteger(config.quant)];
     place(format,21,125,width-42,34);
     formatDetail=label(@"",12,NSFontWeightRegular,secondary);
     place(formatDetail,24,162,width-48,18);
@@ -162,22 +176,37 @@ static NSTask *museInstaller(ModelConfig value){
 - (ModelConfig)selection {
     ModelConfig value;
     if(model.selectedSegment>=0) value.family=ModelFamily([model tagForSegment:model.selectedSegment]);
-    if(format.selectedSegment>=0) value.quant=Quant([format tagForSegment:format.selectedSegment]);
+    value.quant=quant;
     for(int i=0;i<3;++i) if(modes[i].state==NSControlStateValueOn) value.mode=LoadMode(i);
     return value;
 }
 - (void)changeModel:(id)sender {
     auto value=[self selection];
+    // Start a switch to Gemma with its faster loading mode.
+    if(sender && value.gemma() && !initial.gemma())
+        for(int i=0;i<3;++i) modes[i].state=i==int(gemmaChoice().mode)?NSControlStateValueOn:NSControlStateValueOff;
     modelDetail.stringValue=value.family==initial.family?
         @"Changing quantization or loading keeps your current chat.":
         @"Switching models starts a new chat. Saved chats stay in History.";
     model.accessibilityHelp=modelDetail.stringValue;
+    // Gemma has one format. Remember the Qwen4 or Muse choice meanwhile.
+    format.segmentCount=value.gemma()?1:NSInteger(std::size(panelFormats));
     for(NSInteger i=0;i<format.segmentCount;++i){
-        value.quant=panelFormats[i];
+        if(!value.gemma()) value.quant=panelFormats[i];
+        [format setTag:NSInteger(value.quant) forSegment:i];
+        if(value.gemma()){
+            [format setLabel:@"QAT Q4_K_XL · 4-bit" forSegment:i];
+            continue;
+        }
         int bits=value.quant==Quant::Q4?4:value.quant==Quant::IQ3?3:2;
         [format setLabel:[NSString stringWithFormat:@"%s · %d-bit",value.formatName(),bits] forSegment:i];
     }
-    NSArray *help=value.muse()?
+    [format selectSegmentWithTag:NSInteger(quant)];
+    NSArray *help=value.gemma()?
+        @[@"Read weights as needed. Release them after each reply.",
+          @"Keep the network ready. Read the per-layer embeddings from SSD.",
+          @"Preload all weights, including the per-layer embeddings."]:
+        value.muse()?
         @[@"Read weights as needed. Release them after each reply.",
           @"Preload the layers. Read embeddings and output weights as needed.",
           @"Preload all weights, including embeddings and output weights."]:
@@ -191,13 +220,15 @@ static NSTask *museInstaller(ModelConfig value){
     [self changeFormat:nil];
 }
 - (void)changeFormat:(id)sender {
+    if(sender && format.selectedSegment>=0) quant=Quant([format tagForSegment:format.selectedSegment]);
     auto value=[self selection];
-    formatDetail.stringValue=value.muse()?@"Muse reads text and documents. Choose Qwen4 for images and video.":
+    formatDetail.stringValue=value.gemma()?@"Voice and Copilot can see the screen. In chat, Gemma reads text and documents.":
+        value.muse()?@"Muse reads text and documents. Choose Qwen4 for images and video.":
         value.quant==Quant::Q4?@"Routed experts use Q4_K for all three projections.":
         value.quant==Quant::IQ3?@"Routed experts use IQ3_XXS for gate and up, and IQ3_S for down.":
         @"Routed experts use IQ2_XS for gate and up, and IQ3_XXS for down.";
     format.accessibilityHelp=formatDetail.stringValue;
-    bool missing=missingMuseFile(value);
+    bool missing=missingModelFile(value);
     problem=nil;
     try {value.verifyFiles();}
     catch(const std::exception &e){problem=[NSString stringWithUTF8String:e.what()];}
@@ -208,16 +239,17 @@ static NSTask *museInstaller(ModelConfig value){
         poll=[NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer){
             AneesModelPanel *panel=owner;
             if(!panel) [timer invalidate];
-            else if(missingMuseFile(panel.selection)) [panel showDownload];
+            else if(missingModelFile(panel.selection)) [panel showDownload];
             else [panel changeFormat:nil]; // Verify the finished file before enabling Apply.
         }];
     }
-    estimates[0].stringValue=@"Recommended";
+    estimates[0].stringValue=value.gemma()?@"Lowest memory use":@"Recommended";
     for(int i=1;i<3;++i){
         ModelConfig option{value.quant,LoadMode(i),value.family};
         modes[i].enabled=option.fits(NSProcessInfo.processInfo.physicalMemory);
         const double gib=option.preloadBytes()/double(ModelConfig::GiB);
-        estimates[i].stringValue=modes[i].enabled?[NSString stringWithFormat:@"%.1f GiB",gib]:
+        estimates[i].stringValue=modes[i].enabled?
+            [NSString stringWithFormat:value.gemma() && i==1?@"Recommended  ·  %.1f GiB":@"%.1f GiB",gib]:
             [NSString stringWithFormat:@"%.1f GiB  ·  needs %.0f GiB installed",gib,ceil(gib+4)];
         modes[i].toolTip=estimates[i].stringValue;
         if(!modes[i].enabled && modes[i].state==NSControlStateValueOn){
@@ -237,7 +269,7 @@ static NSTask *museInstaller(ModelConfig value){
     if(problem) note.stringValue=problem;
     else if(value.streamed())
         note.stringValue=@"Hybrid releases weights after each reply. Anees loads the selected model when you send a message.";
-    else if(alreadyLoaded && initial.family==value.family && initial.mode==value.mode && initial.quant==value.quant)
+    else if(alreadyLoaded && initial.family==value.family && initial.mode==value.mode && (value.gemma() || initial.quant==value.quant))
         note.stringValue=@"Weights are already loaded for this chat. Switch to Hybrid or start a new chat to release them.";
     else {
         HotBudget vm;
@@ -253,12 +285,17 @@ static NSTask *museInstaller(ModelConfig value){
 }
 - (void)showDownload {
     auto value=[self selection];
-    auto &state=museDownload(value.quant);
-    const auto &file=value.museFile().file;
-    auto part=[@(file.path) stringByAppendingString:@".part"];
-    auto bytes=[NSFileManager.defaultManager attributesOfItemAtPath:part error:nil].fileSize;
-    double total=file.size/1e9,fraction=std::min(bytes/double(file.size),1.0);
-    bool active=museDownloading(value);
+    auto &state=modelDownload(value);
+    unsigned long long bytes=0,size=0;
+    for(const auto &file:downloadFiles(value)){
+        auto manager=NSFileManager.defaultManager;
+        auto part=[@(file.path) stringByAppendingString:@".part"];
+        bytes+=[manager attributesOfItemAtPath:@(file.path) error:nil].fileSize?:
+               [manager attributesOfItemAtPath:part error:nil].fileSize;
+        size+=file.size;
+    }
+    double total=size/1e9,fraction=std::min(bytes/double(size),1.0);
+    bool active=modelDownloading(value);
     download.hidden=active;
     progress.hidden=!active;
     cancel.title=active?@"Close":@"Cancel";
@@ -267,29 +304,28 @@ static NSTask *museInstaller(ModelConfig value){
         state.error=nil;
         progress.doubleValue=fraction;
         note.stringValue=[NSString stringWithFormat:@"%@   ·   %.1f%% of %.1f GB   ·   Hugging Face\nYou can close settings and keep chatting.",
-            bytes>=file.size?@"Verifying file…":@"Downloading…",100*fraction,total];
+            bytes>=size?@"Verifying file…":@"Downloading…",100*fraction,total];
     }else{
-        download.title=bytes>=file.size?@"Verify file":bytes?@"Resume download":
+        download.title=bytes>=size?@"Verify file":bytes?@"Resume download":
                        [NSString stringWithFormat:@"Download · %.1f GB",total];
         NSString *status=bytes?[NSString stringWithFormat:@"%.1f%% of %.1f GB",100*fraction,total]:
                                [NSString stringWithFormat:@"%.1f GB",total];
         if(state.error) note.textColor=NSColor.systemOrangeColor;
-        note.stringValue=[NSString stringWithFormat:@"Muse Glimmer 1.5 %s   ·   %@   ·   Hugging Face\n%@",
-            value.formatName(),status,state.error?:@"Anees checks the file before you can apply this setting."];
+        note.stringValue=[NSString stringWithFormat:@"%s %s   ·   %@   ·   Hugging Face\n%@",
+            value.name(),value.formatName(),status,state.error?:@"Anees checks the file before you can apply this setting."];
     }
     note.toolTip=note.stringValue;
 }
 - (void)startDownload:(NSButton *)sender {
     auto value=[self selection];
-    if(sender!=download || !poll || !missingMuseFile(value) || museDownloading(value)) return;
-    auto &state=museDownload(value.quant);
-    auto task=museInstaller(value);
-    auto quant=value.quant;
+    if(sender!=download || !poll || !missingModelFile(value) || modelDownloading(value)) return;
+    auto &state=modelDownload(value);
+    auto task=modelInstaller(value);
     task.terminationHandler=^(NSTask *finished){
         dispatch_async(dispatch_get_main_queue(),^{
-            auto &transfer=museDownload(quant);
+            auto &transfer=modelDownload(value);
             transfer.task=nil;
-            transfer.error=museDownloadError(finished.terminationReason==NSTaskTerminationReasonExit?
+            transfer.error=modelDownloadError(finished.terminationReason==NSTaskTerminationReasonExit?
                                              finished.terminationStatus:1);
         });
     };

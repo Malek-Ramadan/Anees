@@ -2,7 +2,7 @@
 
 ## Choosing how to run Anees
 
-For questions about Anees itself, use the Mac app. The app combines its local wiki with a chat interface, optional saved memories, file attachments, web retrieval and conversation history. The native terminal tools run the Qwen4 engine directly. The Muse selector is in the Mac apps. They have their own in-process conversation and do not load the app’s wiki, settings or saved chats.
+For questions about Anees itself, use the Mac app. The app combines its local wiki with a chat interface, optional saved memories, file attachments, web retrieval and conversation history. The native terminal tools run the Qwen4 engine directly. The Muse and Gemma selectors are in the Mac apps. They have their own in-process conversation and do not load the app’s wiki, settings or saved chats.
 
 The native Model Context Protocol (MCP) connector lets a coding assistant ask the IQ3 engine for a second opinion. It runs over standard input and output. The native `--serve` mode (`./server-native.sh`) exposes the custom Metal Qwen4 engine over a loopback-only OpenAI-compatible HTTP API for VS Code coding agents such as Cline. The optional llama.cpp launchers provide a separate browser interface, HTTP APIs and other terminal experiments. Anees works without starting any of those servers.
 

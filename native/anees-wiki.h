@@ -53,11 +53,11 @@ static bool requested(NSString *text,qweb::Mode mode,bool wasWiki){
         "(?:من انت|انت مين|انت ايه|مين انت|اسمك ايه|ما اسمك|عرفني بنفسك|من هو انيس|مين انيس|"
         "كيف (?:تعمل|يعمل انيس|تشتغل)|ازاي (?:بتشتغل|شغال|بيشتغل انيس)|(?:بتشتغل|شغال|بيشتغل) ازاي|تقدر تعمل ايه|ماذا يمكنك ان تفعل)")) return true;
 
-    if(has(s,@"^(?:how (?:can|do) i|can i) (?:switch (?:models?|to (?:muse(?: glimmer(?: 1\\.5)?)?|qwen4))|(?:change|select|choose) (?:the |a |my )?model)[?!. ]*$")) return true;
+    if(has(s,@"^(?:how (?:can|do) i|can i) (?:switch (?:models?|to (?:muse(?: glimmer(?: 1\\.5)?)?|gemma(?: 4)?(?: e4b)?|qwen4))|(?:change|select|choose) (?:the |a |my )?model)[?!. ]*$")) return true;
     bool about=has(s,@"\\b(?:your|yourself|this (?:mac )?(?:app|application|assistant)|anees(?:'s|’s)?|(?:do|can|are|were|does|will) you)\\b|"
         "انيس|انت |التطبيق|نموذجك|معماريتك|ذاكرتك|بنيتك|قدراتك|بتستخدم|بتخزن|بتحفظ|بتفتكر|بتشتغل|بتعتمد|بياناتي");
     bool topic=has(s,@"\\b(?:architectur\\w*|design|internals?|stack|backend|implementation|components?|modules?|layers?|technolog\\w*|frameworks?|"
-        "models?|llms?|neural|weights|parameters|quantiz\\w*|hybrid|preload\\w*|qwen\\w*|muse|glimmer|iq[23]|iq2_xs|iq3_s|[234][- ]bit|q4_k_m|metal|gpu|cpu|ram|ssd|inference|experts?|"
+        "models?|llms?|neural|weights|parameters|quantiz\\w*|hybrid|preload\\w*|qwen\\w*|muse|glimmer|gemma|iq[23]|iq2_xs|iq3_s|[234][- ]bit|q4_k_m|metal|gpu|cpu|ram|ssd|inference|experts?|"
         "cache|token\\w*|context|built|coded|written|programming language|source code|build|version|engine|powered|know about yourself|under the hood|"
         "features?|capabilities|limits?|limitations|settings?|shortcuts?|documentation|wiki|offline|locally|privacy|private|data|internet|cloud|"
         "memories|memory|history|database|sqlite|save|store|storage|encrypt\\w*|recall|forget|learn|trained|thinking|reasoning|"
@@ -96,9 +96,12 @@ static NSArray<NSDictionary *> *rank(NSString *question,NSArray<NSString *> *pre
     // An explicit model in the question takes precedence over the active one.
     const bool namesQwen=has(s,@"\\bqwen\\w*\\b");
     const bool namesMuse=has(s,@"\\b(?:muse|glimmer)\\b") || (!namesQwen && has(s,@"\\biq3_s\\b"));
-    const bool muse=namesMuse || (config.muse() && !namesQwen);
-    const bool qwen=namesQwen || !muse;
-    const bool switching=has(s,@"\\b(?:switch|choose|select|change) (?:to |the |a |my )?(?:models?|muse|glimmer|qwen4)\\b");
+    const bool namesGemma=has(s,@"\\bgemma\\w*\\b");
+    const bool named=namesQwen || namesMuse || namesGemma;
+    const bool muse=named?namesMuse:config.muse();
+    const bool gemma=named?namesGemma:config.gemma();
+    const bool qwen=namesQwen || !(muse || gemma);
+    const bool switching=has(s,@"\\b(?:switch|choose|select|change) (?:to |the |a |my )?(?:models?|muse|glimmer|gemma|qwen4)\\b");
     NSMutableArray<NSString *> *hints=[NSMutableArray new];
     auto unrelated=[NSMutableSet new];
     auto hint=[&](NSString *pattern,NSString *title,bool applicable=true){
@@ -108,9 +111,12 @@ static NSArray<NSDictionary *> *rank(NSString *question,NSArray<NSString *> *pre
     hint(@"architectur|internals|components|under the hood|technology stack|implemented|built|design|how (?:do you|are you|does anees|is anees|does this app|you(?: are)?|anees|this app) (?:actually |really )?(?:work|function|operate|run)|معماري|بني[ةت]|هيكل|تصميم|مكونات|تعمل|تشتغل|بيشتغل|شغال|مبني", @"Application architecture");
     hint(@"architectur|layers?|network|\\b(?:muse|glimmer|models?|llms?|quantiz\\w*|iq[23]|iq2_xs|iq3_s|[234][- ]bit|q4_k_m|hybrid|preload\\w*|ram|experts?|moe)\\b|نموذج|موديل|معماري|طبقات|الرام|خبراء", @"Muse Glimmer 1.5 architecture and loading", muse);
     hint(@"\\b(?:install\\w*|download\\w*|missing|unavailable)\\b|تثبيت|تحميل", @"Install Muse Glimmer 1.5 on a Mac", muse);
+    hint(@"architectur|layers?|network|\\b(?:gemma|models?|llms?|quantiz\\w*|[234][- ]bit|hybrid|preload\\w*|ram)\\b|نموذج|موديل|معماري|طبقات|الرام", @"Gemma 4 E4B architecture and loading", gemma);
+    hint(@"\\b(?:speed|slow|fast|faster|draft|speculative)\\b", @"How Gemma reads and writes tokens quickly", gemma);
+    hint(@"\\b(?:install\\w*|download\\w*|missing|unavailable)\\b|تثبيت|تحميل", @"Install Gemma 4 E4B on a Mac", gemma);
     hint(@"architectur|layers?|network|معماري|طبقات", @"Qwen4 model architecture", qwen);
     hint(@"\\b(?:how (?:do you|are you|does anees|does this app|is anees|you(?: are)?|anees|this app) (?:actually |really |internally )?(?:work|working|works|run|operate|function)|inference|generate|respond|under the hood)\\b|تعمل|تشتغل|بيشتغل|شغال", @"How Anees works");
-    hint(@"\\b(?:model settings|quantiz\\w*|hybrid|ssd|preload\\w*|(?:load|loading) (?:the |your )?model|(?:core|model) in (?:ram|memory)|use (?:muse|qwen4)|switch to (?:iq[23]|q4|2[- ]bit))\\b", @"Choose quantization and loading in Model Settings");
+    hint(@"\\b(?:model settings|quantiz\\w*|hybrid|ssd|preload\\w*|(?:load|loading) (?:the |your )?model|(?:core|model) in (?:ram|memory)|use (?:muse|gemma|qwen4)|switch to (?:iq[23]|q4|2[- ]bit))\\b", @"Choose quantization and loading in Model Settings");
     hint(@"\\b(?:iq2|iq2_xs|2[- ]bit|two[- ]bit)\\b", @"IQ2 and mixed 2-bit quantization", qwen);
     hint(@"send a message|process messages|generate (?:a )?(?:reply|answer)|respond", @"What happens when I send a message?");
     hint(@"\\b(?:model|llm|quantiz\\w*|qwen\\w*|iq3|[34][- ]bit|q4_k_m)\\b|نموذج|موديل", @"Q4_K_M and IQ3 quantization", qwen);
@@ -147,7 +153,7 @@ static NSArray<NSDictionary *> *rank(NSString *question,NSArray<NSString *> *pre
         NSUInteger index=[hints indexOfObject:title];
         // Keep a keyword like IQ2 from adding the other model’s article.
         // Follow-ups can still reuse a previously requested model's heading.
-        if(index==NSNotFound && ([unrelated containsObject:title] || (muse && hints.count))){
+        if(index==NSNotFound && ([unrelated containsObject:title] || ((muse || gemma) && hints.count))){
             scores[title]=@0;
             continue;
         }

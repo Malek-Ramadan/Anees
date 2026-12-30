@@ -5,6 +5,17 @@
 
 namespace q4 {
 using MuseModel=std::unique_ptr<llama_model,decltype(&llama_model_free)>;
+// Muse and Gemma share one llama.cpp backend. Report only its errors.
+inline void startLlama(){
+    static const bool initialized=[]{
+        llama_log_set([](ggml_log_level level,const char *line,void *){
+            if(level==GGML_LOG_LEVEL_ERROR) fputs(line,stderr);
+        },nullptr);
+        llama_backend_init();
+        return true;
+    }();
+    (void)initialized;
+}
 
 // The three pinned Glimmer GGUFs have identical role IDs and BPE rules.
 // Tokenize untrusted content without parsing special tokens, including text
@@ -16,14 +27,7 @@ struct MuseTokenizer final : Tokenizer {
     const llama_vocab *vocab;
     string identity;
     explicit MuseTokenizer(const char *path,string note):identity(std::move(note)){
-        static const bool initialized=[]{
-            llama_log_set([](ggml_log_level level,const char *line,void *){
-                if(level==GGML_LOG_LEVEL_ERROR) fputs(line,stderr);
-            },nullptr);
-            llama_backend_init();
-            return true;
-        }();
-        (void)initialized;
+        startLlama();
         auto params=llama_model_default_params();
         params.vocab_only=true;
         metadata.reset(llama_model_load_from_file(path,params));

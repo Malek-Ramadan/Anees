@@ -4,7 +4,7 @@
 #import <AneesVoiceKit/AneesVoiceKit-Swift.h>
 @class AVMacVoiceProvider;
 #include "chat.h"
-#include "muse.h"
+#include "gemma.h"
 #include "transcript.h"
 #include "history.h"
 #include "history-panel.h"
@@ -158,7 +158,7 @@ static NSButton *button(NSString *title,id target,SEL action){
 - (void)endVoice:(id)sender;
 - (void)finishVoice;
 - (BOOL)checkVoice;
-- (BOOL)checkVoiceVision;
+- (BOOL)checkVoiceVision:(NSString *)family;
 - (BOOL)checkVoiceLive:(NSString *)identifier;
 @end
 
@@ -223,9 +223,9 @@ static NSButton *button(NSString *title,id target,SEL action){
             for(QwenAttachment *f in pendingFiles) if(qfiles::isVideo(f.url.pathExtension)) movie=YES;
             line=movie?@"Local files  ·  Video frames + local speech transcription  ·  Web off":@"Local files  ·  Web off  ·  Extracted content saved in this chat";
             if(exportReq.active()) line=[line stringByAppendingFormat:@"  ·  %@",qexport::previewLabel(exportReq)];
-            if(modelConfig.muse()) for(QwenAttachment *f in pendingFiles){
+            if(!modelConfig.qwen()) for(QwenAttachment *f in pendingFiles){
                 if(f.image || !qfiles::isDocument(f.url.pathExtension.lowercaseString)){
-                    line=@"Choose Qwen4 for images and videos, or remove them to use Muse.";
+                    line=[NSString stringWithFormat:@"Choose Qwen4 for images and videos, or remove them to use %s.",modelConfig.name()];
                     ink=NSColor.systemOrangeColor;
                     break;
                 }
@@ -341,12 +341,12 @@ static NSButton *button(NSString *title,id target,SEL action){
 - (void)refreshModel {
     NSString *name=@(modelConfig.formatName());
     NSString *mode=modelConfig.streamed()?@"Hybrid":modelConfig.mode==LoadMode::Core?@"Core RAM":@"Full RAM";
-    modelButton.title=[NSString stringWithFormat:@"%@ · %@ · %@",modelConfig.muse()?@"Muse 1.5":@"Qwen4",name,mode];
+    modelButton.title=[NSString stringWithFormat:@"%@ · %@ · %@",modelConfig.gemma()?@"Gemma 4":modelConfig.muse()?@"Muse 1.5":@"Qwen4",name,mode];
     window.title=[NSString stringWithFormat:@"Anees — %s · %@ · %s",modelConfig.name(),name,modeName(modelConfig.mode)];
     modelButton.toolTip=@"Model Settings (⌘,) — Choose a model, quantization and loading mode.";
     modelButton.accessibilityLabel=[@"Model Settings, " stringByAppendingString:modelButton.title];
-    cacheItem.hidden=modelConfig.muse();
-    if(modelConfig.muse()) return;
+    cacheItem.hidden=!modelConfig.qwen();
+    if(!modelConfig.qwen()) return;
     BOOL q4=modelConfig.quant==Quant::Q4;
     cacheItem.title=q4?@"Adaptive Memory Cache":@"Use Reclaimable Cache";
     const size_t spareBytes=ExpertFormat(modelConfig.quant).perExpert*ExpertCache::layers*SpareBudget::iqSlots;
@@ -709,7 +709,7 @@ static NSButton *button(NSString *title,id target,SEL action){
     if(item.action==@selector(openVoice:)) return !running && !voiceSession && !window.attachedSheet;
     if(voiceSession && item.target==self) return NO;
     if(item.action==@selector(showModelSettings:)) return !running && !window.attachedSheet;
-    if(item.action==@selector(toggleCache:)) return !modelConfig.muse() && modelConfig.streamed() && !window.attachedSheet;
+    if(item.action==@selector(toggleCache:)) return modelConfig.qwen() && modelConfig.streamed() && !window.attachedSheet;
     if(item.action==@selector(toggleMemory:)) item.state=[self memoryEnabled]?NSControlStateValueOn:NSControlStateValueOff;
     if(item.action==@selector(toggleMemory:) || item.action==@selector(rememberFact:) ||
        item.action==@selector(forgetCategory:) || item.action==@selector(forgetAllMemories:))
@@ -852,7 +852,7 @@ static NSButton *button(NSString *title,id target,SEL action){
     }];
 }
 - (void)toggleCache:(NSMenuItem *)item {
-    if(modelConfig.muse() || !modelConfig.streamed()) return;
+    if(!modelConfig.qwen() || !modelConfig.streamed()) return;
     item.state=item.state==NSControlStateValueOn?NSControlStateValueOff:NSControlStateValueOn;
 }
 - (void)requestAnswer:(id)sender {
@@ -893,7 +893,7 @@ static NSButton *button(NSString *title,id target,SEL action){
     }
     BOOL thinking=think.state==NSControlStateValueOn;
     const unsigned requested=unsigned(reasoningMenu.selectedTag);
-    BOOL spare=!modelConfig.muse() && modelConfig.streamed() && cacheItem.state==NSControlStateValueOn;
+    BOOL spare=modelConfig.qwen() && modelConfig.streamed() && cacheItem.state==NSControlStateValueOn;
     stopped=false; answerRequested=false;
     running=YES; voiceButton.enabled=NO; modelButton.enabled=clear.enabled=think.enabled=copy.enabled=exportButton.enabled=historyButton.enabled=memoryButton.enabled=webMenu.enabled=NO;
     [self refreshFiles];
@@ -938,7 +938,8 @@ static NSButton *button(NSString *title,id target,SEL action){
         }
         if(!tokenizer){
             auto identity=qwiki::identity(modelConfig);
-            if(modelConfig.muse()) tokenizer=std::make_unique<MuseTokenizer>(modelConfig.museFile().file.path,identity);
+            if(modelConfig.gemma()) tokenizer=std::make_unique<GemmaTokenizer>(gemmaModel.path,identity);
+            else if(modelConfig.muse()) tokenizer=std::make_unique<MuseTokenizer>(modelConfig.museFile().file.path,identity);
             else tokenizer=std::make_unique<Tokenizer>(tokenizerFile(modelConfig.quant).path,identity);
         }
         auto cancel=[self]{return bool(self->stopped);};
@@ -969,8 +970,10 @@ static NSButton *button(NSString *title,id target,SEL action){
         if(!session || (session->tokens.empty() && session->o.thinking!=bool(thinking))){
             Options o; o.thinking=thinking; o.timings=false; o.greedy=greedyForChecks;
             o.seed=std::random_device{}();
-            if(modelConfig.muse()){
-                if(priorVisuals.count) throw runtime_error("Select Qwen4 to restore visual context.");
+            if(!modelConfig.qwen() && priorVisuals.count) throw runtime_error("Select Qwen4 to restore visual context.");
+            if(modelConfig.gemma())
+                session=std::make_unique<GemmaSession>(modelConfig,dynamic_cast<GemmaTokenizer &>(*tokenizer),o);
+            else if(modelConfig.muse()){
                 session=std::make_unique<MuseSession>(modelConfig,dynamic_cast<MuseTokenizer &>(*tokenizer),o);
             }else{
                 if(!engine) engine=std::make_unique<Engine>(o.ctx,true,modelConfig);
@@ -1152,7 +1155,7 @@ static NSButton *button(NSString *title,id target,SEL action){
                     (stats.transition==ReplyBudget::Switch::Requested?@"Answer now selected":@"Reasoning");
                 self->status.toolTip=[NSString stringWithFormat:@"%@  ·  %u tokens",phase,stats.reasoningTokens];
             }
-            if(!self->modelConfig.muse() && self->modelConfig.streamed() && self->modelConfig.quant==Quant::Q4){
+            if(self->modelConfig.qwen() && self->modelConfig.streamed() && self->modelConfig.quant==Quant::Q4){
                 NSString *memory=[NSString stringWithFormat:@"Peak model buffer budget %.2f GB\n%zu expert reads served by the adaptive cache. Active weights released.",
                                   stats.peakBudgetBytes/1e9,stats.spareHits];
                 self->status.toolTip=self->status.toolTip.length ?
@@ -1205,9 +1208,9 @@ int main(int argc,char **argv){
         NSApplication *app=NSApplication.sharedApplication;
         __attribute__((objc_precise_lifetime)) LocalChat *delegate=[LocalChat new];
         app.delegate=delegate;
-        if(argc==2 && string(argv[1])=="--check-voice-vision"){
+        if(argc>=2 && string(argv[1])=="--check-voice-vision"){
             [delegate setup];
-            return [delegate checkVoiceVision]?0:19;
+            return [delegate checkVoiceVision:argc==3?@(argv[2]):nil]?0:19;
         }
         if(argc==2 && string(argv[1])=="--check-voice"){
             [delegate setup];
@@ -1233,6 +1236,16 @@ int main(int argc,char **argv){
                 mode=="hybrid"?LoadMode::Hybrid:mode=="core"?LoadMode::Core:LoadMode::Full,ModelFamily::Muse};
             try {return [delegate checkMuse:choice]?0:16;}
             catch(const std::exception &e){std::cerr<<e.what()<<"\n";return 16;}
+        }
+        if(argc>=2 && string(argv[1])=="--check-gemma"){
+            [delegate setup];
+            string mode=argc>2?argv[2]:"core";
+            if(argc>3 || (mode!="hybrid" && mode!="core" && mode!="full")){
+                std::cerr<<"--check-gemma [hybrid|core|full]\n"; return 21;
+            }
+            ModelConfig choice{Quant::Q4,mode=="hybrid"?LoadMode::Hybrid:mode=="core"?LoadMode::Core:LoadMode::Full,ModelFamily::Gemma};
+            try {return [delegate checkGemma:choice]?0:21;}
+            catch(const std::exception &e){std::cerr<<e.what()<<"\n";return 21;}
         }
         if(argc==2 && (string(argv[1])=="--check-wiki" || string(argv[1])=="--check-wiki-live")){
             [delegate setup];

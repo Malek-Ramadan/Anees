@@ -935,6 +935,7 @@ final class LiveDesktop: ObservableObject {
     let controls: Bool
     let systemAudio: Bool
     let visual: Bool
+    let imageArea: VoiceImageArea
     let agentMode: Bool
     let agentAutoRun: Bool
     @Published private(set) var preview: CGImage?
@@ -963,10 +964,11 @@ final class LiveDesktop: ObservableObject {
     private var pump: Task<Void, Never>?
     var onError: ((String) -> Void)?
 
-    init(provider: AneesVoiceProvider, visual: Bool, systemAudio: Bool, controls: Bool,
+    init(provider: AneesVoiceProvider, visual: Bool, imageArea: VoiceImageArea = .qwen, systemAudio: Bool, controls: Bool,
          agentMode: Bool = false, agentAutoRun: Bool = false) {
         self.provider = provider
         self.visual = visual
+        self.imageArea = imageArea
         self.controls = controls
         self.systemAudio = systemAudio
         self.agentMode = agentMode
@@ -1115,7 +1117,8 @@ final class LiveDesktop: ObservableObject {
         defer { processing = false }
         let visual = self.visual
         let isAgent = self.agentMode
-        let maxArea: Double = isAgent ? (highDetail ? 98304.0 : 49152.0) : 147456.0
+        let areaLimit = imageArea.largest
+        let maxArea = isAgent ? (highDetail ? imageArea.detail : imageArea.step) : imageArea.question
         let imgW = frame.image.width
         let imgH = frame.image.height
         let axTarget = DesktopAccessibility.currentTarget(for: frame.display)
@@ -1144,7 +1147,7 @@ final class LiveDesktop: ObservableObject {
             var resizeElapsed: Double = 0
             if visual {
                 let resizeStart = ContinuousClock.now
-                pixelData = try VoiceScreen.pixels(frame.image, maxArea: maxArea)
+                pixelData = try VoiceScreen.pixels(frame.image, maxArea: maxArea, limit: areaLimit)
                 let rDur = resizeStart.duration(to: .now)
                 resizeElapsed = Double(rDur.components.seconds) * 1000.0 + Double(rDur.components.attoseconds) / 1e15
             }

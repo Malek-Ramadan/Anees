@@ -102,6 +102,9 @@ static NSDictionary *payload(NSDictionary *record) {
     NSData *tokens=record[@"tokens"];
     NSString *muse=record[@"museFormat"];
     if(muse && (![@[@"Q4_K_M",@"IQ3_S",@"IQ2_XS"] containsObject:muse] || record[@"visuals"])) return nil;
+    NSString *gemma=record[@"gemmaFormat"];
+    if(gemma && (![gemma isEqual:@"QAT Q4_K_XL"] || muse || record[@"visuals"])) return nil;
+    const uint32_t vocabulary=gemma?262144u:muse?202048u:248320u,opening=gemma?2u:200000u;
     NSArray *turns=record[@"turns"];
     if(![turns isKindOfClass:NSArray.class] || ![tokens isKindOfClass:NSData.class] ||
        !number(record[@"think"],1) || !number(record[@"budget"],UINT32_MAX) ||
@@ -111,7 +114,7 @@ static NSDictionary *payload(NSDictionary *record) {
     for(NSUInteger i=0;i<tokens.length;i+=4){
         uint32_t token;
         std::memcpy(&token,bytes+i,4);
-        if(token>=(muse?202048u:248320u) || (muse && !i && token!=200000)) return nil;
+        if(token>=vocabulary || ((muse || gemma) && !i && token!=opening)) return nil;
     }
     auto clean=[NSMutableArray arrayWithCapacity:turns.count];
     NSArray *fields=@[@"prompt",@"body",@"thought",@"notice"];
@@ -174,6 +177,7 @@ static NSDictionary *payload(NSDictionary *record) {
     NSMutableDictionary *result=[@{@"turns":[clean copy],@"tokens":tokens,@"think":@([record[@"think"] boolValue]),
                                      @"budget":record[@"budget"]} mutableCopy];
     if(muse) result[@"museFormat"]=muse;
+    if(gemma) result[@"gemmaFormat"]=gemma;
     if(record[@"visuals"]){
         NSArray *items=validatedVisuals(record[@"visuals"],tokens);
         if(!items) return nil;
@@ -246,13 +250,15 @@ static NSDictionary *payload(NSDictionary *record) {
         NSPropertyListFormat format=NSPropertyListOpenStepFormat;
         id object=[NSPropertyListSerialization propertyListWithData:blob options:NSPropertyListImmutable
                                                               format:&format error:nil];
-        if([object isKindOfClass:NSDictionary.class] && (object[@"museFormat"] || object[@"museTokens"])){
-            if(!object[@"museFormat"] || !object[@"museTokens"] || object[@"tokens"]){
-                fail(error,@"Invalid Muse chat history."); return nil;
+        for(NSArray *keys in @[@[@"museFormat",@"museTokens"],@[@"gemmaFormat",@"gemmaTokens"]]){
+            NSString *format=keys[0],*tokens=keys[1];
+            if(![object isKindOfClass:NSDictionary.class] || !(object[format] || object[tokens])) continue;
+            if(!object[format] || !object[tokens] || object[@"tokens"]){
+                fail(error,@"Invalid saved model format."); return nil;
             }
             NSMutableDictionary *decoded=[object mutableCopy];
-            decoded[@"tokens"]=decoded[@"museTokens"];
-            [decoded removeObjectForKey:@"museTokens"];
+            decoded[@"tokens"]=decoded[tokens];
+            [decoded removeObjectForKey:tokens];
             object=decoded;
         }
         auto data=format==NSPropertyListBinaryFormat_v1_0?payload(object):nil;
@@ -269,11 +275,11 @@ static NSDictionary *payload(NSDictionary *record) {
     if(!data || !uuid(record[@"id"]) || ![record[@"title"] isKindOfClass:NSString.class] ||
        !number(record[@"revision"],NSIntegerMax-1))
         return fail(error,@"Cannot save invalid chat data.");
-    // Older Qwen-only builds must reject Muse IDs instead of replaying them
+    // Older builds must reject Muse and Gemma IDs instead of replaying them
     // with a different vocabulary. Legacy Qwen payloads remain unchanged.
-    if(data[@"museFormat"]){
+    if(data[@"museFormat"] || data[@"gemmaFormat"]){
         NSMutableDictionary *encoded=[data mutableCopy];
-        encoded[@"museTokens"]=encoded[@"tokens"];
+        encoded[data[@"museFormat"]?@"museTokens":@"gemmaTokens"]=encoded[@"tokens"];
         [encoded removeObjectForKey:@"tokens"];
         data=encoded;
     }

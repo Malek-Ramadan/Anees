@@ -2,7 +2,7 @@
 
 ## How Anees works
 
-Anees is a native macOS chat app. Its AppKit interface sends your question to an Objective-C++ engine running on your Mac. The selected model predicts tokens one at a time. Qwen4-35B-A3B routes work to a subset of experts. Muse Glimmer 1.5 30B runs a dense network through llama.cpp. The CPU reads local weights and can run some or all Muse layers. The Apple GPU runs Metal kernels. The app streams the answer back to the window. The default Hybrid mode releases active weights after the reply. Inference works offline. Web retrieval is a separate feature.
+Anees is a native macOS chat app. Its AppKit interface sends your question to an Objective-C++ engine running on your Mac. The selected model predicts tokens one at a time. Qwen4-35B-A3B routes work to a subset of experts. Muse Glimmer 1.5 30B and Gemma 4 E4B run dense networks through llama.cpp. The CPU reads local weights and can run some or all Muse layers. The Apple GPU runs Metal kernels. The app streams the answer back to the window. The default Hybrid mode releases active weights after the reply. Inference works offline. Web retrieval is a separate feature.
 
 ## Muse Glimmer 1.5 architecture and loading
 
@@ -15,6 +15,22 @@ Hybrid maps the file and releases weights and context buffers after the reply. T
 Metal can hold mapped weights in memory even in Hybrid. When loading Muse, Anees subtracts current Metal allocations and a 2.3 GiB allowance for caches, temporary buffers and other GPU work from the recommended working set. It estimates how many layers fit from the selected GGUF file. The CPU runs any layers that do not fit using the Mac’s performance cores, keeping large CPU offloads file-backed while allowing ARM repacking when only a few layers spill to CPU. The model and quantization stay the same.
 
 Muse keeps a 32,768-token context with a Q8_0 KV cache and Flash Attention. Its 13 global attention layers cache the full context. The other 39 use a 2,048-token sliding window with extra cache space for processing batches of up to 256 tokens. During generation, Muse also checks for recent n-gram matches in the conversation to verify multiple repeated tokens in one batch and rolls back any mismatched suffix. See `MuseSession::resume` and `MuseSession::generate` in `native/muse.h`.
+
+## Gemma 4 E4B architecture and loading
+
+Gemma 4 E4B is the smallest and quickest model in Anees. Its 42 dense transformer layers run through llama.cpp on Metal, using Google’s quantization-aware training (QAT) weights in a 4-bit GGUF. Eighteen layers share key and value caches with earlier layers. The others use global attention or a 512-token sliding window. A chat has the usual 32,768-token context.
+
+About 1.6 GB of the 4.2 GB file is a table of per-layer token embeddings. Only the rows for current tokens are needed. **Core in RAM** preloads everything else and leaves that table on SSD, which suits most Macs. **Full model in RAM** preloads the table too. **Hybrid** maps the file and releases it after each text reply.
+
+Gemma reads text and documents in chat. In Mac Voice it also uses a separate vision projector for screens and screenshots. There is one Gemma format. See `native/gemma.h`.
+
+## How Gemma reads and writes tokens quickly
+
+- Reading. Gemma processes prompts in batches of 512 tokens on the GPU with Flash Attention. A follow-up reuses the cached conversation. Voice also reuses the longest matching start of the previous prompt, such as fixed desktop instructions.
+- Writing. A small multi-token prediction (MTP) draft head proposes up to five tokens while it is confident. Anees also looks for repeated phrases in the conversation. The main model checks all proposals in one pass and keeps those that match its own sampled choice, so drafting does not change the answer’s distribution.
+- Screens. A visual token covers 48 × 48 pixels. Voice uses about 280 visual tokens per view, or 560 when a step needs fine detail, and reuses features of an unchanged frame.
+
+Speed varies with the text, since predictable replies such as code or JSON accept more proposals. If the draft head is missing, reinstall Gemma. See `GemmaSession` in `native/gemma.h`.
 
 ## Qwen4 model architecture
 
@@ -58,7 +74,7 @@ On the default path, `ExpertCache::Work` in `native/experts.h` runs the shared e
 
 ## How much memory does preloading require?
 
-Qwen4 Core includes the prediction head and Full adds the 10.7 GiB Engram table. Muse Core includes all transformer blocks and Full adds the remaining tensors. These sizes cover preloaded weights only.
+Qwen4 Core includes the prediction head and Full adds the 10.7 GiB Engram table. Muse Core includes all transformer blocks and Full adds the remaining tensors. Gemma Core includes everything except the per-layer embedding table. These sizes cover preloaded weights only.
 
 | Format | Core in RAM | Full model in RAM |
 | --- | --- | --- |
@@ -68,6 +84,7 @@ Qwen4 Core includes the prediction head and Full adds the 10.7 GiB Engram table.
 | Muse IQ2_XS | 6.8 GiB | 8.1 GiB |
 | Muse IQ3_S | 10.1 GiB | 11.7 GiB |
 | Muse Q4_K_M | 14.0 GiB | 15.8 GiB |
+| Gemma QAT Q4_K_XL | 2.4 GiB | 3.9 GiB |
 
 ## Available memory and preload safety checks
 
@@ -85,7 +102,7 @@ The table stays fixed when you chat. User facts saved through Memory live separa
 
 Tokens are pieces of text. A single token can represent a word, punctuation, whitespace or part of a character. The Qwen4 byte-pair encoder in `native/tokenizer.h` loads the vocabulary and merge rules from GGUF metadata. It splits text into chunks and merges smaller byte sequences according to the model’s rules, keeping user text separate from special control tokens (including turn, reasoning and `<tool_call>` delimiters). The chat template adds role boundaries and control tokens. On the Mac, a new conversation also gets a short identity message. A self-question can include matching wiki sections as additional context.
 
-Muse uses its GGUF vocabulary through llama.cpp. In `native/muse.h`, Anees escapes literal control markers and formats messages with the Muse recipient headers. Before the first reply token, Qwen4 prefills prompts longer than eight tokens layer by layer in adaptive chunks of up to 2,048 tokens (using 64-token SGEMM dense, single-pass Gated DeltaNet and dense attention tiles for chunks of 32 or more tokens with zero recurrent replay via `gdn_step_prefill`, grouping routed MoE tokens into up to 32-token SGEMM spans per expert and batching draft-head KV catch-up), while short prompts of up to eight tokens use the single-pass path and Muse processes up to 256 tokens per batch. This step is called prefill. Long documents and restored conversations can make prefill take longer. During output, `native/mac.mm` joins partial UTF-8 bytes before displaying text in the chat.
+Muse and Gemma use their GGUF vocabularies through llama.cpp, with literal control markers escaped. In `native/muse.h`, Anees escapes literal control markers and formats messages with the Muse recipient headers. Before the first reply token, Qwen4 prefills prompts longer than eight tokens layer by layer in adaptive chunks of up to 2,048 tokens (using 64-token SGEMM dense, single-pass Gated DeltaNet and dense attention tiles for chunks of 32 or more tokens with zero recurrent replay via `gdn_step_prefill`, grouping routed MoE tokens into up to 32-token SGEMM spans per expert and batching draft-head KV catch-up), while short prompts of up to eight tokens use the single-pass path and Muse processes up to 256 tokens per batch. This step is called prefill. Long documents and restored conversations can make prefill take longer. During output, `native/mac.mm` joins partial UTF-8 bytes before displaying text in the chat.
 
 ## Context window and reply length
 
@@ -119,9 +136,9 @@ The main Qwen4 network scores the full vocabulary. Each proposal survives only i
 
 ## Why answers vary and how Think works
 
-The app normally starts a session with a random seed. For standard Qwen4 replies, the sampler uses top-k 20, top-p 0.8, temperature 0.7 and a presence penalty of 1.5 for distinct tokens in the last 64 positions. Qwen4 Think mode uses top-k 20, top-p 0.95 and temperature 1.0. Muse uses top-k 64, top-p 0.95 and temperature 1.0 with either setting. Sampling can produce different replies to the same question.
+The app normally starts a session with a random seed. For standard Qwen4 replies, the sampler uses top-k 20, top-p 0.8, temperature 0.7 and a presence penalty of 1.5 for distinct tokens in the last 64 positions. Qwen4 Think mode uses top-k 20, top-p 0.95 and temperature 1.0. Muse and Gemma use top-k 64, top-p 0.95 and temperature 1.0 with either setting. Sampling can produce different replies to the same question.
 
-With **Think** enabled, the default reasoning allowance is 2,048 tokens. Anees reserves space to close reasoning and at least as much room for the answer as for reasoning. Qwen4 uses one closing token. Muse uses a message boundary and the assistant’s answer header. **Answer now** ends reasoning early. In low-latency Voice sessions, `Options::forbidThinking` hard-masks Qwen4’s reasoning delimiter tokens so replies start directly without hidden thinking steps. See `Sampler` in `native/chat.h` and `ReplyBudget` in `native/reply.h`.
+With **Think** enabled, the default reasoning allowance is 2,048 tokens. Anees reserves space to close reasoning and at least as much room for the answer as for reasoning. Qwen4 uses one closing token. Muse uses a message boundary and the assistant’s answer header. Gemma closes its thought channel. **Answer now** ends reasoning early. In low-latency Voice sessions, `Options::forbidThinking` hard-masks Qwen4’s reasoning delimiter tokens so replies start directly without hidden thinking steps. See `Sampler` in `native/chat.h` and `ReplyBudget` in `native/reply.h`.
 
 ## Idle memory and restoring a chat
 

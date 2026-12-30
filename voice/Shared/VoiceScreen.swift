@@ -47,8 +47,11 @@ enum VoiceScreen {
         return VoiceScreenObservation(image: image, text: (try? read(image)) ?? "")
     }
 
-    static func pixels(_ image: CGImage, maxArea: Double = 147456.0) throws -> VoiceScreenPixels {
-        let clampedArea = max(1024.0, min(147456.0, maxArea))
+    /// Qwen’s limit. `VoiceModel.imageArea` has the limits for each model.
+    static let imageArea = 147456.0
+
+    static func pixels(_ image: CGImage, maxArea: Double = imageArea, limit: Double = imageArea) throws -> VoiceScreenPixels {
+        let clampedArea = max(1024.0, min(limit, maxArea))
         let scale = min(1.0, sqrt(clampedArea / Double(image.width * image.height)))
         var width = max(32, Int(Double(image.width) * scale) / 32 * 32)
         var height = max(32, Int(Double(image.height) * scale) / 32 * 32)

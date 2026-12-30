@@ -58,4 +58,4 @@ Build each edition from the project root. The build refreshes the wiki and inclu
 "Anees IQ3.app/Contents/MacOS/Anees" --check-wiki
 ```
 
-The first wiki check exercises routing, retrieval, rendering and prompt details for both models and all three formats. It can check Muse settings without downloading Muse weights. The live check also generates answers with the edition’s default Qwen4 model. Run the live, memory and history checks in each edition after routing or prompt changes. These tests use isolated chats. For manual verification, open Help, search for a changed topic, ask about it in a fresh Offline chat, then follow the source link.
+The first wiki check exercises routing, retrieval, rendering and prompt details for all three models and their formats. It can check Muse and Gemma settings without their weights. The live check also generates answers with the edition’s default Qwen4 model. Run the live, memory and history checks in each edition after routing or prompt changes. These tests use isolated chats. For manual verification, open Help, search for a changed topic, ask about it in a fresh Offline chat, then follow the source link.

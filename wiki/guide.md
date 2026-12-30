@@ -2,19 +2,19 @@
 
 ## Open Anees and start a chat
 
-Open `Anees.app` or `Anees IQ3.app`. Keep the app beside the `models` folder. Both apps start with Qwen4-35B-A3B by default, using Q4_K_M and IQ3 respectively. Either app can also run Muse Glimmer 1.5 30B locally. The apps share saved chats and memories. Neither needs a browser server.
+Open `Anees.app` or `Anees IQ3.app`. Keep the app beside the `models` folder. Both apps start with Qwen4-35B-A3B by default, using Q4_K_M and IQ3 respectively. Either app can also run Muse Glimmer 1.5 30B or Gemma 4 E4B locally. The apps share saved chats and memories. Neither needs a browser server.
 
 Choose Offline for a private first test. Type “Explain how a solar panel works in three sentences” and press ⌘ Return. The first response can take a little longer while Anees loads the model. Ask a follow-up in the same chat to keep the context, or choose New chat to change topics.
 
 ## Choose quantization and loading in Model Settings
 
-Between replies, click the model above the token counter or press ⌘, to open **Model Settings**. Choose **Qwen4-35B-A3B** or **Muse Glimmer 1.5 30B**. Both offer 4-bit, 3-bit and 2-bit quantization. Qwen4 uses Q4_K_M, IQ3 and IQ2. Muse uses Q4_K_M, IQ3_S and IQ2_XS.
+Between replies, click the model above the token counter or press ⌘, to open **Model Settings**. Choose **Qwen4-35B-A3B**, **Muse Glimmer 1.5 30B** or **Gemma 4 E4B**. Qwen4 offers Q4_K_M, IQ3 and IQ2. Muse offers Q4_K_M, IQ3_S and IQ2_XS. Gemma has one 4-bit format. Pick Gemma with Core in RAM for the fastest replies.
 
 - **Hybrid** reads weights as needed and releases them after each reply. Start here if RAM is limited.
-- **Core in RAM** preloads the main network. Qwen4 reads its Engram table from SSD. Muse reads its embeddings and output weights as needed.
+- **Core in RAM** preloads the main network. Qwen4 reads its Engram table from SSD. Muse reads its embeddings and output weights as needed. Gemma leaves its per-layer embedding table on SSD.
 - **Full model in RAM** preloads all weights. Check the memory estimate for the selected model and format. Anees disables modes that exceed the installed RAM limit.
 
-Click **Apply**. Each app remembers its own selection. Switching between Qwen4 and Muse starts a new chat because they use different tokenizers. Earlier chats stay in History. Changing just the quantization or loading mode keeps the current chat. **Cancel** leaves settings unchanged.
+Click **Apply**. Each app remembers its own selection. Switching between Qwen4, Muse and Gemma starts a new chat because they use different tokenizers. Earlier chats stay in History. Changing just the quantization or loading mode keeps the current chat. **Cancel** leaves settings unchanged.
 
 ## Install Muse Glimmer 1.5 on a Mac
 
@@ -23,6 +23,14 @@ In **Model Settings** (⌘,), choose **Muse Glimmer 1.5 30B** and a quantization
 You can close settings and keep chatting during a download. Reopen the same model and format to see progress. Click **Resume download** if a transfer stopped partway through. After file verification, choose a loading mode and click **Apply**. Muse reads text and documents. Use Qwen4 for images and videos, including speech in videos.
 
 To install from Terminal, run `./download-muse.sh iq3` in the project folder. Substitute `q4` or `iq2` for the other formats. Each download saves a separate GGUF file in `models`.
+
+## Install Gemma 4 E4B on a Mac
+
+In **Model Settings** (⌘,), choose **Gemma 4 E4B** and click **Download**. This requires internet access even if chat is set to Offline. It installs three files totaling about 5.3 GB: the model, a vision projector for Voice and a draft head that speeds up replies. Leave another 5 GiB of disk space free.
+
+You can close settings during the transfer and click **Resume download** if it stops. After verification, keep **Core in RAM** selected and click **Apply**. Voice and the desktop agent then open with Gemma too. You can pick another model in the Voice sheet.
+
+To install from Terminal, run `./download-gemma.sh` in the project folder. In chat, Gemma reads text and documents. Use Qwen4 to attach images and videos.
 
 ## Keyboard shortcuts and chat controls
 
@@ -40,7 +48,7 @@ While Anees works, Send becomes Stop. Some controls, including New chat and Hist
 
 Select Think before the first model reply. Once a chat has model tokens, start a new chat to change that mode. With Think on, use the adjacent menu to adjust the reasoning limit between messages. Options are 256, 512, 1,024, 2,048, 4,096 or 8,192 tokens and Half available. The initial default is 2,048.
 
-Reasoning and the answer share the remaining context. Anees reserves space for the answer and the model's control tokens. Qwen4 needs one token to close reasoning. Muse uses several tokens to switch to the answer. Click Answer now during reasoning to move to the answer early. Stop ends the request and can leave a partial reply.
+Reasoning and the answer share the remaining context. Anees reserves space for the answer and the model's control tokens. Qwen4 needs one token to close reasoning. Muse and Gemma use several tokens to switch to the answer. Click Answer now during reasoning to move to the answer early. Stop ends the request and can leave a partial reply.
 
 ## What does the token counter mean?
 
@@ -62,7 +70,7 @@ For a quick comparison, try a short question in a new chat with Offline selected
 
 ## Cache settings and memory pressure
 
-In Qwen4 Hybrid, the app menu offers Adaptive Memory Cache for Q4_K_M and Use Reclaimable Cache for IQ2 and IQ3. Both start enabled. Changes apply to the next message. These caches keep frequently used experts in memory to reduce disk reads. Muse has no expert cache. The separate Memory menu controls personal facts. With Qwen4 4-bit Hybrid, hover over the status line after a reply to see the peak model buffer budget and how many reads the extra cache served.
+In Qwen4 Hybrid, the app menu offers Adaptive Memory Cache for Q4_K_M and Use Reclaimable Cache for IQ2 and IQ3. Both start enabled. Changes apply to the next message. These caches keep frequently used experts in memory to reduce disk reads. Muse and Gemma have no expert cache. The separate Memory menu controls personal facts. With Qwen4 4-bit Hybrid, hover over the status line after a reply to see the peak model buffer budget and how many reads the extra cache served.
 
 Muse automatically runs layers on the CPU when GPU memory is limited. This can slow replies, especially with 4-bit weights. If a turn fails, close memory-intensive apps and resend the message. You can also choose a smaller installed Muse format in Model Settings and continue the same chat. A turn marked as excluded stays visible but the model cannot use it as context.
 
@@ -72,4 +80,4 @@ For a RAM mode, Model Settings warns if the current memory estimate is too low o
 
 The app declares macOS 15.0 as its minimum version and requires a compatible Metal device. If the window opens but a request reports “Cannot open”, check the path in the message. Moving just the app can separate it from its model files. Put the app back beside `models` and check that the relevant files are fully downloaded.
 
-**Apply** is unavailable for missing or invalid files. Muse needs the GGUF file for the selected format. Qwen4 Q4_K_M expects three matching GGUF shards. Qwen4 IQ2 and IQ3 each have a separate core and share one Engram file. All three Qwen4 formats use the same Q8 prediction head. If a Qwen4 format was missing at build time, install it and rebuild the app. “Incompatible file” or “Unexpected GGUF header” suggests a size or metadata mismatch. Renaming an unrelated model cannot make it compatible.
+**Apply** is unavailable for missing or invalid files. Muse needs the GGUF file for the selected format. Gemma needs its model, projector and draft head. Qwen4 Q4_K_M expects three matching GGUF shards. Qwen4 IQ2 and IQ3 each have a separate core and share one Engram file. All three Qwen4 formats use the same Q8 prediction head. If a Qwen4 format was missing at build time, install it and rebuild the app. “Incompatible file” or “Unexpected GGUF header” suggests a size or metadata mismatch. Renaming an unrelated model cannot make it compatible.

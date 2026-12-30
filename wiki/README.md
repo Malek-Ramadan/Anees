@@ -3,12 +3,12 @@
 Open **Help → Anees Wiki** in either Mac app to search these chapters offline. Ask “How do you work?” in chat or type `/wiki` followed by a topic.
 
 - [Meet Anees](overview.md) · 6 topics
-- [Using Anees on a Mac](guide.md) · 10 topics
-- [Inside the Anees inference engine](engine.md) · 21 topics
+- [Using Anees on a Mac](guide.md) · 11 topics
+- [Inside the Anees inference engine](engine.md) · 23 topics
 - [Chat history and saved memories](memory.md) · 11 topics
 - [Files, images, video and web access](inputs.md) · 14 topics
 - [Anees Voice](voice.md) · 36 topics
-- [Building and testing Anees](development.md) · 17 topics
+- [Building and testing Anees](development.md) · 18 topics
 - [Terminal, coding assistants and servers](integrations.md) · 15 topics
 - [Maintaining the wiki](maintenance.md) · 6 topics
 - [Build reference](reference.md) · 12 topics

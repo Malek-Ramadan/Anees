@@ -32,11 +32,11 @@ Click a row to reopen it. Return in the search field opens the first match. Down
 
 ## What gets restored after quitting?
 
-A normal launch restores that app’s model and loading preferences and its last selected conversation. Switching quantization or loading mode preserves the open chat. Switching between Qwen4 and Muse starts a fresh conversation. You can reopen the earlier one in History. A blank selection or a launch with `--think` or `--prefill` starts with a fresh editor. Unsent text and pending attachments stay with their chat while you switch conversations in the same window. They disappear on quit.
+A normal launch restores that app’s model and loading preferences and its last selected conversation. Switching quantization or loading mode preserves the open chat. Switching between Qwen4, Muse and Gemma starts a fresh conversation. You can reopen the earlier one in History. A blank selection or a launch with `--think` or `--prefill` starts with a fresh editor. Unsent text and pending attachments stay with their chat while you switch conversations in the same window. They disappear on quit.
 
 ## Which model reopens a saved conversation?
 
-History restores the original model family because Qwen4 and Muse use different token IDs. Existing chats without a Muse marker open with Qwen4. A family change through History selects Hybrid with the edition’s Qwen4 default or the saved Muse format. If that Muse file is missing, Anees looks for another installed Muse format. An older Qwen-only app cannot open Muse records.
+History restores the original model family because Qwen4, Muse and Gemma use different token IDs. Existing chats without a Muse or Gemma marker open with Qwen4. A family change through History selects Hybrid with the edition’s Qwen4 default or the saved Muse format. If that Muse file is missing, Anees looks for another installed Muse format. Gemma chats reopen with Gemma in Core in RAM if it fits. Older app versions cannot open records from models they do not support.
 
 History loads summaries first. Opening a conversation restores messages, Markdown, reasoning, notices, Think mode and its last budget. The next request rebuilds the model state from the committed token IDs and any saved visual features. Transcripts, source details and generated file cards remain available when saved with the chat; saved exports are recreated on demand without embedding large binary files in SQLite. Reopening a chat does not repeat the original web lookup.
 

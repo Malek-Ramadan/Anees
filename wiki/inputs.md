@@ -2,7 +2,7 @@
 
 ## Attach files and keep follow-ups local
 
-Click Attach or press ⌘ O to choose up to four downloaded local files per message. Both models accept text and supported documents dragged from Finder. Select Qwen4 before attaching images or videos or pasting screenshots. Click the × next to a filename to remove it. Ask a specific question or send the files alone for a description and summary.
+Click Attach or press ⌘ O to choose up to four downloaded local files per message. All models accept text and supported documents dragged from Finder. Select Qwen4 before attaching images or videos or pasting screenshots. Click the × next to a filename to remove it. Ask a specific question or send the files alone for a description and summary.
 
 The web menu disappears while files are attached. Anees processes those files locally and returns to the previous web setting afterward. Choose Offline for private follow-ups. History retains displayed names, text supplied as tokens, visual features and any transcript shown in the chat. It does not keep copies of the original files or soundtrack.
 
@@ -16,7 +16,7 @@ Each document can be up to 32 MiB. Large or encrypted Office archives may fail a
 
 ## Generate and export files
 
-Ask Anees in English or Arabic to create, generate, convert or export a file—for example “Generate a PDF of this tutorial”, “Make an Excel spreadsheet (.xlsx) of my monthly budget” or “اعملي ملف PDF”. Both Qwen4 and Muse Glimmer build real files natively on this Mac without running Python or external scripts.
+Ask Anees in English or Arabic to create, generate, convert or export a file—for example “Generate a PDF of this tutorial”, “Make an Excel spreadsheet (.xlsx) of my monthly budget” or “اعملي ملف PDF”. Qwen4, Muse Glimmer and Gemma build real files natively on this Mac without running Python or external scripts.
 
 Supported output formats include `PDF`, `DOCX`, `DOC`, `XLSX`, `XLS`, `PPTX`, `MD`, `CSV`, `TSV`, `HTML`, `RTF`, `TXT`, `JSON`, `XML`, `YAML`, `SVG` and other plain-text or source code extensions. Spreadsheets support multiple sheets (using `##` headings) and standard formulas in `XLSX`. Up to eight files can be generated in one reply. Each generated file appears as a card below the reply with **Save As…**, **Open**, **Reveal in Finder** and **Preview**. Direct **Open** is disabled for script and macOS launcher extensions; use **Save As…** or **Reveal in Finder** instead.
 
@@ -30,7 +30,7 @@ For a detailed answer about page 53, attach just that page or paste the relevant
 
 ## How does Anees see images and read screenshots?
 
-Choose Qwen4 for images. The Muse integration accepts text and documents only. Anees accepts images up to 96 MiB, 64 megapixels and 24,000 pixels per side. Common formats include JPEG, PNG, HEIC, HEIF, WebP, AVIF, TIFF, BMP and the first frame of a GIF. macOS Vision attempts local optical character recognition (OCR). Small text can be missed, and Anees can proceed if OCR times out.
+Choose Qwen4 for images. In chat, Muse and Gemma accept text and documents only. Anees accepts images up to 96 MiB, 64 megapixels and 24,000 pixels per side. Common formats include JPEG, PNG, HEIC, HEIF, WebP, AVIF, TIFF, BMP and the first frame of a GIF. macOS Vision attempts local optical character recognition (OCR). Small text can be missed, and Anees can proceed if OCR times out.
 
 Anees fits the image into a smaller frame while preserving proportions. The local Qwen4 Q8 vision encoder transforms image patches into features the language model can use. A still image uses at most 144 visual tokens. Crop to the important area or paste exact text for a more precise answer.
 
@@ -59,7 +59,7 @@ Select a mode beside Think. The choice persists across chats in that build. Typi
 - Auto web is the default. It recognizes some short English and Arabic requests for current facts, public software information, explicit searches and links.
 - Search web requests a lookup for a short public topic and tries up to three result pages.
 - Deep Research tries up to five result pages, favors different domains and asks Anees to compare evidence and dates.
-- Offline skips automatic searches and link retrieval. Clicking a link or choosing to download Muse weights can still access the internet.
+- Offline skips automatic searches and link retrieval. Clicking a link or choosing to download Muse or Gemma weights can still access the internet.
 
 Check the preview before sending. Hover to read truncated terms or links. An Anees Wiki preview means the app will use built-in documentation locally. In any web mode, type `/wiki` before a topic to request that path.
 
@@ -87,4 +87,4 @@ Voice mode records microphone audio after you grant permission. The recording is
 
 ## Share text from a screen in Voice
 
-The Voice window picker and screenshot importer read text with local Vision OCR. Review and edit the OCR text before sending your question. Mac Qwen can also analyze a bounded image through the installed projector. Other Voice profiles receive only recognized text. Live desktop streams the main display locally. Start with keyboard accepts typed prompts without the mic. Start conversation also enables spoken prompts. Only submitted user text and final microphone turns can request desktop actions. Qwen uses up to two projected frames per live question and Muse uses OCR. System audio is separately enabled and contributes recent local transcript excerpts. Stop clears the shared buffers.
+The Voice window picker and screenshot importer read text with local Vision OCR. Review and edit the OCR text before sending your question. Mac Qwen and Gemma can also analyze a bounded image through their installed projectors. Other Voice profiles receive only recognized text. Live desktop streams the main display locally. Start with keyboard accepts typed prompts without the mic. Start conversation also enables spoken prompts. Only submitted user text and final microphone turns can request desktop actions. Qwen and Gemma use up to two projected frames per live question and Muse uses OCR. System audio is separately enabled and contributes recent local transcript excerpts. Stop clears the shared buffers.

@@ -33,7 +33,7 @@ class WikiTests(unittest.TestCase):
         self.write("native/runtime.h",
                    'quantName(Quant q){return q==Quant::Q4?"Q4":q==Quant::IQ3?"IQ3":"IQ2";} Vocab=1024, MaxBatch=8;\n'
                    '"models/Muse-Glimmer-1.5-30B-IQ2_XS.gguf" "models/Muse-Glimmer-1.5-30B-Q4_K_M.gguf" '
-                   '"models/Muse-Glimmer-1.5-30B-IQ3_S.gguf"')
+                   '"models/Muse-Glimmer-1.5-30B-IQ3_S.gguf" gemmaFormat="QAT TEST";')
         self.write("native/chat.h", "unsigned ctx=4096;")
         self.write("native/reply.h", "unsigned defaultReasoning=128;")
         self.write("native/experts.h", "unsigned layers=12, routes=4;")
@@ -63,7 +63,8 @@ class WikiTests(unittest.TestCase):
         self.cli("--check")
         reference = (self.wiki / "reference.md").read_text(encoding="utf-8")
         for fact in ("7.2 defaults to `Q4`", "7.1 defaults to `IQ3`", "`IQ2` (2-bit)", "4,096", "12 layers",
-                     "Muse Glimmer 1.5 30B with `Q4_K_M`, `IQ3_S` or `IQ2_XS`", "--check-example", "--test-option"):
+                     "Muse Glimmer 1.5 30B with `Q4_K_M`, `IQ3_S` or `IQ2_XS`",
+                     "Gemma 4 E4B with `QAT TEST`", "--check-example", "--test-option"):
             self.assertIn(fact, reference)
         self.write("wiki/reference.md", "stale")
         self.cli("--check", error="reference.md")
@@ -73,6 +74,8 @@ class WikiTests(unittest.TestCase):
 
     def test_check_model_specific_search_hints(self):
         self.write("native/anees-wiki.h", 'hint(@"glimmer", @"Retired article", muse);')
+        self.cli("--update", error="Retired article")
+        self.write("native/anees-wiki.h", 'hint(@"gemma", @"Retired article", gemma);')
         self.cli("--update", error="Retired article")
         self.write("native/anees-wiki.h", 'hint(@"glimmer", @"About engine", muse);')
         self.cli("--update")

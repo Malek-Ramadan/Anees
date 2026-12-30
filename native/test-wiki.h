@@ -30,6 +30,9 @@
         @[@"How do I switch to Muse Glimmer 1.5?",@"Choose quantization and loading in Model Settings"],
         @[@"How can I install Muse Glimmer in Anees?",@"Install Muse Glimmer 1.5 on a Mac"],
         @[@"Does Anees support Muse Glimmer?",@"Muse Glimmer 1.5 architecture and loading"],
+        @[@"How do I switch to Gemma 4 E4B?",@"Choose quantization and loading in Model Settings"],
+        @[@"How can I install Gemma in Anees?",@"Install Gemma 4 E4B on a Mac"],
+        @[@"Does Anees support Gemma 4?",@"Gemma 4 E4B architecture and loading"],
         @[@"Can Anees load the model in RAM?",@"Choose quantization and loading in Model Settings"],
         @[@"Does Anees support IQ2?",@"IQ2 and mixed 2-bit quantization"],
         @[@"Can you run a 2-bit model?",@"IQ2 and mixed 2-bit quantization"],
@@ -51,8 +54,8 @@
         require([found.topics containsObject:pair[1]] && decode(found.prefix).find(quantName(defaultQuant))!=std::string::npos &&
             found.prefix.size()<=600 && requested(query,Mode::Offline,false),"Wrong section, edition or wiki budget");
     }
-    // Exercise the prompt metadata and article choice without requiring a Muse download.
-    for(ModelFamily family:{ModelFamily::Qwen,ModelFamily::Muse}){
+    // Exercise the prompt metadata and article choice without requiring a Muse or Gemma download.
+    for(ModelFamily family:{ModelFamily::Qwen,ModelFamily::Muse,ModelFamily::Gemma}){
         for(Quant q:{Quant::IQ2,Quant::IQ3,Quant::Q4}){
             ModelConfig config{q,LoadMode::Core,family};
             auto current=lookup(@"Which model do you use?",nil,*tokenizer,0,false,config);
@@ -60,6 +63,7 @@
             require(text.find(string("Selected model: ")+config.name()+". Selected weights: "+config.formatName()+
                               ". Loading: Core in RAM.")!=string::npos,"Stale model setting in wiki context");
             require([current.topics containsObject:config.muse()?@"Muse Glimmer 1.5 architecture and loading":
+                    config.gemma()?@"Gemma 4 E4B architecture and loading":
                     @"Q4_K_M and IQ3 quantization"],"Wrong model article");
         }
     }
@@ -75,9 +79,18 @@
     auto other=lookup(@"What is the Qwen4 architecture?",nil,*tokenizer,0,false,muse);
     require([other.topics containsObject:@"Qwen4 model architecture"] &&
             ![other.topics containsObject:@"Muse Glimmer 1.5 architecture and loading"],"Explicit model ignored");
+    ModelConfig gemma{Quant::Q4,LoadMode::Core,ModelFamily::Gemma};
+    require(identity(gemma).find("Gemma 4 E4B")!=string::npos && identity(gemma).find("Qwen")==string::npos,
+            "Incorrect Gemma system identity");
+    auto quick=lookup(@"Why are your models fast?",nil,*tokenizer,0,false,gemma);
+    require([quick.topics containsObject:@"How Gemma reads and writes tokens quickly"] &&
+            ![quick.topics containsObject:@"Q4_K_M and IQ3 quantization"],"Wrong Gemma speed article");
+    auto rival=lookup(@"Does Anees support Muse Glimmer?",nil,*tokenizer,0,false,gemma);
+    require([rival.topics containsObject:@"Muse Glimmer 1.5 architecture and loading"] &&
+            ![rival.topics containsObject:@"Gemma 4 E4B architecture and loading"],"Explicit model ignored with Gemma");
     for(NSString *query in @[@"Who won the match today?",@"What is my favorite tea?",@"What is the capital of France?",
                             @"Anees, explain Roman architecture",@"Can you design a database?",@"Do you recall my favorite color?",@"Can you search the web for a GPU?",@"How do you work out a percentage?",@"How does a CPU work?",
-                            @"What is the latest version of Python?",@"Search for Muse Glimmer benchmarks",
+                            @"What is the latest version of Python?",@"Search for Muse Glimmer benchmarks",@"Search for Gemma benchmarks",
                             @"Review https://example.com/",@"Explain neural network architecture."])
         require(!requested(query,Mode::Auto,true),query.UTF8String);
     require(requested(@"Tell me more",Mode::Offline,true) && !requested(@"Tell me more",Mode::Auto,false) &&

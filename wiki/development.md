@@ -2,9 +2,9 @@
 
 ## What you need on a Mac
 
-Anees targets Apple silicon and was developed on a 24 GB M4 Pro. The app declares macOS 15.0 as its minimum version and macOS permission descriptions (Microphone, Screen Capture, System Audio, Bluetooth and Apple Events Automation for Office Co-Pilot) in `native/Info.plist`. The Metal engine checks for a GPU with a 32-thread SIMD width. Qwen4 can stream a subset of experts. Muse is dense and can use much of the file size in memory even in Hybrid. Keep them on a fast local disk and leave space for macOS swap.
+Anees targets Apple silicon and was developed on a 24 GB M4 Pro. The app declares macOS 15.0 as its minimum version and macOS permission descriptions (Microphone, Screen Capture, System Audio, Bluetooth and Apple Events Automation for Office Co-Pilot) in `native/Info.plist`. The Metal engine checks for a GPU with a 32-thread SIMD width. Qwen4 can stream a subset of experts. Muse and Gemma are dense and can use much of the file size in memory even in Hybrid. Keep them on a fast local disk and leave space for macOS swap.
 
-Run commands from the project folder. For a rebuild, install Xcode with the macOS SDK, Python 3 and CMake. Keep the local `llama.cpp` source tree alongside `native`. Both Mac editions build the Muse Glimmer 1.5 runtime from it. Check the tools before downloading large files.
+Run commands from the project folder. For a rebuild, install Xcode with the macOS SDK, Python 3 and CMake. Keep the local `llama.cpp` source tree alongside `native`. Both Mac editions build the Muse and Gemma runtimes from it. Check the tools before downloading large files.
 
 ```bash
 xcrun --show-sdk-path
@@ -56,9 +56,19 @@ Each Muse Glimmer 1.5 30B text format uses one file in `models`. Choose the form
 
 The downloader requests the selected files from `AtomicChat/Muse-Glimmer-1.5-30B-GGUF` on Hugging Face at a fixed revision. It sends no chat text or saved memories. It checks for space to leave 5 GiB free, resumes partial downloads and verifies the file size and SHA-256 before installation. To resume an interrupted transfer, run the same command again. Existing mismatched models are left untouched.
 
+## Installing Gemma 4 E4B weights
+
+Run `./download-gemma.sh`, or choose Gemma in Model Settings and click Download. It installs three files in `models`, about 5.27 GB in total. No rebuild is needed.
+
+- `gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf` is the language model (4.22 GB).
+- `mmproj-gemma-4-E4B-it-qat-BF16.gguf` is the vision projector (0.99 GB).
+- `mtp-gemma-4-E4B-it-qat-Q4_0.gguf` is the draft head (0.06 GB).
+
+The files come from `unsloth/gemma-4-E4B-it-qat-GGUF` on Hugging Face at a fixed revision, under the Apache 2.0 license. The script leaves 5 GiB free, resumes partial downloads and verifies sizes and SHA-256 digests. It installs the language model last and leaves existing mismatched files untouched.
+
 ## Installing vision and speech support
 
-Text chat and document extraction work without the optional media weights. The following media setup applies to Qwen4. Run `./download-vision.sh` to install or verify the Q8_0 visual encoder for photos, screenshots and video frames. Run `./download-speech.sh` to install or verify the Whisper large-v3-turbo Q5 recognizer and Silero voice activity detector for video sound. Both scripts check file sizes and SHA-256 digests, and leave an existing mismatched file untouched.
+Text chat and document extraction work without the optional media weights. The following visual encoder is for Qwen4. Run `./download-vision.sh` to install or verify the Q8_0 visual encoder for photos, screenshots and video frames. Run `./download-speech.sh` to install or verify the Whisper large-v3-turbo Q5 recognizer and Silero voice activity detector for video sound. Both scripts check file sizes and SHA-256 digests, and leave an existing mismatched file untouched.
 
 The speech helper itself is built by `native/build-speech.sh`. The first build fetches the pinned whisper.cpp 1.9.6 source archive unless a local copy exists in `build-native`. It verifies the archive and builds static libraries with CMake. An offline rebuild needs the archive available in advance.
 
@@ -80,13 +90,13 @@ open "Anees IQ3.app"
 
 Each build also creates the Qwen-only terminal program `qwen` in `build-native/q4` or `build-native` respectively. The build refreshes the wiki and checks affected chapters before compiling. See the maintenance chapter if the build reports a stale page. The two builds share the llama.cpp and speech build directories, so run them sequentially. To stage a separate test app alongside the originals, use `QWEN_APP_PATH="Anees Test.app" ./build-native.sh --q4`. A new filename alone does not isolate the app’s preferences or databases.
 
-## Building the local Muse runtime
+## Building the local Muse and Gemma runtime
 
 `build-native.sh` uses CMake 3.19 or newer to compile static llama.cpp and ggml libraries in `build-native/llama` with Accelerate and embedded Metal shaders. This leaves the separate Qwen quantizer build in `llama.cpp/build-mac` untouched. The project uses llama.cpp revision `1579b02` with the `muse-glimmer` architecture.
 
 `native/muse.cmake` applies `native/muse.patch` to a generated copy of `muse-glimmer.cpp` in the build directory. The patch lets Core in RAM keep the token embeddings, final normalization and output projection file-backed while it preloads the 52 transformer blocks. The checked-out source stays unchanged.
 
-The libraries link directly into each Mac app. Muse inference needs no server or external llama.cpp library. The build copies the llama.cpp license and `download-muse.sh` into the app resources and leaves model weights outside the bundle.
+The libraries link directly into each Mac app. Muse and Gemma inference needs no server or external llama.cpp library. The build also links llama.cpp’s `mtmd` library for Gemma’s vision projector, with video and subprocess support disabled. It copies the llama.cpp license, `download-muse.sh` and `download-gemma.sh` into the app resources and leaves model weights outside the bundle.
 
 ## What the build packages
 
@@ -97,7 +107,7 @@ The app contains `Contents/MacOS/Anees`, `Contents/Helpers/QwenSpeech`, the offl
 ## Where to change the code
 
 - `native/mac.mm` owns the AppKit window, menus, draft controls and submission queue. `native/model-panel.h` handles Model Settings. `native/main.mm` handles terminal arguments.
-- `native/runtime.h` defines both model families, their file requirements and memory estimates. `native/muse.h` handles Muse tokenization, loading and generation. `download-muse.sh` installs the supported Muse checkpoints.
+- `native/runtime.h` defines all three model families, their file requirements and memory estimates. `native/muse.h` handles Muse tokenization, loading and generation. `download-muse.sh` installs the supported Muse checkpoints. `native/gemma.h` and `download-gemma.sh` do the same for Gemma, including vision and draft decoding.
 - `native/chat.h` manages Qwen generation. `native/tokenizer.h` formats Qwen turns and `native/reply.h` budgets reasoning and answers.
 - `native/engine.h` runs Qwen. `native/experts.h` and `native/reclaim.h` coordinate weight reads and memory reuse.
 - `native/chat-history.h` and `native/chat-memory.h` connect the interface to local storage. `native/transcript.h` and `native/markdown.h` render replies.
@@ -133,7 +143,7 @@ app="Anees.app/Contents/MacOS/Anees"
 
 With Qwen Q4_K_M and IQ3 installed, run `"$app" --check-models` for live cross-format follow-ups, settings panel previews and preference checks. It also switches the isolated Qwen conversation to IQ2 when available. The Muse controls, download commands, RAM limits and GPU layer budgets are checked without starting downloads.
 
-To test 4-bit Muse inference and memory use, run `"$app" --check-muse q4 hybrid` with the Q4_K_M file installed. Substitute `iq3` or `iq2` for a different file and `core` or `full` to exercise a preload. The check uses a temporary chat and verifies a reply, a switch to Qwen4 and a follow-up after reopening the Muse conversation.
+To test 4-bit Muse inference and memory use, run `"$app" --check-muse q4 hybrid` with the Q4_K_M file installed. Substitute `iq3` or `iq2` for a different file and `core` or `full` to exercise a preload. The check uses a temporary chat and verifies a reply, a switch to Qwen4 and a follow-up after reopening the Muse conversation. For Gemma, run `"$app" --check-gemma core`, or substitute `hybrid` or `full`.
 
 `native/test-iq2-kernel.mm` compares both Qwen Metal paths against CPU calculations using real IQ2 weights. `native/test-loading.mm` exercises Qwen RAM and Hybrid paths with small synthetic fixtures. Compile it using the command at the top of the file.
 
@@ -155,7 +165,7 @@ Use `./qwen-4bit.sh --seed 1 --tokens 64 --prompt "Explain how a bicycle works."
 
 ## Build and test the Voice interface
 
-Anees 2.9 and Anees IQ3 2.7 compile AneesVoiceKit through the shared Xcode scheme and package it within the existing app. Run each app with `--check-voice` to exercise opening the Voice sheet, preserving a draft and ending a session. Use `--check-voice-vision` to test Qwen projection with synthetic colors, chronological live frames and stale-frame rejection. Use `--check-voice-live` to test local generation with the default Qwen format or pass a selected format such as `muse.iq2` or `qwen.iq2`. The iPhone and iPad companion is built with the AneesVoicePad scheme. Its simulator preview does not require model weights. Device builds use the existing llama.xcframework under llama.cpp/build-apple and the verified whisper.cpp 1.9.6 source under build-native. Both link to one ggml runtime. The Model test tab is an experimental hardware test. Its results require a physical iPad and downloaded model files.
+Anees 2.9 and Anees IQ3 2.7 compile AneesVoiceKit through the shared Xcode scheme and package it within the existing app. Run each app with `--check-voice` to exercise opening the Voice sheet, preserving a draft and ending a session. Use `--check-voice-vision` (or `--check-voice-vision gemma`) to test projection with synthetic colors, chronological live frames and stale-frame rejection. Use `--check-voice-live` to test local generation with the default Qwen format or pass a selected format such as `muse.iq2` or `qwen.iq2`. The iPhone and iPad companion is built with the AneesVoicePad scheme. Its simulator preview does not require model weights. Device builds use the existing llama.xcframework under llama.cpp/build-apple and the verified whisper.cpp 1.9.6 source under build-native. Both link to one ggml runtime. The Model test tab is an experimental hardware test. Its results require a physical iPad and downloaded model files.
 
 ## Inspect the experimental MiniCPM assets
 

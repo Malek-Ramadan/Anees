@@ -79,12 +79,13 @@ def reference(groups):
     flags = sorted(set(re.findall(r'a=="(--[\w-]+)"', read("native/main.mm"))))
     quants = re.findall(r'"([^"]+)"', value("native/runtime.h", r'quantName\(Quant q\)\{([^}]+)\}'))
     muse = sorted(set(re.findall(r'Muse-Glimmer-1\.5-30B-(\w+)\.gguf', read("native/runtime.h"))), reverse=True)
+    gemma = value("native/runtime.h", r'gemmaFormat\s*=\s*"([^"]+)"')
     if len(quants) != 3 or len(muse) != 3:
         raise ValueError("Update the wiki for the available model builds.")
     lines = ["# Build reference", "", "## Versions and model limits", "",
         f"The default model in both apps is Qwen4-35B-A3B. Anees.app {q4} defaults to `{quants[0]}`. Anees IQ3.app {info['CFBundleShortVersionString']} defaults to `{quants[1]}`. "
-        f"Qwen4 also supports `{quants[2]}` (2-bit). In Model Settings, either app can switch to Muse Glimmer 1.5 30B with `{muse[0]}`, `{muse[1]}` or `{muse[2]}`. "
-        f"Both models offer Hybrid, Core in RAM and Full model in RAM, subject to available files and memory. Both apps require macOS {info['LSMinimumSystemVersion']} or later.",
+        f"Qwen4 also supports `{quants[2]}` (2-bit). In Model Settings, either app can switch to Muse Glimmer 1.5 30B with `{muse[0]}`, `{muse[1]}` or `{muse[2]}`, or to Gemma 4 E4B with `{gemma}`. "
+        f"All three models offer Hybrid, Core in RAM and Full model in RAM, subject to available files and memory. Both apps require macOS {info['LSMinimumSystemVersion']} or later.",
         "",
         f"- The native session defaults to {num('chat.h', 'ctx'):,} tokens. Think defaults to {num('reply.h','defaultReasoning'):,} reasoning tokens.",
         f"- Qwen4 has {num('experts.h','layers')} layers, {num('experts.h','routes')} routed experts per token per layer, "
@@ -92,6 +93,7 @@ def reference(groups):
         f"- Qwen4’s 4-bit Hybrid adaptive buffer budget targets {num('reclaim.h','target') / 1e9:g} GB and has a ceiling of "
         f"{num('reclaim.h','ceiling') / 1e9:g} GB. This only covers model buffers.",
         "- Muse Glimmer runs its dense network in llama.cpp without an expert cache.",
+        "- Gemma 4 E4B also runs in llama.cpp, with a draft head and a vision projector for Voice.",
         f"- A message accepts up to {num('attachments.h','maxFiles')} files.",
         "", "## App diagnostics", "",
         "Invoke one flag at a time on the executable inside the app bundle. The live web test makes network requests. "

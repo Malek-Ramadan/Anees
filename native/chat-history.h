@@ -45,6 +45,7 @@ static NSString *historyTitle(NSString *text,NSUInteger limit) {
         @"turns":turns,@"tokens":committedTokens?:[NSData data],
         @"think":@(think.state==NSControlStateValueOn),@"budget":@(reasoningMenu.selectedTag)} mutableCopy];
     if(modelConfig.muse()) record[@"museFormat"]=@(modelConfig.formatName());
+    if(modelConfig.gemma()) record[@"gemmaFormat"]=@(modelConfig.formatName());
     if(committedVisuals.count) record[@"visuals"]=committedVisuals;
     NSError *error=nil;
     BOOL ok=[history save:record error:&error];
@@ -104,8 +105,10 @@ static NSString *historyTitle(NSString *text,NSUInteger limit) {
     // Reopening a record restores its vocabulary. Within a family, honor
     // the user's active quantization and loading choices across conversations.
     NSString *museFormat=record[@"museFormat"];
-    if(record && bool(museFormat)!=modelConfig.muse()){
+    const auto family=record[@"gemmaFormat"]?ModelFamily::Gemma:museFormat?ModelFamily::Muse:ModelFamily::Qwen;
+    if(record && family!=modelConfig.family){
         modelConfig=ModelConfig{};
+        if(family==ModelFamily::Gemma) modelConfig=gemmaChoice();
         if(museFormat){
             modelConfig.family=ModelFamily::Muse;
             for(auto q:panelFormats){
