@@ -138,6 +138,9 @@ public final class VoiceSession: NSObject, ObservableObject {
         }
     }
     @Published private(set) var pausedReason: String?
+    /// Shown on the bar while listening, after speech that was too unclear to act on.
+    private(set) var hearingNote: String?
+    private var doubted: (text: String, at: ContinuousClock.Instant)?
     public let copilotSettings: CopilotSettings
     private var pausedGoal: String?
     private var pausedHistory: [String] = []
@@ -512,35 +515,75 @@ public final class VoiceSession: NSObject, ObservableObject {
                     self.status = "No speech detected. Try again."
                     return
                 }
-                if self.handsFree && self.draft.isEmpty && self.screenText.isEmpty && self.screenImage == nil {
-                    if SpokenCommand.parse(text) == .stopListening {
-                        self.stop()
-                        self.status = "Conversation stopped."
-                        return
-                    }
-                    #if os(macOS)
-                    if self.cloud == nil {
-                        if let desk = self.desktop {
-                            self.routeDesktop(text, desk: desk, speech: true)
-                            return
-                        }
-                        if let action = VoiceAction.direct(text) {
-                            self.startDirectAction(action, request: text, fromSpeech: true)
-                            return
-                        }
-                    }
-                    #endif
-                    self.send(text)
+                #if os(macOS)
+                if self.handsFree, let heard = (self.audio as? HeardSpeechSource)?.takeHeard() {
+                    guard self.isClear(heard) else { return }
+                    self.acceptSpeech(text)
                     return
                 }
-                self.handsFree = false
-                self.draft += (self.draft.isEmpty ? "" : " ") + text
-                self.status = "Review your words, then send."
+                #endif
+                self.acceptSpeech(text)
             case .failure(let error):
                 self.handsFree = false
                 self.status = error.localizedDescription
             }
         }
+    }
+
+    #if os(macOS)
+    /// False for speech that the recognizer was very unsure about. The bar then says so and Anees
+    /// listens again. Saying the same thing again gets through.
+    private func isClear(_ heard: HeardSpeech) -> Bool {
+        var trusted = SpeechCheck.trusts(heard.text, confidence: heard.confidence)
+        var outcome = trusted ? "ok" : "miss"
+        if !trusted, let last = doubted, last.at.duration(to: .now) < .seconds(15),
+           SpeechCheck.agreement(last.text, heard.text) >= 0.6 {
+            trusted = true
+            outcome = "repeated"
+        }
+        VoiceTelemetry.shared.record(stage: "audio.speech_check", status: outcome,
+                                     meta: heard.confidence.map { ["confidence": String(format: "%.2f", $0)] } ?? [:])
+        if trusted {
+            doubted = nil
+            hearingNote = nil
+            return true
+        }
+        doubted = (heard.text, .now)
+        let words = String(VoiceAudio.sanitizeTranscript(heard.text).prefix(60))
+        hearingNote = repliesInArabic ? "مش متأكد إني سمعت “\(words)”، فمعملتش حاجة. قولها تاني."
+            : "Not sure I heard “\(words)”, so I did nothing. Please say it again."
+        listenAgain()
+        if phase != .listening { status = hearingNote }
+        updateBar()
+        return false
+    }
+    #endif
+
+    private func acceptSpeech(_ text: String) {
+        if handsFree && draft.isEmpty && screenText.isEmpty && screenImage == nil {
+            if SpokenCommand.parse(text) == .stopListening {
+                stop()
+                status = "Conversation stopped."
+                return
+            }
+            #if os(macOS)
+            if cloud == nil {
+                if let desk = desktop {
+                    routeDesktop(text, desk: desk, speech: true)
+                    return
+                }
+                if let action = VoiceAction.direct(text) {
+                    startDirectAction(action, request: text, fromSpeech: true)
+                    return
+                }
+            }
+            #endif
+            send(text)
+            return
+        }
+        handsFree = false
+        draft += (draft.isEmpty ? "" : " ") + text
+        status = "Review your words, then send."
     }
 
     #if os(macOS)
@@ -647,6 +690,7 @@ public final class VoiceSession: NSObject, ObservableObject {
             switch phase {
             case .idle, .listening:
                 if !caption.isEmpty { label = caption }
+                else if let hearingNote { label = hearingNote }
                 else if let last = messages.last, !last.isUser, !last.text.isEmpty { label = last.text }
                 else {
                     let prefix = desktop?.agentMode == true ? "Co-Pilot ready · " : ""
@@ -3804,6 +3848,10 @@ public final class VoiceSession: NSObject, ObservableObject {
             messages[messages.count - 1].interrupted = true
         }
         if phase == .generating || phase == .proposing { provider?.cancelGeneration() }
+        #if os(macOS)
+        hearingNote = nil
+        doubted = nil
+        #endif
         audio?.cancel()
         caption = ""
         #if os(macOS)

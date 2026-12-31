@@ -123,6 +123,7 @@ struct SpeechEvent: Decodable {
     let type: String
     let text: String?
     let error: String?
+    var confidence: Double?
 }
 
 final class SpeechWorker {
@@ -271,7 +272,8 @@ private extension CaptureBuffer {
 }
 
 @MainActor
-final class VoiceAudio: VoiceRecorder {
+final class VoiceAudio: VoiceRecorder, HeardSpeechSource {
+    private var heard: HeardSpeech?
     private var completion: ((Result<String, Error>) -> Void)?
     private var onEndpoint: (() -> Void)?
     private var engine: AVAudioEngine?
@@ -289,6 +291,7 @@ final class VoiceAudio: VoiceRecorder {
 
     func start(automatic: Bool, onEndpoint: @escaping () -> Void, completion: @escaping (Result<String, Error>) -> Void) {
         if self.completion != nil { cancel() }
+        heard = nil
         self.completion = completion
         self.onEndpoint = onEndpoint
         token = UUID()
@@ -397,6 +400,8 @@ final class VoiceAudio: VoiceRecorder {
                 if trimmed.count < rawText.trimmingCharacters(in: .whitespacesAndNewlines).count {
                     meta["deduped"] = "true"
                 }
+                if let confidence = event.confidence { meta["confidence"] = String(format: "%.2f", confidence) }
+                if !trimmed.isEmpty { heard = HeardSpeech(text: rawText, confidence: event.confidence) }
                 if let totalMs { meta["total_utterance_ms"] = VoiceTelemetry.formatMs(totalMs) }
                 VoiceTelemetry.shared.record(stage: "audio.final_transcript", durationMs: asrMs,
                                              status: trimmed.isEmpty ? "miss" : "ok", meta: meta)
@@ -408,6 +413,11 @@ final class VoiceAudio: VoiceRecorder {
             default: break
             }
         }
+    }
+
+    func takeHeard() -> HeardSpeech? {
+        defer { heard = nil }
+        return heard
     }
 
     private func msSince(_ instant: ContinuousClock.Instant) -> Double {
@@ -457,6 +467,7 @@ final class VoiceAudio: VoiceRecorder {
 
     func cancel() {
         resetTurn()
+        heard = nil
         workerID = UUID()
         worker?.stop()
         worker = nil

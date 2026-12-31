@@ -44,10 +44,15 @@ struct SpeechModels {
         if(!vad) throw Unavailable();
     }
 
-    void loadSpeech(){
+    // Voice commands use large-v3 when it is installed. Its larger decoder mishears far
+    // fewer Arabic words than turbo. Long movie tracks keep the quicker turbo model.
+    void loadSpeech(bool precise=false){
         if(recognizer) return;
-        auto data=verified(@"models/ggml-large-v3-turbo-q5_0.bin",574041195,
-                           "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2");
+        NSString *large=@"models/ggml-large-v3-q5_0.bin";
+        auto data=precise && [NSFileManager.defaultManager fileExistsAtPath:large]?
+            verified(large,1081140203,"d75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f23ecd98ad1"):
+            verified(@"models/ggml-large-v3-turbo-q5_0.bin",574041195,
+                     "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2");
         auto params=whisper_context_default_params();
         params.use_gpu=true;
         params.flash_attn=true;

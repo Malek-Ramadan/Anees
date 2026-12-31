@@ -68,7 +68,7 @@ The files come from `unsloth/gemma-4-E4B-it-qat-GGUF` on Hugging Face at a fixed
 
 ## Installing vision and speech support
 
-Text chat and document extraction work without the optional media weights. The following visual encoder is for Qwen4. Run `./download-vision.sh` to install or verify the Q8_0 visual encoder for photos, screenshots and video frames. Run `./download-speech.sh` to install or verify the Whisper large-v3-turbo Q5 recognizer and Silero voice activity detector for video sound. Both scripts check file sizes and SHA-256 digests, and leave an existing mismatched file untouched.
+Text chat and document extraction work without the optional media weights. The following visual encoder is for Qwen4. Run `./download-vision.sh` to install or verify the Q8_0 visual encoder for photos, screenshots and video frames. Run `./download-speech.sh` to install or verify the Whisper large-v3-turbo Q5 recognizer for video sound, the larger large-v3 Q5 recognizer for Voice, and the Silero voice activity detector. Both scripts check file sizes and SHA-256 digests, and leave an existing mismatched file untouched.
 
 The speech helper itself is built by `native/build-speech.sh`. The first build fetches the pinned whisper.cpp 1.9.6 source archive unless a local copy exists in `build-native`. It verifies the archive and builds static libraries with CMake. An offline rebuild needs the archive available in advance.
 

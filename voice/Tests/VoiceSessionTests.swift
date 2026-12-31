@@ -5587,4 +5587,79 @@ extension VoiceSessionTests {
         XCTAssertNil(ExcelUIActions.chartSource(explicit: "", explicitRange: "", state: empty))
     }
 }
+
+@MainActor private final class ListeningRecorder: VoiceRecorder, HeardSpeechSource {
+    var heard: HeardSpeech?
+    private var completion: ((Result<String, Error>) -> Void)?
+    func start(automatic: Bool, onEndpoint: @escaping () -> Void, completion: @escaping (Result<String, Error>) -> Void) {
+        self.completion = completion
+    }
+    func finish() {}
+    func cancel() { completion = nil; heard = nil }
+    func takeHeard() -> HeardSpeech? { defer { heard = nil }; return heard }
+    func say(_ text: String, confidence: Double?) {
+        heard = HeardSpeech(text: text, confidence: confidence)
+        let reply = completion
+        completion = nil
+        reply?(.success(text))
+    }
+}
+
+private final class ListeningProvider: NSObject, AneesVoiceProvider {
+    func unavailableReason(_ model: String, mode: String) -> String? { nil }
+    func generate(_ text: String, model: String, mode: String, prior: Data,
+                  update: @escaping (String) -> Void, done: @escaping (Data?, String?) -> Void) {
+        update("Fine.")
+        done(Data([1]), nil)
+    }
+    func cancelGeneration() {}
+}
+
+extension VoiceSessionTests {
+    func testVeryUnsureTranscriptsAreDropped() {
+        XCTAssertFalse(SpeechCheck.trusts("Open Exile. Open Exile.", confidence: 0.55))
+        XCTAssertFalse(SpeechCheck.trusts("Oh, it's got a new one.", confidence: 0.40))
+        XCTAssertFalse(SpeechCheck.trusts("امسح الشاشة. امسح الشاشة.", confidence: 0.55))
+        for (text, confidence) in [("Undo.", 0.57), ("ارسم bicycle", 0.59), ("افتح اتس بينت", 0.62), ("Open itsPaint.", 0.74)] {
+            XCTAssertTrue(SpeechCheck.trusts(text, confidence: confidence), text)
+        }
+        // An older helper reports no confidence, and the text alone decides as before.
+        XCTAssertTrue(SpeechCheck.trusts("Open Excel", confidence: nil))
+        XCTAssertEqual(SpeechCheck.agreement("أفتح إكسل", "افتح اكسل."), 1)
+        XCTAssertEqual(SpeechCheck.agreement("", "افتح"), 0)
+    }
+
+
+    func testUnconfirmedSpeechDoesNothingUntilRepeated() async throws {
+        let provider = ListeningProvider(), mic = ListeningRecorder()
+        let session = VoiceSession(provider: provider, model: "gemma.q4", mode: "Hybrid", close: {})
+        session.installRecorder(mic)
+        session.muted = true
+        session.startLiveStream = { _ in }
+        session.toggleHandsFree(shareDesktop: true)
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(session.phase, .listening)
+
+        mic.say("Clear.", confidence: 0.4)
+        XCTAssertTrue(session.messages.isEmpty)
+        XCTAssertEqual(session.phase, .listening)
+        XCTAssertEqual(session.hearingNote, "Not sure I heard “Clear.”, so I did nothing. Please say it again.")
+        mic.say("Clear.", confidence: 0.4)
+        XCTAssertEqual(session.messages.first?.text, "Clear.")
+        XCTAssertNil(session.hearingNote)
+        try await Task.sleep(for: .milliseconds(60))
+
+        // The transcript goes on at once, without a wait for the model.
+        mic.say("Clear.", confidence: 0.6)
+        XCTAssertNotEqual(session.phase, .transcribing)
+        XCTAssertEqual(session.messages.filter(\.isUser).count, 2)
+        try await Task.sleep(for: .milliseconds(60))
+
+        session.speechLanguage = "ar"
+        mic.say("افتح تاني فيديو", confidence: 0.4)
+        XCTAssertEqual(session.messages.filter(\.isUser).count, 2)
+        XCTAssertTrue(ArabicReply.isArabic(session.hearingNote ?? ""))
+        session.end()
+    }
+}
 #endif

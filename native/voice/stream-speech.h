@@ -25,6 +25,8 @@ struct SpeechStream {
         std::unique_ptr<float[]> pcm{new float[limit]};
         size_t count=0;
         bool finished=false;
+        // How sure the words are. Written by the decoder before the final event.
+        double confidence=0;
         Turn(NSString *key,std::string_view option):key(key),automatic(!option.empty()),
             language(option=="auto-en"?"en":option=="auto-ar"?"ar":nullptr){}
     };
@@ -48,8 +50,9 @@ struct SpeechStream {
 
     // Serialize output with state transitions. No text or audio to stderr,
     // including on failure. A closed pipe means the session is gone.
-    static void send(NSString *type,NSString *key=nil,NSString *value=nil) noexcept {
+    static void send(NSString *type,NSString *key=nil,NSString *value=nil,NSDictionary *details=nil) noexcept {
         NSMutableDictionary *event=[@{@"v":@1,@"type":type} mutableCopy];
+        if(details) [event addEntriesFromDictionary:details];
         if(key) event[@"id"]=key;
         if(value) event[[type isEqual:@"error"]?@"error":@"text"]=value;
         try {sendEvent(event);} catch(...) {_exit(1);}
@@ -154,7 +157,8 @@ struct SpeechStream {
             catch(const std::exception &){error=@"Could not recognize speech. Try recording again.";}
             lock.lock();
             if(current!=turn) continue;
-            send(error?@"error":@"final",turn->key,error?:result);
+            send(error?@"error":@"final",turn->key,error?:result,error || !result.length?nil:
+                 @{@"confidence":@(turn->confidence)});
             current.reset();
         }
     }
@@ -184,7 +188,7 @@ struct SpeechStream {
     };
 
     NSString *decode(Turn &turn,SpeechModels &models,size_t begin,size_t end,bool preview){
-        models.loadSpeech();
+        models.loadSpeech(true);
         if(turn.cancelled) return nil;
         Caption caption{*this,turn,preview};
         auto params=SpeechModels::options();
@@ -197,9 +201,9 @@ struct SpeechStream {
             params.language=turn.language;
             if(turn.automatic){
                 if(strcmp(turn.language,"en")==0){
-                    params.initial_prompt="Please help me with Outlook New Mail, From and To text boxes, Finder Desktop, Chrome, Safari, Excel, and GitHub Desktop. Open ItsPaint, then draw a ship, a sheep, a car and a house.";
+                    params.initial_prompt="Please help me with Outlook New Mail, From and To text boxes, Finder Desktop, Chrome, Safari, Excel, and GitHub Desktop. Open ItsPaint, then draw a ship, a sheep, a car and a house. Undo. Erase the canvas. Please erase the canvas, then draw a banana again.";
                 }else if(strcmp(turn.language,"ar")==0){
-                    params.initial_prompt="افتح إكسل. افتح يوتيوب. افتح تاني فيديو. افتح الفيديو التالت. اقفل التاب. ارجع تاني. انزل تحت. اطلع فوق. عرفت إزاي؟ ساعدني في استخدام أوتلوك وكروم ويوتيوب وفايندر وإكسل على سطح المكتب. افتح ItsPaint. امسح الشاشة. ارسم ولد وسفينة وسيارة وبيت على اليمين.";
+                    params.initial_prompt="افتح blank workbook. اعمل double click على الملف. دوس على زرار cancel. افتح إكسل. افتح يوتيوب. افتح تاني فيديو. افتح الفيديو التالت. اقفل التاب. ارجع تاني. انزل تحت. اطلع فوق. عرفت إزاي؟ ساعدني في استخدام أوتلوك وكروم ويوتيوب وفايندر وإكسل على سطح المكتب. افتح إتس بينت. امسح الشاشة. ارسم ولد وسفينة وسيارة وبيت على اليمين.";
                 }
             }
             const int durationTokens=std::clamp(int(((end-begin)*14)/rate)+24,32,224);
@@ -213,6 +217,18 @@ struct SpeechStream {
         params.abort_callback_user_data=&turn;
         int status=whisper_full(models.recognizer.get(),params,turn.pcm.get()+begin,int(end-begin));
         if(status || caption.overflow) throw std::runtime_error("Recognition failed");
+        if(!preview){
+            // The geometric mean of the word pieces' probabilities.
+            auto ctx=models.recognizer.get();
+            double sum=0;
+            unsigned pieces=0;
+            for(int i=0;i<whisper_full_n_segments(ctx);i++) for(int j=0;j<whisper_full_n_tokens(ctx,i);j++){
+                if(whisper_full_get_token_id(ctx,i,j)>=whisper_token_eot(ctx)) continue;
+                sum+=std::log(std::max(1e-4f,whisper_full_get_token_p(ctx,i,j)));
+                ++pieces;
+            }
+            turn.confidence=pieces?std::exp(sum/pieces):0;
+        }
         return [caption.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     }
 
@@ -225,7 +241,7 @@ struct SpeechStream {
         if(turn.automatic){
             // The input thread can keep buffering while the models warm up.
             models.loadVad();
-            models.loadSpeech();
+            models.loadSpeech(true);
             update(turn,@"listening");
         }
         if(models.vad) whisper_vad_reset_state(models.vad.get());

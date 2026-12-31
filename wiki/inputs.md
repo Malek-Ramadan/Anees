@@ -50,7 +50,7 @@ Show transcript reveals the time-stamped words supplied to the model. Copy trans
 
 A video can have no audio track, a silent track, or audio with no clear speech detected. Check the label beside the filename. For noisy recordings or overlapping speakers, try a clearer clip. If speech recognition fails, a reply may still use the sampled frames.
 
-For a missing speech model, run `./download-speech.sh` from the project folder to verify or install the two speech files, about 575 MB together. For a missing image encoder, run `./download-vision.sh` for the 614 MB projector. Both scripts check file sizes and hashes and leave mismatched existing files unchanged. Missing files require a download. Normal chat startup does not download these models.
+For a missing speech model, run `./download-speech.sh` from the project folder to verify or install the speech files, about 1.7 GB together. Video sound needs the two smaller ones, about 575 MB. For a missing image encoder, run `./download-vision.sh` for the 614 MB projector. Both scripts check file sizes and hashes and leave mismatched existing files unchanged. Missing files require a download. Normal chat startup does not download these models.
 
 ## Choose Auto web, Search web, Deep Research or Offline
 
