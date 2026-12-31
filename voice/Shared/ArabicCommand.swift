@@ -102,6 +102,8 @@ enum ArabicCommand {
         guard !text.isEmpty else { return nil }
         func has(_ pattern: String) -> Bool { text.range(of: pattern, options: .regularExpression) != nil }
 
+        // “افتح ItsPaint” is heard as “افتح اتبنت” or “افتح اتس بين”.
+        if has("^(?:\\S{1,5} )?(?:افتح|افتحلي|افلاح) ا[يت]?ت?[سز]? ?ب[يا]{0,2}نت?$"), has("(?:^| )ا[يت]?ت") { return "open ItsPaint" }
         if let fixed = correction(text, afterPick: afterPick) { return fixed }
         if let item = item(text) { return item }
 

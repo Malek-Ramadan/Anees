@@ -5629,6 +5629,24 @@ extension VoiceSessionTests {
         XCTAssertEqual(SpeechCheck.agreement("", "افتح"), 0)
     }
 
+    func testMisheardPaintCommandsAreRepaired() {
+        for text in ["Please raise the canvas.", "Please can you raise the boat?", "This is a canvas.", "Banana, please do it. It is a canvas.",
+                     "Can you please raise the canvas?", "Perform another action. And erase the canvas.",
+                     "She has said, Erase the canvas, not raise the canvas. Are you stupid?", "Please erase the camera.", "I raised the board."] {
+            XCTAssertEqual(PaintHearing.repair(text), "erase the canvas", text)
+        }
+        XCTAssertEqual(PaintHearing.repair("Throw banana again."), "draw banana again.")
+        XCTAssertEqual(PaintHearing.repair("It's raw banana again."), "draw banana again.")
+        XCTAssertEqual(PaintHearing.repair("Please raise the canvas and start to draw a donkey."), "Please erase the canvas and start to draw a donkey.")
+        for text in ["نضع الشاشة", "يمسح الشاشة يمسح", "امسح الدوحة."] { XCTAssertEqual(PaintHearing.repair(text), "امسح الشاشة", text) }
+        for text in ["Draw a ship", "Don't erase the canvas", "Why did you erase the canvas?", "Save it, then erase the canvas", "Undo",
+                     "What is a canvas?", "This is the worst donkey I have ever seen.", "It's more!", "ارسم ولد", "عرفت إزاي؟"] {
+            XCTAssertNil(PaintHearing.repair(text), text)
+        }
+        XCTAssertNil(PaintHearing.repair("Raise the boat", drawn: ["a boat"]))
+        for text in ["حل افتح اتبنت", "افتح اتس بين.", "افتح إتس بينت"] { XCTAssertEqual(ArabicCommand.restate(text), "open ItsPaint", text) }
+        for text in ["افتح ابن سينا", "افتح ابن", "افتح البنت", "افتح تاني"] { XCTAssertNotEqual(ArabicCommand.restate(text), "open ItsPaint", text) }
+    }
 
     func testUnconfirmedSpeechDoesNothingUntilRepeated() async throws {
         let provider = ListeningProvider(), mic = ListeningRecorder()

@@ -953,7 +953,15 @@ public final class VoiceSession: NSObject, ObservableObject {
             // Arabic commands continue in the English wording that every resolver and guard below reads.
             let heard = source == "speech" ? AgentFastPath.deduplicateRepeatedSentence(goal) : goal
             let restated = ArabicCommand.restate(heard, afterPick: initialHistory.isEmpty && self.lastPick != nil)
-            let effectiveGoal = restated ?? ArabicCommand.clean(heard)
+            let spoken = restated ?? ArabicCommand.clean(heard)
+            let paintInUse = source == "speech" && PaintCanvasPlan.isInPaintApp(
+                frontApp: self.overrideFrontAppName ?? NSWorkspace.shared.frontmostApplication?.localizedName ?? "",
+                visibleApp: AgentExecutor.visibleApp()?.localizedName)
+            let repaired = paintInUse ? PaintHearing.repair(spoken, drawn: self.paintCanvasState.drawings.map(\.subject)) : nil
+            let effectiveGoal = repaired ?? spoken
+            if let repaired, repaired != spoken {
+                VoiceTelemetry.shared.record(stage: "command.misheard", status: "hit", turnId: metrics.turnId, meta: ["as": repaired])
+            }
             if let restated {
                 VoiceTelemetry.shared.record(stage: "command.arabic", status: "hit", turnId: metrics.turnId, meta: ["as": restated])
             }
