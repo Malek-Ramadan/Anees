@@ -1,6 +1,6 @@
 {
   "development": {
-    "chapter": "9c43ffd4781a241d49607d7cfd536a4292c9b525690e1bb6514550e3bc9659c0",
+    "chapter": "2c1f9b9b7f9fd714c8705a1583392e6f019f2f9f8ee4715527bbbc1002729f49",
     "sources": {
       "bench-cache.sh": "55b2819b0dfe682502243bb533d7d5343e32b5196121d84357d7974dc863a28d",
       "bench-server.sh": "5b1168c5fb9296f194e1595a3a6ed0fb2a7eb2dae1ff4d137682efb9f398959f",
@@ -82,9 +82,9 @@
     }
   },
   "inputs": {
-    "chapter": "269c47ed6ca96877a269dda00fb1b42b2ce1d4d44ab6936eaf59f98b38b0bd92",
+    "chapter": "0074d198c1b4a5be86457153b075570f9d883a3af0eb6be7d76d16ef3d84ecbb",
     "sources": {
-      "download-speech.sh": "e4668b5ef0d1e48f3496f493f3b374ac51967c42e3bd20f70f4ee5fc3060a487",
+      "download-speech.sh": "a089379ea10cd07b7098dc966741d439a6d5f4c7fba3fee633a1632c038a4fbf",
       "download-vision.sh": "756db7876ac430ac516d2fc1f449585ffe8befdde2bd0b70add198ba96bb8474",
       "native/attachment-audio.h": "d99562fcc1209314b5c76c00a2b903c330c3e2645cf97d97f18dda0e93e0666d",
       "native/attachment-docs.h": "b2bbbb06cc72e6cb26ff1b7f50d1c03152c4917f8e49fa7d9d836a0a1ccf6726",
@@ -94,7 +94,7 @@
       "native/build-speech.sh": "b39356d2832f34f4de698bc524b7fdb10e34a3e9c8bd5240a8081b0fe8829344",
       "native/file-export.h": "5f3dca2850b956ba943bd9ab0cc4ec0d1e815dd798acb47b92f6201a285117a5",
       "native/speech-client.h": "c30ec472c1e83b8f542c67fd20a4fa57d84b68c1c9e85b18d7af75dd0f5a21dd",
-      "native/speech.mm": "211ee0b69bd201fb0042e848cd552b8d31a2011adced67961a2382dcc6e33af9",
+      "native/speech.mm": "c49993c3007f1a8d8b6ed56eb3d5541ab56d31580b3603002004681cb634e2db",
       "native/test-attachments.h": "cda8e88ef4de2767719fb0fb6c7c8451e56e6bff259788b732aadb7e42e7476b",
       "native/test-export.h": "601b4fe63e27646a823ac14cce4dbbcccdcdf39955e684ed5ae6d5a4c45ef9e1",
       "native/test-speech.sh": "60136239ca4ec7013bd8e071b8741f67981839c912a38431c4c3c533c7a50f84",
@@ -164,14 +164,15 @@
   },
   "overview": {
     "chapter": "1435edbc465312e1fd08232c90cec793f07e0238e5ca4e370b6fc6d2e0a53c8e",
+    "review": "Removed the uncommitted Gemma listening check from native/mac.mm, which returns the file to its committed text. The overview never described that check.",
     "sources": {
       "native/mac.mm": "710514693356c4e82db47df3f899d070f0b33fe18b584b03dbd95eac9f16d164"
     }
   },
   "voice": {
-    "chapter": "0e6ab12e7a6085ffea6f16f8706bc668a8fc656d122e2ac84fd58ced03b6b568",
+    "chapter": "301a78ebdf4fb009ed53c69858aa5b7ca5156df0fad1a5884400ba70b6c4fc1b",
     "sources": {
-      "AneesVoice.xcodeproj/project.pbxproj": "3d338deebea62c454e39dbfa9a20640e4eb79856f3547c6c1ac30f4f069388c1",
+      "AneesVoice.xcodeproj/project.pbxproj": "a02994b6ba0b3ff3a113fada310960cb8fe2772ac2aa1f1f73c37e487ff76a80",
       "AneesVoice.xcodeproj/xcshareddata/xcschemes/AneesVoiceKit.xcscheme": "68f97bf5b6ef54a5b0ba8b09d9b2aee6faa985a7b7c84b3b7b2ec832a53b3dc1",
       "AneesVoice.xcodeproj/xcshareddata/xcschemes/AneesVoicePad.xcscheme": "d2760554f03f083c1f09b59c04420de5726afd46566be90ff1b85f6e8ad40877",
       "download-voice.sh": "10683074921924b777bc2a7765da3de773508aef1ff91d33592c5c5ad15bd2b5",
@@ -179,21 +180,22 @@
       "native/speak.mm": "1574dd213473881cbef473688199b3322cfae219ceaf8a1ed60f341c9b029391",
       "native/voice/mac-voice.h": "a6ea8535dc31574cb41444b7cb2dd5f645758a4fbe8c1d6da374275a633c7504",
       "native/voice/outlook.swift": "914d15b8c3a9881d79abaffb81e7ccad61fdc838073e2f17b0fd25dbfd06908f",
-      "native/voice/stream-speech.h": "ccb40fbc0fa7767193ad4e762506d46f469a6b73999f8f4d8c98b239899fd3f8",
+      "native/voice/stream-speech.h": "c91128c891eed560346f4cde0b555a781672971918bfd2b0dc2be25e888945c6",
       "native/voice/test-speak.py": "60c4cc2aa6a454bb89f4de9263f5b2bbaf810c5b1553af13fcafcbb6b2ee78b2",
       "native/voice/test-stream-speech.py": "1b224aab3a3610600f72ded53f234edb9864e0ecc3fa6507d6217b4adf564af5",
       "native/voice/test-voice-pipe.sh": "4a56bd70c4b308d11e9992e308dbec2a08e5b0aa828bf04966fd72bf14a0ec1a",
       "native/voice/test-voice-pipe.swift": "5ae66486a7dc65dcf328a96d899ceac7a303354f610cf9d9bec28a8ec859c94d",
       "voice-service/server.py": "7d3470269bbb67bbbf92a8bf1cc3acccd87d518cccac774a93da21de5e403658",
       "voice-service/test_server.py": "d2e9a843906369c32869bdd5ffe4e8eafb054db517a2a6cbe8a604215a44bf10",
-      "voice/Shared/ArabicCommand.swift": "db5e03242b0ca84b3e6007c2aab0afbb4fa452ed369649a8ddea3a431bf3b16a",
+      "voice/Shared/ArabicCommand.swift": "bee8c107478bc806155982c8daf269e54537ed3e7af1928b0e4d7a38d652adf6",
       "voice/Shared/ArabicReply.swift": "b02b4c85a2c7cf911160312ab50999b1328debf17d9fd6e10244f52e67f8d151",
-      "voice/Shared/DesktopAgent.swift": "1afb7011efd27f3469c3ee850b51dbff7ca16d4d5e431ba776d7af94ea45616c",
+      "voice/Shared/DesktopAgent.swift": "a599ed397e843623ace7c35a2e0602498f58dbc0c0727098443f3900def0282d",
       "voice/Shared/DesktopCopilot.swift": "39f7427b0b26a1246bf8cdecd6bfdc5d97f59a432f7f5f230ce52c2b257dd46d",
       "voice/Shared/DesktopInput.swift": "c2969a222f3faaeccdc41c1e959ff58d6711ed3588cb6b513db352c88c256c30",
       "voice/Shared/DesktopOverlay.swift": "60b9d88e9368d51de99bbe8a2f5514aa1be49dfb339ca6cdfa113f972c240c33",
       "voice/Shared/DesktopReview.swift": "bb74210e10125c4bc11c3595ecc2696e1f79849b13fa4de2c36d323d69f0036c",
       "voice/Shared/DesktopStream.swift": "97644e82bafb573e6a9bfd8ea24b771dd2fce857976016758e3dd1c369326aca",
+      "voice/Shared/HeardSpeech.swift": "e1d345d0cfe545409d595d5e31c1236dfe61e1917bcc10750c522f03126ac163",
       "voice/Shared/LiveDesktop.swift": "671c9c15ec18089f434cb6054b9e18f13225d8cebd35a73cd52a79c279f91b98",
       "voice/Shared/MacExcelUI.swift": "9dccf6d7fc9cce489e152ff46e7e88d7485a2991ae134aa5aadc7de9894b12b1",
       "voice/Shared/MacOfficeBridge.swift": "f3326b6df08b69e3a3ae706735ba92256455834f5be2c4553af76cdac200e03a",
@@ -211,14 +213,14 @@
       "voice/Shared/SpeechOutput.swift": "0b4b67679b8c1f65de799b63b96f777c5cbf2e6ae9a288e60cb98de8809ca601",
       "voice/Shared/SpokenCommand.swift": "0276c9a9a874daa533ec8329d56b854076381ced975795ee15436a994e42027e",
       "voice/Shared/VoiceAction.swift": "99ec52aad63910f2398e033183e653e17a50e08462768c7ec202bbef73ad4eec",
-      "voice/Shared/VoiceAudio.swift": "7853a1d12802fb009b4a87ac417f94f80dd5b43d5cfbe61942850836077090e5",
+      "voice/Shared/VoiceAudio.swift": "6f34cb1171d45f5c01f506ac4e6e74be3cac63ef3d6b2a1c4a5c3f1467788f11",
       "voice/Shared/VoiceCloud.swift": "9d6165f0ed76f85805190528900ab6f02b808e33cd94f12932a766972ef060ae",
       "voice/Shared/VoiceScreen.swift": "93d444184c304981088299bdb5de0cd11aa67b65e014fe57772ede117b80ca3a",
-      "voice/Shared/VoiceSession.swift": "0b84025bf0d71abcfbcf68567ac0741bf14b0e5f5ba60efe462bf11c41c63f3f",
+      "voice/Shared/VoiceSession.swift": "26037426a85ad644f95d4578dff3c472f8836c5f718c077f8114509e7276b0b5",
       "voice/Shared/VoiceTelemetry.swift": "c686035134fa72a8578113692219d38fd30d4956bffe2b4d2a4843008e45946e",
       "voice/Shared/VoiceView.swift": "f025aed4033cb487b6bba2aab7d451ed640b88e3f6a49a758992d764a99763d8",
       "voice/Tests/VoicePadUITests.swift": "ddf5b65417918f0824cfd18bd6d7127c1f826f8744ae58f66d74a9fc61ce77df",
-      "voice/Tests/VoiceSessionTests.swift": "c10a1b5fdfd7d2ab0cdd0a4423ad7e852d8df60f356aadc0e4afc3a23aa511ab",
+      "voice/Tests/VoiceSessionTests.swift": "54ba1428459650ef5d30f7b7850349c08e5fcd17d2e0525bb10d696c0db1733d",
       "voice/iPad/ActionCanvas.swift": "a3cbfda772626eac9c9648ed4e00e5fea88600aaaca068a30f2c56632efc6825",
       "voice/iPad/ActionIntents.swift": "2bc035f8b63b3890fe89f2793bafc5098619e96810128a1e8e3e0431d8f8513c",
       "voice/iPad/AneesVoicePadApp.swift": "0dbfc679e57f94b9c08095d54e03ace04ece1cbdb559a92fecf2e3359b1ad407",

@@ -148,6 +148,7 @@ Review `wiki/voice.md` when these files change.
 - `voice/Shared/DesktopOverlay.swift`
 - `voice/Shared/DesktopReview.swift`
 - `voice/Shared/DesktopStream.swift`
+- `voice/Shared/HeardSpeech.swift`
 - `voice/Shared/LiveDesktop.swift`
 - `voice/Shared/MacExcelUI.swift`
 - `voice/Shared/MacOfficeBridge.swift`
