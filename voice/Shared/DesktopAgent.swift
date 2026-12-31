@@ -5221,7 +5221,7 @@ enum ExcelBlankWorkbookPlan {
         let lower = text.lowercased()
         let activeApps = [frontApp.lowercased(), (visibleApp ?? "").lowercased()]
         let inExcel = activeApps.contains { $0.contains("excel") }
-        let mentionsExcelOrWorkbook = lower.contains("workbook") || lower.contains("excel")
+        let mentionsExcelOrWorkbook = lower.contains("workbook") || lower.contains("excel") || lower.contains("بوك")
         guard inExcel || mentionsExcelOrWorkbook else { return false }
 
         let englishMatch = lower.range(
@@ -5234,6 +5234,8 @@ enum ExcelBlankWorkbookPlan {
         let trimmedAr = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let arabicMatch = ["ملف اكسل فاضي", "ملف إكسل فاضي", "شيت فاضي جديد", "ورك بوك جديد", "افتح ورك بوك جديد", "افتح ملف اكسل فاضي"]
             .contains(trimmedAr)
+            // English words that speech recognition wrote in Arabic letters.
+            || lower.range(of: #"^(?:افتح|اعمل)\s+(?:بلانك|بلان|blank)\s+(?:و?ور[كق]\s?بوك|workbook)(?:\s+جديد)?$"#, options: .regularExpression) != nil
         return englishMatch || arabicMatch
     }
 

@@ -5648,6 +5648,15 @@ extension VoiceSessionTests {
         for text in ["افتح ابن سينا", "افتح ابن", "افتح البنت", "افتح تاني"] { XCTAssertNotEqual(ArabicCommand.restate(text), "open ItsPaint", text) }
     }
 
+    func testBlankWorkbookWrittenInArabicLetters() {
+        for text in ["افتح بلانك ورق بوك", "افتح بلانك وركبوك.", "افتح blank workbook", "اعمل بلانك ورك بوك جديد"] {
+            XCTAssertTrue(ExcelBlankWorkbookPlan.matches(ArabicCommand.restate(text) ?? ArabicCommand.clean(text), frontApp: "Finder"), text)
+        }
+        for text in ["افتح ورق", "ارسم بلانك ورق بوك", "افتح بلانك ورق بوك واكتب فيه اسمي"] {
+            XCTAssertFalse(ExcelBlankWorkbookPlan.matches(ArabicCommand.restate(text) ?? ArabicCommand.clean(text), frontApp: "Finder"), text)
+        }
+    }
+
     func testUnconfirmedSpeechDoesNothingUntilRepeated() async throws {
         let provider = ListeningProvider(), mic = ListeningRecorder()
         let session = VoiceSession(provider: provider, model: "gemma.q4", mode: "Hybrid", close: {})
